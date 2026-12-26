@@ -10,6 +10,7 @@ pub mod ec2;
 pub mod fsutil;
 pub mod gui;
 pub mod history;
+pub mod icons;
 pub mod key;
 pub mod layout;
 pub mod mcp;

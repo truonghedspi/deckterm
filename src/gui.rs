@@ -20,6 +20,7 @@ use crate::aws_sso;
 use crate::config::{self, Config, Profile, UiState, Workspace};
 use crate::ec2;
 use crate::history::{self, CommandHistory, LineTracker};
+use crate::icons::{self, Icon};
 use crate::mcp::{self, McpTool};
 use crate::monitor::{self, Metrics};
 use crate::rag;
@@ -685,6 +686,99 @@ impl LayoutPreset {
             },
         }
     }
+}
+
+fn layout_icon(preset: LayoutPreset) -> Icon {
+    match preset {
+        LayoutPreset::Single => Icon::Monitor,
+        LayoutPreset::Columns2 => Icon::SplitVertical,
+        LayoutPreset::Rows2 => Icon::SplitHorizontal,
+        LayoutPreset::MainSidebar => Icon::Sidebar,
+        LayoutPreset::IdeBottom => Icon::Layout,
+        LayoutPreset::Panes3 | LayoutPreset::Columns3 => Icon::Layout,
+        LayoutPreset::Grid4 => Icon::Grid,
+    }
+}
+
+fn action_icon(action: UiAction) -> Icon {
+    match action {
+        UiAction::OpenProfile(_) => Icon::Terminal,
+        UiAction::EditProfile(_) | UiAction::EditWorkspace(_) => Icon::Edit,
+        UiAction::DeleteProfile(_) | UiAction::DeleteWorkspace(_) => Icon::Trash,
+        UiAction::NewProfile | UiAction::NewTab => Icon::Plus,
+        UiAction::FocusTab(_) => Icon::Terminal,
+        UiAction::CloseTab(_) => Icon::Close,
+        UiAction::ToggleSidebar => Icon::Sidebar,
+        UiAction::OpenPalette | UiAction::OpenSearch => Icon::Search,
+        UiAction::ToggleVoice => Icon::Mic,
+        UiAction::StopSpeaking => Icon::Stop,
+        UiAction::FocusPane(_) => Icon::Layout,
+        UiAction::Split(dir) | UiAction::SplitPane(_, dir) => match dir {
+            SplitDir::Vertical => Icon::SplitVertical,
+            SplitDir::Horizontal => Icon::SplitHorizontal,
+        },
+        UiAction::ToggleZoom | UiAction::ZoomPane(_) => Icon::Maximize,
+        UiAction::RestoreWorkspace => Icon::Refresh,
+        UiAction::OpenHistory => Icon::History,
+        UiAction::OpenWorkspace(_) => Icon::Folder,
+        UiAction::NewWorkspace => Icon::FolderPlus,
+        UiAction::OpenTmux => Icon::Server,
+        UiAction::ToggleShortcuts => Icon::Keyboard,
+        UiAction::OpenSettings => Icon::Settings,
+        UiAction::OpenFiles => Icon::Folder,
+        UiAction::OpenTunnels | UiAction::OpenTunnel(_) => Icon::Link,
+        UiAction::OpenMonitor => Icon::Activity,
+        UiAction::OpenKnownHosts => Icon::Shield,
+        UiAction::OpenAgents => Icon::Bot,
+        UiAction::OpenApprovals => Icon::CheckCircle,
+        UiAction::OpenAi => Icon::Sparkles,
+        UiAction::OpenMcp => Icon::Tools,
+        UiAction::OpenEc2 => Icon::Cloud,
+        UiAction::FontBigger | UiAction::FontSmaller => Icon::Settings,
+        UiAction::RunTemplate(_) => Icon::Play,
+        UiAction::ImportSshConfig => Icon::Download,
+        UiAction::ExportSessionLog => Icon::Upload,
+        UiAction::ReorderTab { .. } | UiAction::LayoutPreset(_) => Icon::Layout,
+        UiAction::ReconnectSession(_) => Icon::Refresh,
+    }
+}
+
+fn btn_primary(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    icons::label_button(
+        ui,
+        icons::LabelButton::new(icon, label, Color32::WHITE)
+            .fill(accent_color())
+            .height(28.0)
+            .icon_size(13.0)
+            .text_size(11.5)
+            .strong()
+            .rounding(6.0),
+    )
+}
+
+fn btn_secondary(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    icons::label_button(
+        ui,
+        icons::LabelButton::new(icon, label, text_color())
+            .fill(card_bg())
+            .height(28.0)
+            .icon_size(13.0)
+            .text_size(11.5)
+            .rounding(6.0),
+    )
+}
+
+fn btn_danger(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
+    icons::label_button(
+        ui,
+        icons::LabelButton::new(icon, label, Color32::WHITE)
+            .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
+            .height(28.0)
+            .icon_size(13.0)
+            .text_size(11.5)
+            .strong()
+            .rounding(6.0),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -4544,6 +4638,7 @@ impl GuiApp {
             .show_animated(ctx, sidebar_open, |ui| {
                 // Brand header.
                 ui.horizontal(|ui| {
+                    icons::logo_widget(ui, 30.0, accent_color(), Color32::WHITE);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("deckterm")
@@ -4552,21 +4647,21 @@ impl GuiApp {
                                 .color(text_color()),
                         );
                         ui.label(
-                            RichText::new("v0.1 · terminal workspace")
-                                .size(10.5)
+                            RichText::new("terminal workspace · v0.2")
+                                .size(10.0)
                                 .color(text_faint()),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Collapse").size(10.5).color(text_dim()),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Hide sidebar (Ctrl+B)")
-                            .clicked()
+                        if icons::icon_button(
+                            ui,
+                            Icon::Sidebar,
+                            22.0,
+                            "Hide sidebar (Ctrl+B)",
+                            text_dim(),
+                            row_hover(),
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::ToggleSidebar);
                         }
@@ -4576,21 +4671,24 @@ impl GuiApp {
 
                 // Command/search row: filter sessions or open the palette.
                 ui.horizontal(|ui| {
-                    let palette_btn_w = 56.0;
-                    let w = (ui.available_width() - palette_btn_w - 8.0).max(80.0);
+                    let palette_btn_w = 26.0;
+                    let search_icon_w = 18.0;
+                    let w = (ui.available_width() - palette_btn_w - search_icon_w - 12.0).max(60.0);
+                    icons::icon(ui, Icon::Search, 14.0, text_faint());
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter)
                             .hint_text("Search sessions…")
                             .desired_width(w),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Ctrl K").size(10.5).color(text_dim()))
-                                .fill(card_bg())
-                                .rounding(6.0),
-                        )
-                        .on_hover_text("Command palette (Ctrl+K)")
-                        .clicked()
+                    if icons::icon_button(
+                        ui,
+                        Icon::Command,
+                        24.0,
+                        "Command palette (Ctrl+K)",
+                        text_dim(),
+                        row_hover(),
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::OpenPalette);
                     }
@@ -4598,15 +4696,20 @@ impl GuiApp {
                 ui.add_space(8.0);
 
                 // New session button.
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new(RichText::new("+ New session").strong())
-                            .fill(accent_color())
-                            .rounding(8.0),
-                    )
-                    .on_hover_text("Create a saved session")
-                    .clicked()
+                let new_w = ui.available_width();
+                if icons::label_button(
+                    ui,
+                    icons::LabelButton::new(Icon::Plus, "New session", Color32::WHITE)
+                        .fill(accent_color())
+                        .width(new_w)
+                        .height(32.0)
+                        .icon_size(15.0)
+                        .text_size(12.5)
+                        .strong()
+                        .rounding(8.0),
+                )
+                .on_hover_text("Create a saved session")
+                .clicked()
                 {
                     actions.push(UiAction::NewProfile);
                 }
@@ -4614,31 +4717,31 @@ impl GuiApp {
                 ui.horizontal(|ui| {
                     let gap = 6.0;
                     let w = ((ui.available_width() - gap) * 0.5).max(60.0);
-                    if ui
-                        .add_sized(
-                            [w, 26.0],
-                            egui::Button::new(
-                                RichText::new("History").size(11.5).color(text_color()),
-                            )
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::History, "History", text_color())
                             .fill(card_bg())
-                            .rounding(6.0),
-                        )
-                        .on_hover_text("Command history (Ctrl+Shift+H)")
-                        .clicked()
+                            .width(w)
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.0),
+                    )
+                    .on_hover_text("Command history (Ctrl+Shift+H)")
+                    .clicked()
                     {
                         actions.push(UiAction::OpenHistory);
                     }
-                    if ui
-                        .add_sized(
-                            [w, 26.0],
-                            egui::Button::new(
-                                RichText::new("Remote tmux").size(11.5).color(text_color()),
-                            )
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Server, "Remote tmux", text_color())
                             .fill(card_bg())
-                            .rounding(6.0),
-                        )
-                        .on_hover_text("List/attach/kill tmux sessions on an SSH host")
-                        .clicked()
+                            .width(w)
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.0),
+                    )
+                    .on_hover_text("List/attach/kill tmux sessions on an SSH host")
+                    .clicked()
                     {
                         actions.push(UiAction::OpenTmux);
                     }
@@ -4647,6 +4750,7 @@ impl GuiApp {
 
                 // Workspaces (project groupings).
                 ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Folder, 12.0, text_faint());
                     ui.label(
                         RichText::new("WORKSPACES")
                             .size(10.5)
@@ -4654,15 +4758,16 @@ impl GuiApp {
                             .color(text_faint()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("+ Workspace").size(10.5).color(text_dim()),
-                                )
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Plus, "Workspace", text_dim())
+                                .height(20.0)
+                                .icon_size(11.0)
+                                .text_size(10.5)
                                 .frame(false),
-                            )
-                            .on_hover_text("Group saved sessions into a project")
-                            .clicked()
+                        )
+                        .on_hover_text("Group saved sessions into a project")
+                        .clicked()
                         {
                             actions.push(UiAction::NewWorkspace);
                         }
@@ -4683,6 +4788,7 @@ impl GuiApp {
 
                 // Section header: SESSIONS + active count.
                 ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Terminal, 12.0, text_faint());
                     ui.label(
                         RichText::new("SESSIONS")
                             .size(10.5)
@@ -4708,7 +4814,10 @@ impl GuiApp {
                 };
                 let shown = profiles.iter().filter(|p| matches(p)).count();
 
+                let footer_h = 70.0;
+                let list_h = (ui.available_height() - footer_h).max(80.0);
                 egui::ScrollArea::vertical()
+                    .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if profiles.is_empty() {
@@ -4739,22 +4848,33 @@ impl GuiApp {
                         }
                     });
 
-                // Machine footer.
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
+                // Machine footer, anchored to the bottom of the sidebar
+                // without overlapping the scrollable session list.
+                if ui.available_height() > footer_h {
+                    ui.add_space(ui.available_height() - footer_h);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Monitor, 11.0, text_faint());
                     ui.label(
                         RichText::new("LOCAL MACHINE · WINDOWS")
                             .size(10.0)
                             .strong()
                             .color(text_faint()),
                     );
-                    ui.add_space(2.0);
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Edit, 11.0, text_faint());
                     ui.label(
-                        RichText::new("Click to open · Edit · × delete")
+                        RichText::new("Click to open · Edit · delete")
                             .size(10.5)
                             .color(text_faint()),
                     );
-                    ui.add_space(8.0);
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Terminal, 11.0, accent_color());
                     ui.label(
                         RichText::new(format!("deckterm v{}", env!("CARGO_PKG_VERSION")))
                             .size(10.0)
@@ -4774,7 +4894,7 @@ impl GuiApp {
     }
 
     fn show_tabs(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
-        let tabs: Vec<(usize, String, bool, bool, bool, bool)> = self
+        let tabs: Vec<(usize, String, bool, bool, bool, bool, bool)> = self
             .sessions
             .iter()
             .map(|s| {
@@ -4785,6 +4905,7 @@ impl GuiApp {
                     s.closed,
                     s.status.starts_with("error"),
                     s.status == "running",
+                    s.detail.starts_with("SSH"),
                 )
             })
             .collect();
@@ -4804,16 +4925,20 @@ impl GuiApp {
                 // Row 1: workspace title + command palette entry point.
                 ui.horizontal(|ui| {
                     if !sidebar_open
-                        && ui
-                            .add(
-                                egui::Button::new(RichText::new("Sessions").size(11.5))
-                                    .rounding(6.0),
-                            )
-                            .on_hover_text("Show sidebar (Ctrl+B)")
-                            .clicked()
+                        && icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Sidebar, "Sessions", text_color())
+                                .height(25.0)
+                                .icon_size(14.0)
+                                .text_size(11.5)
+                                .fill(card_bg()),
+                        )
+                        .on_hover_text("Show sidebar (Ctrl+B)")
+                        .clicked()
                     {
                         actions.push(UiAction::ToggleSidebar);
                     }
+                    icons::icon(ui, Icon::Monitor, 16.0, text_dim());
                     ui.label(
                         RichText::new("Local machine")
                             .size(15.0)
@@ -4826,25 +4951,29 @@ impl GuiApp {
                             .color(text_dim()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Search  Ctrl K")
-                                        .size(11.5)
-                                        .color(text_dim()),
-                                )
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Search, "Search", text_dim())
+                                .height(25.0)
+                                .icon_size(14.0)
+                                .text_size(11.5)
                                 .frame(false),
-                            )
-                            .on_hover_text("Command palette (Ctrl+K)")
-                            .clicked()
+                        )
+                        .on_hover_text("Command palette (Ctrl+K)")
+                        .clicked()
                         {
                             actions.push(UiAction::OpenPalette);
                         }
-                        ui.menu_button("Layouts ▾", |ui| {
+                        icons::menu_button(ui, Icon::Layout, "Layouts", text_dim(), |ui| {
                             for preset in LayoutPreset::ALL {
                                 let count = preset.panes();
-                                if ui
-                                    .button(format!("{}  ({} pane{})", preset.label(), count, if count == 1 { "" } else { "s" }))
+                                let label = format!(
+                                    "{}  · {} pane{}",
+                                    preset.label(),
+                                    count,
+                                    if count == 1 { "" } else { "s" }
+                                );
+                                if icons::menu_item(ui, layout_icon(preset), &label, text_color())
                                     .clicked()
                                 {
                                     actions.push(UiAction::LayoutPreset(preset));
@@ -4852,60 +4981,53 @@ impl GuiApp {
                                 }
                             }
                         });
-                        ui.menu_button("Tools ▾", |ui| {
-                            let items: [(&str, UiAction); 11] = [
-                                ("Settings…", UiAction::OpenSettings),
-                                ("Remote files (SFTP)…", UiAction::OpenFiles),
-                                ("Port forwarding…", UiAction::OpenTunnels),
-                                ("Monitoring…", UiAction::OpenMonitor),
-                                ("Known hosts…", UiAction::OpenKnownHosts),
-                                ("Agents (Claude/Codex)…", UiAction::OpenAgents),
-                                ("Approval Center…", UiAction::OpenApprovals),
-                                ("AI assistant…", UiAction::OpenAi),
-                                ("MCP tools…", UiAction::OpenMcp),
-                                ("EC2 / SSM…", UiAction::OpenEc2),
-                                ("Search output…", UiAction::OpenSearch),
+                        icons::menu_button(ui, Icon::Tools, "Tools", text_dim(), |ui| {
+                            let items: [(Icon, &str, UiAction); 11] = [
+                                (Icon::Settings, "Settings…", UiAction::OpenSettings),
+                                (Icon::Folder, "Remote files (SFTP)…", UiAction::OpenFiles),
+                                (Icon::Link, "Port forwarding…", UiAction::OpenTunnels),
+                                (Icon::Activity, "Monitoring…", UiAction::OpenMonitor),
+                                (Icon::Shield, "Known hosts…", UiAction::OpenKnownHosts),
+                                (Icon::Bot, "Agents (Claude / Codex)…", UiAction::OpenAgents),
+                                (Icon::CheckCircle, "Approval Center…", UiAction::OpenApprovals),
+                                (Icon::Sparkles, "AI assistant…", UiAction::OpenAi),
+                                (Icon::Tools, "MCP tools…", UiAction::OpenMcp),
+                                (Icon::Cloud, "EC2 / SSM…", UiAction::OpenEc2),
+                                (Icon::Search, "Search output…", UiAction::OpenSearch),
                             ];
-                            for (label, act) in items {
-                                if ui.button(label).clicked() {
+                            for (ic, label, act) in items {
+                                if icons::menu_item(ui, ic, label, text_color()).clicked() {
                                     actions.push(act);
                                     ui.close_menu();
                                 }
                             }
                         });
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Shortcuts  F1")
-                                        .size(11.5)
-                                        .color(text_dim()),
-                                )
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Keyboard, "Shortcuts", text_dim())
+                                .height(25.0)
+                                .icon_size(14.0)
+                                .text_size(11.5)
                                 .frame(false),
-                            )
-                            .on_hover_text("Keyboard shortcuts (F1)")
-                            .clicked()
+                        )
+                        .on_hover_text("Keyboard shortcuts (F1)")
+                        .clicked()
                         {
                             actions.push(UiAction::ToggleShortcuts);
                         }
-                        let voice_label = if voice_busy {
-                            "● Voice  F9"
+                        let voice_fg = if voice_open { Color32::WHITE } else { text_dim() };
+                        let voice_icon = if voice_busy { Icon::Volume } else { Icon::Mic };
+                        let mut voice_btn = icons::LabelButton::new(voice_icon, "Voice", voice_fg)
+                            .height(26.0)
+                            .icon_size(14.0)
+                            .text_size(11.5)
+                            .rounding(14.0);
+                        if voice_open {
+                            voice_btn = voice_btn.fill(accent_color());
                         } else {
-                            "Voice  F9"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(voice_label).size(11.5).color(
-                                        if voice_open { Color32::WHITE } else { text_dim() },
-                                    ),
-                                )
-                                .fill(if voice_open {
-                                    accent_color()
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .rounding(14.0),
-                            )
+                            voice_btn = voice_btn.frame(false);
+                        }
+                        if icons::label_button(ui, voice_btn)
                             .on_hover_text(
                                 "Voice panel (Ctrl+Shift+U) · hold F9 to talk · auto-read responses",
                             )
@@ -4919,33 +5041,72 @@ impl GuiApp {
                 // Row 2: session chips.
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (id, name, selected, closed, error, running) in &tabs {
-                            let (dot, color) = if *closed {
-                                ("×", text_dim())
+                        for (id, name, selected, closed, error, running, is_ssh) in &tabs {
+                            let dot_color = if *closed {
+                                text_dim()
                             } else if *error {
-                                ("●", red_color())
+                                red_color()
                             } else if *running {
-                                ("●", if *selected { Color32::WHITE } else { green_color() })
+                                if *selected { Color32::WHITE } else { green_color() }
                             } else {
-                                ("●", orange_color())
+                                orange_color()
+                            };
+                            let label_color = if *selected {
+                                Color32::WHITE
+                            } else if *closed {
+                                text_dim()
+                            } else {
+                                text_color()
                             };
                             let fill = if *selected { accent_color() } else { card_bg() };
                             // Custom-drawn pill with click + drag sense so tabs
                             // can be reordered by dragging them.
                             let galley = ui.painter().layout_no_wrap(
-                                format!("{dot} {name}"),
+                                name.clone(),
                                 FontId::proportional(13.0),
-                                color,
+                                label_color,
                             );
-                            let size = galley.size() + Vec2::new(22.0, 9.0);
-                            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                            let pad_l = 10.0;
+                            let dot_w = 8.0;
+                            let icon_w = 14.0;
+                            let gap = 6.0;
+                            let pad_r = 12.0;
+                            let width = pad_l + dot_w + gap + icon_w + gap + galley.size().x + pad_r;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(width, 28.0),
+                                egui::Sense::click_and_drag(),
+                            );
                             let fill = if resp.hovered() && !*selected {
                                 row_active()
                             } else {
                                 fill
                             };
                             ui.painter().rect_filled(rect, 14.0, fill);
-                            ui.painter().galley(rect.min + Vec2::new(11.0, 4.5), galley, color);
+                            let cy = rect.center().y;
+                            ui.painter().circle_filled(
+                                Pos2::new(rect.left() + pad_l + 4.0, cy),
+                                3.2,
+                                dot_color,
+                            );
+                            let ic = if *is_ssh { Icon::Server } else { Icon::Terminal };
+                            icons::paint(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(rect.left() + pad_l + dot_w + gap + icon_w * 0.5, cy),
+                                    Vec2::splat(icon_w),
+                                ),
+                                ic,
+                                13.0,
+                                if *selected { Color32::WHITE } else { text_dim() },
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    rect.left() + pad_l + dot_w + gap + icon_w + gap,
+                                    cy - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                label_color,
+                            );
                             if resp.clicked() {
                                 actions.push(UiAction::FocusTab(*id));
                             }
@@ -4959,30 +5120,30 @@ impl GuiApp {
                                 ui.painter().circle_filled(pos, 3.0, accent_color());
                             }
                             tab_rects.push((*id, rect));
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("×")
-                                            .color(Color32::from_rgb(0x9a, 0xa2, 0xb0)),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Close session (Ctrl+Shift+W)")
-                                .clicked()
+                            if icons::icon_button(
+                                ui,
+                                Icon::Close,
+                                20.0,
+                                "Close session (Ctrl+Shift+W)",
+                                if *selected { Color32::WHITE } else { text_dim() },
+                                row_active(),
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::CloseTab(*id));
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(5.0);
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("+ New").size(11.5).color(text_dim()),
-                                )
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Plus, "New", text_dim())
+                                .height(24.0)
+                                .icon_size(13.0)
+                                .text_size(11.5)
                                 .frame(false),
-                            )
-                            .on_hover_text("New local shell (Ctrl+Shift+N)")
-                            .clicked()
+                        )
+                        .on_hover_text("New local shell (Ctrl+Shift+N)")
+                        .clicked()
                         {
                             actions.push(UiAction::NewTab);
                         }
@@ -5023,12 +5184,13 @@ impl GuiApp {
             })
             .unwrap_or_else(|| "Local".into());
         let (cols, rows) = (self.last_cols, self.last_rows);
-        let voice_state: Option<(String, Color32)> = if self.voice.listening {
-            Some(("● Listening".into(), accent_color()))
+        let is_ssh = detail.starts_with("SSH");
+        let voice_state: Option<(Icon, String, Color32)> = if self.voice.listening {
+            Some((Icon::Mic, "Listening".into(), accent_color()))
         } else if self.voice.tts.is_speaking() {
-            Some(("● Speaking".into(), green_color()))
+            Some((Icon::Volume, "Speaking".into(), green_color()))
         } else if self.voice.muted {
-            Some(("● Voice muted".into(), orange_color()))
+            Some((Icon::Volume, "Voice muted".into(), orange_color()))
         } else {
             None
         };
@@ -5046,7 +5208,13 @@ impl GuiApp {
                         let (badge, _) = status_badge(&status, false);
                         let dot_pos = ui.cursor().left_center() + Vec2::new(4.0, 0.0);
                         ui.painter().circle_filled(dot_pos, 3.5, color);
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
+                        icons::icon(
+                            ui,
+                            if is_ssh { Icon::Server } else { Icon::Monitor },
+                            13.0,
+                            text_dim(),
+                        );
                         if !compact {
                             ui.label(
                                 RichText::new(format!("Local · {detail} · Windows"))
@@ -5070,8 +5238,9 @@ impl GuiApp {
                                     .size(11.0)
                                     .color(text_faint()),
                             );
-                            if let Some((label, color)) = &voice_state {
+                            if let Some((ic, label, color)) = &voice_state {
                                 ui.label(RichText::new(label).size(11.0).color(*color));
+                                icons::icon(ui, *ic, 12.0, *color);
                             }
                             if !compact {
                                 let ready = self
@@ -5100,8 +5269,9 @@ impl GuiApp {
                                     .size(11.0)
                                     .color(text_faint()),
                             );
-                            if let Some((label, color)) = &voice_state {
+                            if let Some((ic, label, color)) = &voice_state {
                                 ui.label(RichText::new(label).size(11.0).color(*color));
+                                icons::icon(ui, *ic, 12.0, *color);
                             }
                         });
                     }
@@ -5128,7 +5298,9 @@ impl GuiApp {
                 let full = ui.available_rect_before_wrap();
                 let Some(layout) = self.layout.clone() else {
                     ui.vertical_centered(|ui| {
-                        ui.add_space((full.height() * 0.26).max(40.0));
+                        ui.add_space((full.height() * 0.22).max(36.0));
+                        icons::logo_widget(ui, 60.0, accent_color(), Color32::WHITE);
+                        ui.add_space(12.0);
                         ui.label(
                             RichText::new("No session open")
                                 .size(22.0)
@@ -5144,21 +5316,37 @@ impl GuiApp {
                             .color(text_dim()),
                         );
                         ui.add_space(18.0);
-                        if ui
-                            .add_sized(
-                                [210.0, 34.0],
-                                egui::Button::new(RichText::new("Open local shell").strong())
-                                    .fill(accent_color())
-                                    .rounding(8.0),
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(
+                                Icon::Terminal,
+                                "Open local shell",
+                                Color32::WHITE,
                             )
-                            .clicked()
+                            .fill(accent_color())
+                            .width(210.0)
+                            .height(36.0)
+                            .icon_size(15.0)
+                            .text_size(13.0)
+                            .strong()
+                            .rounding(8.0),
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::NewTab);
                         }
                         ui.add_space(8.0);
-                        if ui
-                            .add_sized([210.0, 30.0], egui::Button::new("New saved session"))
-                            .clicked()
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Server, "New saved session", text_color())
+                                .fill(card_bg())
+                                .width(210.0)
+                                .height(32.0)
+                                .icon_size(14.0)
+                                .text_size(12.0)
+                                .rounding(8.0),
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::NewProfile);
                         }
@@ -5296,6 +5484,21 @@ impl GuiApp {
                 ],
                 Stroke::new(1.0_f32, border_color()),
             );
+            let title_icon = if detail.starts_with("SSH") {
+                Icon::Server
+            } else {
+                Icon::Terminal
+            };
+            icons::paint(
+                &painter_all,
+                Rect::from_center_size(
+                    Pos2::new(header.left() + 18.0, header.center().y),
+                    Vec2::splat(14.0),
+                ),
+                title_icon,
+                14.0,
+                text_dim(),
+            );
             let title = format!("{:02} · {name}", idx + 1);
             let galley = painter_all.layout_job(egui::text::LayoutJob::simple_singleline(
                 title,
@@ -5303,7 +5506,7 @@ impl GuiApp {
                 text_color(),
             ));
             let title_pos = Pos2::new(
-                header.left() + 12.0,
+                header.left() + 30.0,
                 header.center().y - galley.size().y * 0.5,
             );
             let title_w = galley.size().x;
@@ -5338,16 +5541,24 @@ impl GuiApp {
             let gap = 4.0;
             let mut bx = header.right() - 8.0 - btn_w;
             let by = header.center().y - btn_h * 0.5;
-            let mut defs: Vec<(&str, &str, UiAction)> = vec![
-                ("×", "Close session (Ctrl+Shift+W)", UiAction::CloseTab(id)),
-                ("Z", "Toggle pane zoom (Alt+Enter)", UiAction::ZoomPane(id)),
+            let mut defs: Vec<(Icon, &str, UiAction)> = vec![
                 (
-                    "H",
+                    Icon::Close,
+                    "Close session (Ctrl+Shift+W)",
+                    UiAction::CloseTab(id),
+                ),
+                (
+                    Icon::Maximize,
+                    "Toggle pane zoom (Alt+Enter)",
+                    UiAction::ZoomPane(id),
+                ),
+                (
+                    Icon::SplitHorizontal,
                     "Split stacked (Ctrl+Shift+E)",
                     UiAction::SplitPane(id, SplitDir::Horizontal),
                 ),
                 (
-                    "V",
+                    Icon::SplitVertical,
                     "Split side-by-side (Ctrl+Shift+D)",
                     UiAction::SplitPane(id, SplitDir::Vertical),
                 ),
@@ -5355,17 +5566,21 @@ impl GuiApp {
             if detail.starts_with("SSH") {
                 defs.insert(
                     0,
-                    ("⟳", "Reconnect SSH session", UiAction::ReconnectSession(id)),
+                    (
+                        Icon::Refresh,
+                        "Reconnect SSH session",
+                        UiAction::ReconnectSession(id),
+                    ),
                 );
             }
             let mut buttons_left = header.right() - 8.0;
-            for (label, tip, act) in defs {
+            for (ic, tip, act) in defs {
                 let r = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(btn_w, btn_h));
                 buttons_left = r.left();
                 let resp = ui
                     .interact(
                         r,
-                        ui.id().with(("pane_btn", id, label)),
+                        ui.id().with(("pane_btn", id, ic as u8)),
                         egui::Sense::click(),
                     )
                     .on_hover_text(tip);
@@ -5374,11 +5589,11 @@ impl GuiApp {
                     painter_all.rect(r, 4.0, row_hover(), Stroke::new(1.0_f32, border_color()));
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                painter_all.text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::proportional(11.0),
+                icons::paint(
+                    &painter_all,
+                    r,
+                    ic,
+                    13.0,
                     if hov { Color32::WHITE } else { text_dim() },
                 );
                 if resp.clicked() {
@@ -5389,17 +5604,36 @@ impl GuiApp {
             let info_right = buttons_left - 10.0;
             if info_right - header.left() > 300.0 {
                 let info = if zoomed {
-                    format!("● Local · {detail} · zoomed")
+                    format!("Local · {detail} · zoomed")
                 } else {
-                    format!("● Local · {detail}")
+                    format!("Local · {detail}")
                 };
-                painter_all.text(
-                    Pos2::new(info_right, header.center().y),
-                    Align2::RIGHT_CENTER,
-                    info,
-                    FontId::proportional(11.0),
-                    text_dim(),
-                );
+                let info_galley =
+                    painter_all.layout_no_wrap(info, FontId::proportional(11.0), text_dim());
+                let icon_x = info_right - 7.0;
+                let text_x = icon_x - 8.0 - info_galley.size().x;
+                if text_x - header.left() > 180.0 {
+                    let ic = if detail.starts_with("SSH") {
+                        Icon::Server
+                    } else {
+                        Icon::Monitor
+                    };
+                    icons::paint(
+                        &painter_all,
+                        Rect::from_center_size(
+                            Pos2::new(icon_x, header.center().y),
+                            Vec2::splat(12.0),
+                        ),
+                        ic,
+                        12.0,
+                        text_dim(),
+                    );
+                    painter_all.galley(
+                        Pos2::new(text_x, header.center().y - info_galley.size().y * 0.5),
+                        info_galley,
+                        text_dim(),
+                    );
+                }
             }
             Rect::from_min_max(
                 Pos2::new(full.left() + 1.0, full.top() + header_h),
@@ -5671,36 +5905,61 @@ impl GuiApp {
                     ui.separator();
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Save").strong())
-                                    .fill(accent_color())
-                                    .rounding(6.0),
-                            )
-                            .clicked()
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Save, "Save", Color32::WHITE)
+                                .fill(accent_color())
+                                .height(28.0)
+                                .icon_size(13.0)
+                                .text_size(11.5)
+                                .strong()
+                                .rounding(6.0),
+                        )
+                        .clicked()
                         {
                             action = Some(EditorAction::Save);
                         }
-                        if ui.button("Save & Open").clicked() {
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Play, "Save & Open", text_color())
+                                .fill(card_bg())
+                                .height(28.0)
+                                .icon_size(13.0)
+                                .text_size(11.5)
+                                .rounding(6.0),
+                        )
+                        .clicked()
+                        {
                             action = Some(EditorAction::SaveOpen);
                         }
                         if ed.idx.is_some()
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Delete").color(Color32::WHITE),
-                                    )
+                            && icons::label_button(
+                                ui,
+                                icons::LabelButton::new(Icon::Trash, "Delete", Color32::WHITE)
                                     .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
+                                    .height(28.0)
+                                    .icon_size(13.0)
+                                    .text_size(11.5)
                                     .rounding(6.0),
-                                )
-                                .clicked()
+                            )
+                            .clicked()
                         {
                             action = Some(EditorAction::Delete);
                         }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                if ui.button("Cancel").clicked() {
+                                if icons::label_button(
+                                    ui,
+                                    icons::LabelButton::new(Icon::Close, "Cancel", text_color())
+                                        .fill(card_bg())
+                                        .height(28.0)
+                                        .icon_size(13.0)
+                                        .text_size(11.5)
+                                        .rounding(6.0),
+                                )
+                                .clicked()
+                                {
                                     action = Some(EditorAction::Cancel);
                                 }
                             },
@@ -5736,19 +5995,31 @@ impl GuiApp {
                 ui.weak("Removes it from config.toml. Open tabs are kept.");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Delete").strong().color(Color32::WHITE),
-                            )
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Trash, "Delete", Color32::WHITE)
                             .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .strong()
                             .rounding(6.0),
-                        )
-                        .clicked()
+                    )
+                    .clicked()
                     {
                         act = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Close, "Cancel", text_color())
+                            .fill(card_bg())
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .rounding(6.0),
+                    )
+                    .clicked()
+                    {
                         act = Some(false);
                     }
                 });
@@ -5789,17 +6060,18 @@ impl GuiApp {
             )
             .show_animated(ctx, open, |ui| {
                 ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Mic, 19.0, accent_color());
                     ui.label(RichText::new("Voice").size(17.0).strong().color(text_color()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Close").size(10.5).color(text_dim()),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Hide voice panel (Ctrl+Shift+U)")
-                            .clicked()
+                        if icons::icon_button(
+                            ui,
+                            Icon::Close,
+                            22.0,
+                            "Hide voice panel (Ctrl+Shift+U)",
+                            text_dim(),
+                            row_hover(),
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::ToggleVoice);
                         }
@@ -5812,16 +6084,19 @@ impl GuiApp {
                 );
                 ui.add_space(6.0);
 
-                let (status, color) = if self.voice.listening {
-                    ("● Listening…", accent_color())
+                let (status_icon, status, color) = if self.voice.listening {
+                    (Icon::Mic, "Listening…", accent_color())
                 } else if self.voice.tts.is_speaking() {
-                    ("● Speaking…", green_color())
+                    (Icon::Volume, "Speaking…", green_color())
                 } else if self.voice.muted {
-                    ("● Paused (muted)", orange_color())
+                    (Icon::Pause, "Paused (muted)", orange_color())
                 } else {
-                    ("● Ready", green_color())
+                    (Icon::CheckCircle, "Ready", green_color())
                 };
-                ui.label(RichText::new(status).size(12.0).color(color));
+                ui.horizontal(|ui| {
+                    icons::icon(ui, status_icon, 14.0, color);
+                    ui.label(RichText::new(status).size(12.0).color(color));
+                });
                 ui.label(
                     RichText::new(format!("Target: {target}"))
                         .size(11.0)
@@ -5830,16 +6105,21 @@ impl GuiApp {
                 ui.add_space(8.0);
 
                 // Push to talk.
+                let voice_w = ui.available_width();
                 if self.voice.listening {
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 32.0],
-                            egui::Button::new(RichText::new("■ Stop listening").strong())
-                                .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
-                                .rounding(8.0),
-                        )
-                        .on_hover_text("Stop dictation and send the transcript")
-                        .clicked()
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Stop, "Stop listening", Color32::WHITE)
+                            .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
+                            .width(voice_w)
+                            .height(34.0)
+                            .icon_size(14.0)
+                            .text_size(12.5)
+                            .strong()
+                            .rounding(8.0),
+                    )
+                    .on_hover_text("Stop dictation and send the transcript")
+                    .clicked()
                     {
                         stop_req = true;
                     }
@@ -5848,15 +6128,19 @@ impl GuiApp {
                             .size(10.5)
                             .color(text_dim()),
                     );
-                } else if ui
-                    .add_sized(
-                        [ui.available_width(), 32.0],
-                        egui::Button::new(RichText::new("Start listening  (hold F9)").strong())
-                            .fill(accent_color())
-                            .rounding(8.0),
-                    )
-                    .on_hover_text("Windows dictation via System.Speech")
-                    .clicked()
+                } else if icons::label_button(
+                    ui,
+                    icons::LabelButton::new(Icon::Mic, "Start listening (hold F9)", Color32::WHITE)
+                        .fill(accent_color())
+                        .width(voice_w)
+                        .height(34.0)
+                        .icon_size(14.0)
+                        .text_size(12.5)
+                        .strong()
+                        .rounding(8.0),
+                )
+                .on_hover_text("Windows dictation via System.Speech")
+                .clicked()
                 {
                     start_req = true;
                 }
@@ -5880,12 +6164,15 @@ impl GuiApp {
                 ui.add_space(8.0);
 
                 // Transcript.
-                ui.label(
-                    RichText::new("VOICE TRANSCRIPT")
-                        .size(10.5)
-                        .strong()
-                        .color(text_faint()),
-                );
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::File, 12.0, text_faint());
+                    ui.label(
+                        RichText::new("VOICE TRANSCRIPT")
+                            .size(10.5)
+                            .strong()
+                            .color(text_faint()),
+                    );
+                });
                 ui.add(
                     egui::TextEdit::multiline(&mut self.voice.transcript)
                         .hint_text("Say something, or type a prompt/command here…")
@@ -5893,17 +6180,31 @@ impl GuiApp {
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Send to terminal").strong())
-                                .fill(accent_color())
-                                .rounding(6.0),
-                        )
-                        .clicked()
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Send, "Send to terminal", Color32::WHITE)
+                            .fill(accent_color())
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .strong()
+                            .rounding(6.0),
+                    )
+                    .clicked()
                     {
                         send_req = true;
                     }
-                    if ui.button("Clear").clicked() {
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Trash, "Clear", text_dim())
+                            .fill(card_bg())
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .rounding(6.0),
+                    )
+                    .clicked()
+                    {
                         self.voice.transcript.clear();
                     }
                 });
@@ -5913,12 +6214,15 @@ impl GuiApp {
                 ui.add_space(4.0);
 
                 // Speech output settings.
-                ui.label(
-                    RichText::new("SPEECH OUTPUT")
-                        .size(10.5)
-                        .strong()
-                        .color(text_faint()),
-                );
+                ui.horizontal(|ui| {
+                    icons::icon(ui, Icon::Volume, 12.0, text_faint());
+                    ui.label(
+                        RichText::new("SPEECH OUTPUT")
+                            .size(10.5)
+                            .strong()
+                            .color(text_faint()),
+                    );
+                });
                 ui.checkbox(&mut self.voice.auto_read, "Auto-read responses (active session)");
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Reading mode").size(11.5).color(text_dim()));
@@ -5966,10 +6270,30 @@ impl GuiApp {
                     ui.add(egui::Slider::new(&mut self.voice.rate, -5..=5));
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Test voice").clicked() {
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Play, "Test voice", text_color())
+                            .fill(card_bg())
+                            .height(27.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .rounding(6.0),
+                    )
+                    .clicked()
+                    {
                         test_req = true;
                     }
-                    if ui.button("Stop speaking").clicked() {
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Stop, "Stop speaking", text_color())
+                            .fill(card_bg())
+                            .height(27.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .rounding(6.0),
+                    )
+                    .clicked()
+                    {
                         stop_speech_req = true;
                     }
                 });
@@ -6059,19 +6383,31 @@ impl GuiApp {
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Run command").strong().color(Color32::WHITE),
-                            )
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Play, "Run command", Color32::WHITE)
                             .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .strong()
                             .rounding(6.0),
-                        )
-                        .clicked()
+                    )
+                    .clicked()
                     {
                         act = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if icons::label_button(
+                        ui,
+                        icons::LabelButton::new(Icon::Close, "Cancel", text_color())
+                            .fill(card_bg())
+                            .height(28.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .rounding(6.0),
+                    )
+                    .clicked()
+                    {
                         act = Some(false);
                     }
                 });
@@ -6325,34 +6661,17 @@ impl GuiApp {
                     ui.separator();
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Save").strong())
-                                    .fill(accent_color())
-                                    .rounding(6.0),
-                            )
-                            .clicked()
-                        {
+                        if btn_primary(ui, Icon::Save, "Save").clicked() {
                             action = Some(EditorAction::Save);
                         }
-                        if ui.button("Save & Open").clicked() {
+                        if btn_secondary(ui, Icon::Play, "Save & Open").clicked() {
                             action = Some(EditorAction::SaveOpen);
                         }
-                        if ed.idx.is_some()
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Delete").color(Color32::WHITE),
-                                    )
-                                    .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
-                                    .rounding(6.0),
-                                )
-                                .clicked()
-                        {
+                        if ed.idx.is_some() && btn_danger(ui, Icon::Trash, "Delete").clicked() {
                             action = Some(EditorAction::Delete);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Cancel").clicked() {
+                            if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
                                 action = Some(EditorAction::Cancel);
                             }
                         });
@@ -6466,7 +6785,7 @@ impl GuiApp {
                                     }
                                 }
                             });
-                        if ui.button("Refresh").clicked() {
+                        if btn_secondary(ui, Icon::Refresh, "Refresh").clicked() {
                             refresh = true;
                         }
                     });
@@ -6477,14 +6796,7 @@ impl GuiApp {
                                 .hint_text("new tmux session name (e.g. claude)")
                                 .desired_width(240.0),
                         );
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Create").strong())
-                                    .fill(accent_color())
-                                    .rounding(6.0),
-                            )
-                            .clicked()
-                        {
+                        if btn_primary(ui, Icon::Plus, "Create").clicked() {
                             create_req = true;
                         }
                         if tui.loading {
@@ -6520,34 +6832,41 @@ impl GuiApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Kill")
-                                                            .size(11.0)
-                                                            .color(red_color()),
-                                                    )
-                                                    .frame(false),
+                                            if icons::label_button(
+                                                ui,
+                                                icons::LabelButton::new(
+                                                    Icon::Trash,
+                                                    "Kill",
+                                                    red_color(),
                                                 )
-                                                .on_hover_text("tmux kill-session")
-                                                .clicked()
+                                                .height(24.0)
+                                                .icon_size(12.0)
+                                                .text_size(11.0)
+                                                .frame(false),
+                                            )
+                                            .on_hover_text("tmux kill-session")
+                                            .clicked()
                                             {
                                                 kill_req = Some(s.name.clone());
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Attach")
-                                                            .strong()
-                                                            .size(11.0),
-                                                    )
-                                                    .fill(accent_color())
-                                                    .rounding(6.0),
+                                            if icons::label_button(
+                                                ui,
+                                                icons::LabelButton::new(
+                                                    Icon::Play,
+                                                    "Attach",
+                                                    Color32::WHITE,
                                                 )
-                                                .on_hover_text(
-                                                    "Open an SSH tab attached to this tmux session",
-                                                )
-                                                .clicked()
+                                                .fill(accent_color())
+                                                .height(25.0)
+                                                .icon_size(12.0)
+                                                .text_size(11.0)
+                                                .strong()
+                                                .rounding(6.0),
+                                            )
+                                            .on_hover_text(
+                                                "Open an SSH tab attached to this tmux session",
+                                            )
+                                            .clicked()
                                             {
                                                 attach_req = Some(s.name.clone());
                                             }
@@ -6567,7 +6886,7 @@ impl GuiApp {
                             .color(text_faint()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Close").clicked() {
+                            if btn_secondary(ui, Icon::Close, "Close").clicked() {
                                 close = true;
                             }
                         });
@@ -6628,7 +6947,7 @@ impl GuiApp {
                     {
                         act = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
                         act = Some(false);
                     }
                 });
@@ -6998,13 +7317,10 @@ impl GuiApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("Save").strong()).fill(accent_color()))
-                        .clicked()
-                    {
+                    if btn_primary(ui, Icon::Save, "Save").clicked() {
                         save = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
                         cancel = true;
                     }
                     if let Some(e) = &validate_error {
@@ -7116,12 +7432,12 @@ impl GuiApp {
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Copy selected line").clicked() {
+                    if btn_secondary(ui, Icon::Copy, "Copy selected line").clicked() {
                         if let Some(h) = hits.get(self.tools.search_selected) {
                             copy = Some(h.text.clone());
                         }
                     }
-                    if ui.button("Close").clicked() {
+                    if btn_secondary(ui, Icon::Close, "Close").clicked() {
                         close_clicked = true;
                     }
                     ui.label(
@@ -7199,19 +7515,19 @@ impl GuiApp {
                                     ui.selectable_value(&mut tools.files_profile, Some(*i), name);
                                 }
                             });
-                        if ui.button("Connect / Refresh").clicked() {
+                        if btn_secondary(ui, Icon::Refresh, "Connect / Refresh").clicked() {
                             cmd = Some(FileCmd::List(tools.files_path.clone()));
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Path");
                         ui.add(
-                            egui::TextEdit::singleline(&mut tools.files_path).desired_width(300.0),
+                            egui::TextEdit::singleline(&mut tools.files_path).desired_width(280.0),
                         );
-                        if ui.button("Go").clicked() {
+                        if btn_secondary(ui, Icon::ArrowRight, "Go").clicked() {
                             cmd = Some(FileCmd::List(tools.files_path.clone()));
                         }
-                        if ui.button("Up").clicked() {
+                        if btn_secondary(ui, Icon::Upload, "Up").clicked() {
                             let up = transfer::normalize_path(&format!(
                                 "{}/..",
                                 tools.files_path.trim_end_matches('/')
@@ -7252,24 +7568,39 @@ impl GuiApp {
                     ui.separator();
                     egui::ScrollArea::both().max_height(240.0).show(ui, |ui| {
                         for entry in &tools.files_entries {
-                            let icon = if entry.is_dir { "📁" } else { "📄" };
                             let size = if entry.is_dir {
                                 String::new()
                             } else {
-                                format!("  {} B", entry.size)
+                                format!("  · {} B", entry.size)
                             };
                             let selected =
                                 tools.files_selected.as_deref() == Some(entry.path.as_str());
-                            let label = format!("{icon} {}{size}", entry.name);
-                            if ui.selectable_label(selected, label).clicked() {
-                                tools.files_selected = Some(entry.path.clone());
-                                if entry.is_dir {
-                                    tools.files_path = entry.path.clone();
-                                    cmd = Some(FileCmd::List(entry.path.clone()));
-                                } else {
-                                    cmd = Some(FileCmd::Read(entry.path.clone()));
+                            let label = format!("{}{size}", entry.name);
+                            ui.horizontal(|ui| {
+                                icons::icon(
+                                    ui,
+                                    if entry.is_dir {
+                                        Icon::Folder
+                                    } else {
+                                        Icon::File
+                                    },
+                                    14.0,
+                                    if entry.is_dir {
+                                        orange_color()
+                                    } else {
+                                        text_dim()
+                                    },
+                                );
+                                if ui.selectable_label(selected, label).clicked() {
+                                    tools.files_selected = Some(entry.path.clone());
+                                    if entry.is_dir {
+                                        tools.files_path = entry.path.clone();
+                                        cmd = Some(FileCmd::List(entry.path.clone()));
+                                    } else {
+                                        cmd = Some(FileCmd::Read(entry.path.clone()));
+                                    }
                                 }
-                            }
+                            });
                         }
                         if tools.files_entries.is_empty() && !tools.files_loading {
                             ui.label(RichText::new("(empty or not connected)").color(text_dim()));
@@ -7282,12 +7613,12 @@ impl GuiApp {
                         ui.label(RichText::new(sel_label).size(11.0).monospace());
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Open / Edit").clicked() {
+                        if btn_secondary(ui, Icon::Edit, "Open / Edit").clicked() {
                             if let Some(p) = &selected {
                                 cmd = Some(FileCmd::Read(p.clone()));
                             }
                         }
-                        if ui.button("Download to local").clicked() {
+                        if btn_secondary(ui, Icon::Download, "Download").clicked() {
                             if let (Some(remote), false) =
                                 (&selected, tools.files_local_path.trim().is_empty())
                             {
@@ -7304,7 +7635,17 @@ impl GuiApp {
                                 });
                             }
                         }
-                        if ui.button("Delete selected").clicked() {
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Trash, "Delete", red_color())
+                                .fill(card_bg())
+                                .height(28.0)
+                                .icon_size(13.0)
+                                .text_size(11.5)
+                                .rounding(6.0),
+                        )
+                        .clicked()
+                        {
                             if let Some(p) = &selected {
                                 let is_dir = tools
                                     .files_entries
@@ -7322,7 +7663,7 @@ impl GuiApp {
                                 .hint_text("C:/Users/me/file.txt")
                                 .desired_width(250.0),
                         );
-                        if ui.button("Upload to this folder").clicked() {
+                        if btn_secondary(ui, Icon::Upload, "Upload to this folder").clicked() {
                             let local = tools.files_local_path.trim().to_string();
                             if !local.is_empty() {
                                 let name = std::path::Path::new(&local)
@@ -7347,7 +7688,7 @@ impl GuiApp {
                             egui::TextEdit::singleline(&mut tools.files_new_path)
                                 .desired_width(200.0),
                         );
-                        if ui.button("Create").clicked() {
+                        if btn_primary(ui, Icon::FolderPlus, "Create").clicked() {
                             let n = tools.files_new_path.trim().to_string();
                             if !n.is_empty() {
                                 let remote = format!(
@@ -7367,7 +7708,7 @@ impl GuiApp {
                                 .hint_text("new-name")
                                 .desired_width(200.0),
                         );
-                        if ui.button("Rename").clicked() {
+                        if btn_secondary(ui, Icon::Edit, "Rename").clicked() {
                             if let Some(old) = &selected {
                                 let new_name = tools
                                     .files_rename_to
@@ -7392,7 +7733,7 @@ impl GuiApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut tools.files_mode).desired_width(70.0),
                         );
-                        if ui.button("Chmod selected").clicked() {
+                        if btn_secondary(ui, Icon::Lock, "Chmod selected").clicked() {
                             if let Some(path) = &selected {
                                 match transfer::parse_mode(&tools.files_mode) {
                                     Ok(mode) => cmd = Some(FileCmd::Chmod(path.clone(), mode)),
@@ -7424,16 +7765,10 @@ impl GuiApp {
                             );
                         });
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Save").strong())
-                                    .fill(accent_color()),
-                            )
-                            .clicked()
-                        {
+                        if btn_primary(ui, Icon::Save, "Save").clicked() {
                             save = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
                             edit_cancel = true;
                         }
                     });
@@ -7507,10 +7842,11 @@ impl GuiApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if running.get(i).copied().unwrap_or(false) {
-                                                if ui.button("Stop").clicked() {
+                                                if btn_secondary(ui, Icon::Stop, "Stop").clicked() {
                                                     actions.push(UiAction::OpenTunnel(i));
                                                 }
-                                            } else if ui.button("Start").clicked() {
+                                            } else if btn_primary(ui, Icon::Play, "Start").clicked()
+                                            {
                                                 actions.push(UiAction::OpenTunnel(i));
                                             }
                                             if ui.button("Edit").clicked() {
@@ -7689,13 +8025,10 @@ impl GuiApp {
                     ui.colored_label(red_color(), e);
                 }
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("Save").strong()).fill(accent_color()))
-                        .clicked()
-                    {
+                    if btn_primary(ui, Icon::Save, "Save").clicked() {
                         save = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
                         keep = false;
                     }
                 });
@@ -7796,7 +8129,7 @@ impl GuiApp {
                                 ui.selectable_value(&mut tools.monitor_profile, Some(*i), name);
                             }
                         });
-                    if ui.button("Refresh").clicked() {
+                    if btn_secondary(ui, Icon::Refresh, "Refresh").clicked() {
                         refresh = true;
                     }
                     if tools.monitor_loading {
@@ -7950,7 +8283,7 @@ impl GuiApp {
                     .color(text_faint()),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Refresh").clicked() {
+                    if btn_secondary(ui, Icon::Refresh, "Refresh").clicked() {
                         refresh = true;
                     }
                     ui.label(
@@ -7980,10 +8313,15 @@ impl GuiApp {
                                         .size(10.5)
                                         .color(text_dim()),
                                 );
-                                if ui
-                                    .small_button("Remove")
-                                    .on_hover_text("Delete this known_hosts entry")
-                                    .clicked()
+                                if icons::icon_button(
+                                    ui,
+                                    Icon::Trash,
+                                    22.0,
+                                    "Delete this known_hosts entry",
+                                    red_color(),
+                                    row_hover(),
+                                )
+                                .clicked()
                                 {
                                     remove_line = Some(entry.line);
                                 }
@@ -8036,10 +8374,10 @@ impl GuiApp {
                                 .hint_text("default")
                                 .desired_width(140.0),
                         );
-                        if ui.button("Refresh").clicked() {
+                        if btn_secondary(ui, Icon::Refresh, "Refresh").clicked() {
                             refresh = true;
                         }
-                        if ui.button("AWS SSO login…").clicked() {
+                        if btn_secondary(ui, Icon::Key, "AWS SSO login…").clicked() {
                             open_sso = true;
                         }
                         if tools.ec2_loading {
@@ -8261,7 +8599,7 @@ impl GuiApp {
                                     ui.selectable_value(&mut tools.agent_profile, Some(*i), name);
                                 }
                             });
-                        if ui.button("Refresh").clicked() {
+                        if btn_secondary(ui, Icon::Refresh, "Refresh").clicked() {
                             refresh = true;
                         }
                         if tools.agent_loading {
@@ -8290,10 +8628,7 @@ impl GuiApp {
                                 .hint_text("feat-x (optional)")
                                 .desired_width(110.0),
                         );
-                        if ui
-                            .add(egui::Button::new(RichText::new("Start agent").strong()).fill(accent_color()))
-                            .clicked()
-                        {
+                        if btn_primary(ui, Icon::Bot, "Start agent").clicked() {
                             start = true;
                         }
                     });
@@ -8321,10 +8656,10 @@ impl GuiApp {
                                 ui.label(RichText::new(label).color(color).size(11.0));
                                 ui.label(RichText::new(&s.name).monospace());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("Attach").clicked() {
+                                    if btn_secondary(ui, Icon::Play, "Attach").clicked() {
                                         attach = Some(s.name.clone());
                                     }
-                                    if ui.button("Stop").clicked() {
+                                    if btn_secondary(ui, Icon::Stop, "Stop").clicked() {
                                         stop = Some(s.name.clone());
                                     }
                                 });
@@ -8433,18 +8768,38 @@ impl GuiApp {
                                 });
                                 ui.label(RichText::new(&r.description).monospace().size(11.5));
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(RichText::new("Approve").strong())
-                                                .fill(green_color()),
+                                    if icons::label_button(
+                                        ui,
+                                        icons::LabelButton::new(
+                                            Icon::CheckCircle,
+                                            "Approve",
+                                            Color32::WHITE,
                                         )
-                                        .clicked()
+                                        .fill(green_color())
+                                        .height(28.0)
+                                        .icon_size(13.0)
+                                        .text_size(11.5)
+                                        .strong()
+                                        .rounding(6.0),
+                                    )
+                                    .clicked()
                                     {
                                         decision = Some((r.id, true));
                                     }
-                                    if ui
-                                        .add(egui::Button::new("Deny").fill(red_color()))
-                                        .clicked()
+                                    if icons::label_button(
+                                        ui,
+                                        icons::LabelButton::new(
+                                            Icon::XCircle,
+                                            "Deny",
+                                            Color32::WHITE,
+                                        )
+                                        .fill(red_color())
+                                        .height(28.0)
+                                        .icon_size(13.0)
+                                        .text_size(11.5)
+                                        .rounding(6.0),
+                                    )
+                                    .clicked()
                                     {
                                         decision = Some((r.id, false));
                                     }
@@ -8521,7 +8876,8 @@ impl GuiApp {
                             "Include active terminal output",
                         );
                         ui.checkbox(&mut tools.ai_include_project, "Project RAG");
-                        if ui.button("Explain error from terminal").clicked() {
+                        if btn_secondary(ui, Icon::Warning, "Explain error from terminal").clicked()
+                        {
                             ask = Some(Some(
                                 "Explain the error in this terminal output and how to fix it."
                                     .to_string(),
@@ -8544,13 +8900,7 @@ impl GuiApp {
                             .hint_text("Ask about the error, a command, or your project…"),
                     );
                     ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Ask").strong())
-                                    .fill(accent_color()),
-                            )
-                            .clicked()
-                        {
+                        if btn_primary(ui, Icon::Send, "Ask").clicked() {
                             ask = Some(None);
                         }
                         if tools.ai_loading {
@@ -8582,10 +8932,10 @@ impl GuiApp {
                         });
                     if let Some(ans) = &tools.ai_answer {
                         ui.horizontal(|ui| {
-                            if ui.button("Copy answer").clicked() {
+                            if btn_secondary(ui, Icon::Copy, "Copy answer").clicked() {
                                 copy = Some(ans.clone());
                             }
-                            if ui.button("Send answer to terminal").clicked() {
+                            if btn_secondary(ui, Icon::Send, "Send answer to terminal").clicked() {
                                 send = Some(ans.clone());
                             }
                         });
@@ -8695,13 +9045,7 @@ impl GuiApp {
                             .desired_rows(4)
                             .desired_width(580.0),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Call tool").strong())
-                                .fill(accent_color()),
-                        )
-                        .clicked()
-                    {
+                    if btn_primary(ui, Icon::Tools, "Call tool").clicked() {
                         call_tool = true;
                     }
                     ui.separator();
@@ -8811,6 +9155,17 @@ impl GuiApp {
                                         .show(ui, |ui| {
                                             ui.set_min_width(ui.available_width());
                                             ui.horizontal(|ui| {
+                                                icons::icon(
+                                                    ui,
+                                                    action_icon(it.action),
+                                                    15.0,
+                                                    if selected {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        text_dim()
+                                                    },
+                                                );
+                                                ui.add_space(2.0);
                                                 ui.label(
                                                     RichText::new(&it.label).size(13.0).color(
                                                         if selected {
@@ -9195,16 +9550,41 @@ fn draw_session_row(
         ui.painter().rect_filled(rect, 6.0, row_hover());
     }
 
-    let dot = Pos2::new(rect.left() + 15.0, rect.center().y);
+    // Connection tile: terminal/server glyph with a live status pip.
+    let tile = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, rect.center().y - 12.0),
+        Vec2::splat(24.0),
+    );
+    ui.painter()
+        .rect_filled(tile, 7.0, if is_active { card_bg() } else { row_hover() });
+    let glyph = if p.local {
+        Icon::Terminal
+    } else {
+        Icon::Server
+    };
+    icons::paint(
+        ui.painter(),
+        tile,
+        glyph,
+        14.0,
+        if is_active {
+            accent_color()
+        } else {
+            text_dim()
+        },
+    );
+    let dot = Pos2::new(tile.right() - 2.0, tile.bottom() - 2.0);
     let dot_color = if is_open {
         green_color()
     } else {
-        Color32::from_rgb(0x5c, 0x63, 0x70)
+        Color32::from_rgb(0x6b, 0x74, 0x84)
     };
-    ui.painter().circle_filled(dot, 4.0, dot_color);
+    ui.painter()
+        .circle_filled(dot, 4.4, if is_active { row_active() } else { panel_bg() });
+    ui.painter().circle_filled(dot, 3.0, dot_color);
 
-    let text_left = rect.left() + 28.0;
-    let btn_area = 66.0;
+    let text_left = rect.left() + 40.0;
+    let btn_area = 68.0;
     let max_chars = (((rect.right() - btn_area - text_left) / 7.6).floor() as usize).max(4);
     let name = truncate_chars(&p.name, max_chars);
     let name_color = if is_active {
@@ -9231,37 +9611,29 @@ fn draw_session_row(
         text_dim(),
     );
 
-    let by = rect.center().y - 10.0;
-    let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, by), Vec2::new(22.0, 20.0));
-    let edit_rect = Rect::from_min_size(Pos2::new(rect.right() - 58.0, by), Vec2::new(33.0, 20.0));
-    let mut del_clicked = false;
-    let mut edit_clicked = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        let del = ui
-            .put(
-                del_rect,
-                egui::Button::new(
-                    RichText::new("×")
-                        .size(15.0)
-                        .color(Color32::from_rgb(0xd0, 0xd6, 0xe0)),
-                )
-                .frame(false),
-            )
-            .on_hover_text("Delete saved session");
-        let edit = ui
-            .put(
-                edit_rect,
-                egui::Button::new(
-                    RichText::new("Edit")
-                        .size(10.5)
-                        .color(Color32::from_rgb(0xd0, 0xd6, 0xe0)),
-                )
-                .frame(false),
-            )
-            .on_hover_text("Edit saved session");
-        del_clicked = del.clicked();
-        edit_clicked = edit.clicked();
-    });
+    let by = rect.center().y - 11.0;
+    let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, by), Vec2::new(22.0, 22.0));
+    let edit_rect = Rect::from_min_size(Pos2::new(rect.right() - 54.0, by), Vec2::new(22.0, 22.0));
+    let del = icons::icon_button_at(
+        ui,
+        del_rect,
+        Icon::Trash,
+        "Delete saved session",
+        false,
+        text_dim(),
+        row_active(),
+    );
+    let edit = icons::icon_button_at(
+        ui,
+        edit_rect,
+        Icon::Edit,
+        "Edit saved session",
+        false,
+        text_dim(),
+        row_active(),
+    );
+    let del_clicked = del.clicked();
+    let edit_clicked = edit.clicked();
 
     if del_clicked {
         actions.push(UiAction::DeleteProfile(idx));
@@ -9282,7 +9654,13 @@ fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &m
     if hovered {
         ui.painter().rect_filled(rect, 6.0, row_hover());
     }
-    let text_left = rect.left() + 10.0;
+    let tile = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0, rect.center().y - 10.0),
+        Vec2::splat(20.0),
+    );
+    ui.painter().rect_filled(tile, 6.0, row_active());
+    icons::paint(ui.painter(), tile, Icon::Folder, 13.0, orange_color());
+    let text_left = rect.left() + 34.0;
     let btn_area = 62.0;
     let max_chars = (((rect.right() - btn_area - text_left) / 7.2).floor() as usize).max(4);
     ui.painter().text(
@@ -9309,37 +9687,29 @@ fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &m
         FontId::proportional(10.0),
         text_dim(),
     );
-    let by = rect.center().y - 10.0;
-    let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, by), Vec2::new(22.0, 20.0));
-    let edit_rect = Rect::from_min_size(Pos2::new(rect.right() - 56.0, by), Vec2::new(30.0, 20.0));
-    let mut del_clicked = false;
-    let mut edit_clicked = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        let del = ui
-            .put(
-                del_rect,
-                egui::Button::new(
-                    RichText::new("×")
-                        .size(15.0)
-                        .color(Color32::from_rgb(0xd0, 0xd6, 0xe0)),
-                )
-                .frame(false),
-            )
-            .on_hover_text("Delete workspace");
-        let edit = ui
-            .put(
-                edit_rect,
-                egui::Button::new(
-                    RichText::new("Edit")
-                        .size(10.0)
-                        .color(Color32::from_rgb(0xd0, 0xd6, 0xe0)),
-                )
-                .frame(false),
-            )
-            .on_hover_text("Edit workspace");
-        del_clicked = del.clicked();
-        edit_clicked = edit.clicked();
-    });
+    let by = rect.center().y - 11.0;
+    let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, by), Vec2::new(22.0, 22.0));
+    let edit_rect = Rect::from_min_size(Pos2::new(rect.right() - 54.0, by), Vec2::new(22.0, 22.0));
+    let del = icons::icon_button_at(
+        ui,
+        del_rect,
+        Icon::Trash,
+        "Delete workspace",
+        false,
+        text_dim(),
+        row_active(),
+    );
+    let edit = icons::icon_button_at(
+        ui,
+        edit_rect,
+        Icon::Edit,
+        "Edit workspace",
+        false,
+        text_dim(),
+        row_active(),
+    );
+    let del_clicked = del.clicked();
+    let edit_clicked = edit.clicked();
     if del_clicked {
         actions.push(UiAction::DeleteWorkspace(idx));
     } else if edit_clicked {
