@@ -1391,6 +1391,16 @@ fn effective_ui_theme(saved: AppTheme, settings_open: bool, draft: AppTheme) -> 
     if settings_open { draft } else { saved }
 }
 
+/// Font size painted for a pane. While Settings is open the draft default
+/// previews across panes; closing/cancelling falls back to per-pane sizes.
+fn effective_pane_font_size(session_font: f32, settings_open: bool, draft_font: f32) -> f32 {
+    if settings_open {
+        AppSettings::clamped_font_size(draft_font)
+    } else {
+        session_font
+    }
+}
+
 /// Apply the selected TermFlow theme (dark default, or light) + compact spacing.
 fn configure_style(ctx: &egui::Context, theme: AppTheme) {
     let light = theme == AppTheme::Light;
@@ -5529,6 +5539,8 @@ impl GuiApp {
         let Some(idx) = self.sessions.iter().position(|s| s.id == id) else {
             return;
         };
+        let settings_open = self.tools.settings_open;
+        let draft_font = self.tools.settings_draft.font_size;
         let (name, stat, closed, detail, font_size) = {
             let s = &self.sessions[idx];
             (
@@ -5536,7 +5548,7 @@ impl GuiApp {
                 s.status.clone(),
                 s.closed,
                 s.detail.clone(),
-                s.font_size,
+                effective_pane_font_size(s.font_size, settings_open, draft_font),
             )
         };
         let painter_all = ui.painter_at(full);
@@ -7111,15 +7123,22 @@ impl GuiApp {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label("Terminal font size (default)");
-                                ui.add(
-                                    egui::Slider::new(&mut draft.font_size, 9.0..=28.0)
-                                        .step_by(1.0),
-                                );
+                                let changed = ui
+                                    .add(
+                                        egui::Slider::new(&mut draft.font_size, 9.0..=28.0)
+                                            .step_by(1.0),
+                                    )
+                                    .changed();
+                                if changed {
+                                    draft.font_size =
+                                        AppSettings::clamped_font_size(draft.font_size);
+                                    ctx.request_repaint();
+                                }
                                 ui.label(format!("{:.0}px", draft.font_size));
                             });
                             ui.label(
                                 RichText::new(
-                                    "Per-pane override: Ctrl+= / Ctrl+- adjusts the focused pane.",
+                                    "Preview applies immediately. Save stores it; Cancel reloads the saved font size. Per-pane override: Ctrl+= / Ctrl+- adjusts the focused pane.",
                                 )
                                 .size(11.0)
                                 .color(text_dim()),
@@ -10267,6 +10286,15 @@ mod tests {
         configure_style(&ctx, AppTheme::Dark);
         assert!(!is_light_theme());
         assert_eq!(idx_to_color(1), Color32::from_rgb(197, 15, 31));
+    }
+
+    #[test]
+    fn open_settings_previews_draft_font_size() {
+        assert_eq!(effective_pane_font_size(15.0, false, 22.0), 15.0);
+        assert_eq!(effective_pane_font_size(15.0, true, 22.0), 22.0);
+        // Draft values are still clamped if set outside the slider range.
+        assert_eq!(effective_pane_font_size(15.0, true, 99.0), 28.0);
+        assert_eq!(effective_pane_font_size(15.0, true, 2.0), 9.0);
     }
 
     #[test]
