@@ -228,6 +228,21 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
 - **Cross-platform secrets**: Unix AES-256-GCM (`file:` prefix) using a mode
   0600 per-user key file; Windows DPAPI unchanged.
 
+- **X11 forwarding** (`ssh.rs`): when `DISPLAY` is set, interactive SSH
+  sessions request `x11-req` (MIT-MAGIC-COOKIE-1, optional
+  `DECKTERM_X11_COOKIE`) and `server_channel_open_x11` bridges server-opened
+  channels to the local X server TCP port; endpoint parsing is unit tested.
+- **AWS SSO device flow** (`aws_sso.rs`, EC2 dialog): register public OIDC
+  client, device authorization, poll token, write AWS-CLI-compatible
+  `~/.aws/sso/cache/<sha1(startUrl)>.json`; E2E against a mock OIDC server.
+- **Agent transcripts** (`agent.rs`): parse Claude Code
+  `~/.claude/projects/*/*.jsonl` and Codex rollout JSONL for real token/cost
+  usage, fetched over SSH when tmux capture lacks usage.
+- **SFTP**: progress callbacks/bar with byte counters, chmod (octal), symlink
+  creation; recursive progress E2E.
+- **MCP**: prompts list/get and HTTP headers; monitoring histories persisted per
+  profile; Windows toast notifications in addition to beeps.
+
 ## Known limitations / roadmap
 
 - **Windows-first:** local PTYs use ConPTY and voice uses SAPI/System.Speech;

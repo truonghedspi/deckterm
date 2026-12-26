@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use crate::agent::{self, AgentKind};
 use crate::ai::{self, ChatMessage};
 use crate::app::{SessionKind, SessionMsg, SessionSpec};
+use crate::aws_sso;
 use crate::config::{Config, Profile, UiState, Workspace};
 use crate::ec2;
 use crate::history::{self, CommandHistory, LineTracker};
@@ -51,6 +52,47 @@ fn system_beep(freq_hz: u32, ms: u32) {
     {
         let _ = (freq_hz, ms);
     }
+}
+
+/// Best-effort Windows toast notification (falls back to nothing if WinRT
+/// notifications are disabled); never blocks or steals focus.
+fn system_toast(title: &str, body: &str) {
+    #[cfg(windows)]
+    {
+        let xml = format!(
+            "<toast><visual><binding template='ToastText02'><text id='1'>{}</text><text id='2'>{}</text></binding></visual></toast>",
+            xml_escape(title),
+            xml_escape(body)
+        );
+        let script = format!(
+            "$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime];              $doc = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new();              $doc.LoadXml('{}');              $toast = [Windows.UI.Notifications.ToastNotification]::new($doc);              try {{ [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('deckterm').Show($toast) }} catch {{}}",
+            xml.replace('\'', "''")
+        );
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, body);
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 const SCROLLBACK: usize = 10_000;
@@ -523,6 +565,7 @@ enum FileCmd {
     UploadDir(String, String),
     DownloadDir(String, String),
     Rename(String, String),
+    Chmod(String, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -663,6 +706,12 @@ enum McpActionResult {
     Output(String),
 }
 
+enum SsoResult {
+    Started(aws_sso::DeviceAuth),
+    Polled(Option<aws_sso::SsoToken>),
+    Stored(String),
+}
+
 /// Fetch agent sessions, captures and (when a repo is set) git worktrees.
 async fn load_agent_state(profile: &Profile, repo: &str) -> Result<AgentLoad, String> {
     let sessions = agent::list_sessions(profile).await?;
@@ -679,10 +728,17 @@ async fn load_agent_state(profile: &Profile, repo: &str) -> Result<AgentLoad, St
             .await
             .unwrap_or_default()
     };
+    let mut log_usage = HashMap::new();
+    for kind in [agent::AgentKind::Claude, agent::AgentKind::Codex] {
+        if let Ok(Some(u)) = agent::usage_from_logs(profile, kind).await {
+            log_usage.insert(kind.key().to_string(), u);
+        }
+    }
     Ok(AgentLoad {
         sessions,
         captures,
         worktrees,
+        log_usage,
     })
 }
 
@@ -691,6 +747,7 @@ struct AgentLoad {
     sessions: Vec<tmux::TmuxSession>,
     captures: HashMap<String, String>,
     worktrees: Vec<agent::Worktree>,
+    log_usage: HashMap<String, agent::AgentUsage>,
 }
 
 /// Working copy of a port-forwarding rule in the tunnel editor.
@@ -729,6 +786,8 @@ struct ToolsUi {
     files_local_path: String,
     files_new_path: String,
     files_rename_to: String,
+    files_mode: String,
+    files_progress: std::sync::Arc<std::sync::Mutex<Option<(String, u64, u64)>>>,
     tunnels_open: bool,
     tunnel_editor: Option<TunnelEditor>,
     tunnels_error: Option<String>,
@@ -736,6 +795,7 @@ struct ToolsUi {
     monitor_profile: Option<usize>,
     monitor_metrics: Option<Metrics>,
     monitor_history: Vec<Metrics>,
+    monitor_histories: HashMap<String, Vec<Metrics>>,
     monitor_last_alerts: Vec<String>,
     monitor_loading: bool,
     monitor_error: Option<String>,
@@ -748,6 +808,14 @@ struct ToolsUi {
     ec2_loading: bool,
     ec2_error: Option<String>,
     ec2_rx: Option<std::sync::mpsc::Receiver<Result<Vec<ec2::Ec2Instance>, String>>>,
+    sso_open: bool,
+    sso_start_url: String,
+    sso_region: String,
+    sso_device: Option<aws_sso::DeviceAuth>,
+    sso_message: Option<String>,
+    sso_error: Option<String>,
+    sso_loading: bool,
+    sso_rx: Option<std::sync::mpsc::Receiver<Result<SsoResult, String>>>,
     agents_open: bool,
     agent_profile: Option<usize>,
     agent_kind: AgentKind,
@@ -757,6 +825,7 @@ struct ToolsUi {
     agent_sessions: Vec<tmux::TmuxSession>,
     agent_captures: HashMap<String, String>,
     agent_worktrees: Vec<agent::Worktree>,
+    agent_log_usage: HashMap<String, agent::AgentUsage>,
     agent_loading: bool,
     agent_error: Option<String>,
     agent_rx: Option<std::sync::mpsc::Receiver<Result<AgentLoad, String>>>,
@@ -809,6 +878,8 @@ impl Default for ToolsUi {
             files_local_path: String::new(),
             files_new_path: String::new(),
             files_rename_to: String::new(),
+            files_mode: "755".into(),
+            files_progress: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tunnels_open: false,
             tunnel_editor: None,
             tunnels_error: None,
@@ -816,6 +887,7 @@ impl Default for ToolsUi {
             monitor_profile: None,
             monitor_metrics: None,
             monitor_history: Vec::new(),
+            monitor_histories: HashMap::new(),
             monitor_last_alerts: Vec::new(),
             monitor_loading: false,
             monitor_error: None,
@@ -828,6 +900,14 @@ impl Default for ToolsUi {
             ec2_loading: false,
             ec2_error: None,
             ec2_rx: None,
+            sso_open: false,
+            sso_start_url: String::new(),
+            sso_region: "ap-southeast-1".into(),
+            sso_device: None,
+            sso_message: None,
+            sso_error: None,
+            sso_loading: false,
+            sso_rx: None,
             agents_open: false,
             agent_profile: None,
             agent_kind: AgentKind::Claude,
@@ -837,6 +917,7 @@ impl Default for ToolsUi {
             agent_sessions: Vec::new(),
             agent_captures: HashMap::new(),
             agent_worktrees: Vec::new(),
+            agent_log_usage: HashMap::new(),
             agent_loading: false,
             agent_error: None,
             agent_rx: None,
@@ -880,6 +961,7 @@ impl ToolsUi {
             || self.tunnel_editor.is_some()
             || self.monitor_open
             || self.ec2_open
+            || self.sso_open
             || self.agents_open
             || self.approvals_open
             || self.ai_open
@@ -1207,6 +1289,8 @@ impl GuiApp {
         };
         app.voice.open = ui_state.voice_open.unwrap_or(true);
         app.tools.ai_history = ai::load_history(&app.cfg_path.with_extension("ai.json"));
+        app.tools.monitor_histories =
+            monitor::load_histories(&app.cfg_path.with_extension("monitor.json"));
         let approvals_path = app.cfg_path.with_extension("approvals.json");
         if let Ok(text) = std::fs::read_to_string(&approvals_path) {
             if let Ok(store) = serde_json::from_str::<ApprovalStore>(&text) {
@@ -2560,8 +2644,11 @@ impl GuiApp {
     }
 
     fn notify_approval(&self, source: &str) {
-        let _ = source;
         system_beep(880, 140);
+        system_toast(
+            "deckterm approval",
+            &format!("{source}: action waiting for approval"),
+        );
     }
 
     fn resolve_approval(&mut self, id: usize, approve: bool) {
@@ -2702,6 +2789,12 @@ impl GuiApp {
         self.tools.monitor_loading = true;
         self.tools.monitor_error = None;
         self.tools.monitor_last = Some(Instant::now());
+        self.tools.monitor_history = self
+            .tools
+            .monitor_histories
+            .get(&profile.name)
+            .cloned()
+            .unwrap_or_default();
         let fut = async move { monitor::collect(&profile).await };
         self.tools.monitor_rx = Some(self.spawn_tool(fut));
     }
@@ -2780,6 +2873,39 @@ impl GuiApp {
             load_agent_state(&profile, &repo_for_load).await
         };
         self.tools.agent_rx = Some(self.spawn_tool(fut));
+    }
+
+    fn start_sso_login(&mut self) {
+        let start_url = self.tools.sso_start_url.trim().to_string();
+        let region = self.tools.sso_region.trim().to_string();
+        self.tools.sso_loading = true;
+        self.tools.sso_error = None;
+        self.tools.sso_message = None;
+        self.tools.sso_device = None;
+        self.tools.sso_rx = Some(self.spawn_blocking_tool(move || {
+            aws_sso::start_device_auth(&start_url, &region).map(SsoResult::Started)
+        }));
+    }
+
+    fn poll_sso_login(&mut self) {
+        let Some(mut device) = self.tools.sso_device.clone() else {
+            self.tools.sso_error = Some("Start SSO login first.".into());
+            return;
+        };
+        self.tools.sso_loading = true;
+        self.tools.sso_error = None;
+        self.tools.sso_rx =
+            Some(
+                self.spawn_blocking_tool(move || match aws_sso::poll_token(&mut device)? {
+                    None => Ok(SsoResult::Polled(None)),
+                    Some(token) => {
+                        let dir = aws_sso::default_cache_dir();
+                        let path =
+                            aws_sso::store_token(&dir, &device.start_url, &device.region, &token)?;
+                        Ok(SsoResult::Stored(path.display().to_string()))
+                    }
+                }),
+            );
     }
 
     fn refresh_ec2(&mut self) {
@@ -3026,12 +3152,22 @@ impl GuiApp {
                         .any(|a| !self.tools.monitor_last_alerts.contains(a))
                     {
                         system_beep(660, 160);
+                        system_toast("deckterm monitor alert", &alerts.join(" · "));
                     }
                     self.tools.monitor_last_alerts = alerts;
                     self.tools.monitor_history.push(m.clone());
                     if self.tools.monitor_history.len() > 60 {
                         let excess = self.tools.monitor_history.len() - 60;
                         self.tools.monitor_history.drain(..excess);
+                    }
+                    if let Some(pi) = self.tools.monitor_profile {
+                        if let Some(name) = self.profiles.get(pi).map(|p| p.name.clone()) {
+                            self.tools
+                                .monitor_histories
+                                .insert(name, self.tools.monitor_history.clone());
+                            let path = self.cfg_path.with_extension("monitor.json");
+                            let _ = monitor::save_histories(&path, &self.tools.monitor_histories);
+                        }
                     }
                     self.tools.monitor_metrics = Some(m);
                     self.tools.monitor_loading = false;
@@ -3067,6 +3203,37 @@ impl GuiApp {
                 }
             }
         }
+        if let Some(rx) = self.tools.sso_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(SsoResult::Started(dev))) => {
+                    self.tools.sso_device = Some(dev);
+                    self.tools.sso_loading = false;
+                    self.tools.sso_error = None;
+                }
+                Ok(Ok(SsoResult::Polled(None))) => {
+                    self.tools.sso_message = Some("Waiting for approval in the browser…".into());
+                    self.tools.sso_loading = false;
+                }
+                Ok(Ok(SsoResult::Polled(Some(_)))) => {
+                    self.tools.sso_loading = false;
+                }
+                Ok(Ok(SsoResult::Stored(path))) => {
+                    self.tools.sso_loading = false;
+                    self.tools.sso_device = None;
+                    self.tools.sso_message = Some(format!("SSO token cached: {path}"));
+                }
+                Ok(Err(e)) => {
+                    self.tools.sso_error = Some(e);
+                    self.tools.sso_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.tools.sso_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tools.sso_loading = false;
+                }
+            }
+        }
         if let Some(rx) = self.tools.agent_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(load)) => {
@@ -3078,6 +3245,7 @@ impl GuiApp {
                     self.tools.agent_sessions = load.sessions;
                     self.tools.agent_captures = load.captures;
                     self.tools.agent_worktrees = load.worktrees;
+                    self.tools.agent_log_usage = load.log_usage;
                     self.tools.agent_loading = false;
                     self.tools.agent_error = None;
                 }
@@ -3191,7 +3359,14 @@ impl GuiApp {
         };
         self.tools.files_loading = true;
         self.tools.files_error = None;
+        let progress = self.tools.files_progress.clone();
+        *progress.lock().unwrap() = None;
         let fut = async move {
+            let set_progress = |label: &str, done: u64, total: u64| {
+                if let Ok(mut g) = progress.lock() {
+                    *g = Some((label.to_string(), done, total));
+                }
+            };
             match cmd {
                 FileCmd::List(path) => transfer::list(&profile, &path)
                     .await
@@ -3228,29 +3403,50 @@ impl GuiApp {
                     Ok(FileResult::Done(format!("Created {path}")))
                 }
                 FileCmd::Upload(local, remote) => {
-                    let n = transfer::upload(&profile, std::path::Path::new(&local), &remote)
+                    let path = std::path::Path::new(&local).to_path_buf();
+                    set_progress("Uploading", 0, 1);
+                    let n = transfer::upload(&profile, &path, &remote)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
+                    set_progress("Uploading", n, n);
                     Ok(FileResult::Done(format!("Uploaded {n} bytes → {remote}")))
                 }
                 FileCmd::Download(remote, local) => {
-                    let n = transfer::download(&profile, &remote, std::path::Path::new(&local))
+                    let path = std::path::Path::new(&local).to_path_buf();
+                    let size = transfer::list(&profile, &remote)
+                        .await
+                        .ok()
+                        .and_then(|_| std::fs::metadata(&local).ok().map(|m| m.len()))
+                        .unwrap_or(0);
+                    set_progress("Downloading", 0, size);
+                    let n = transfer::download(&profile, &remote, &path)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
+                    set_progress("Downloading", n, n);
                     Ok(FileResult::Done(format!("Downloaded {n} bytes → {local}")))
                 }
                 FileCmd::UploadDir(local, remote) => {
-                    let n = transfer::upload_dir(&profile, std::path::Path::new(&local), &remote)
-                        .await
-                        .map_err(|e| format!("{e:#}"))?;
+                    let n = transfer::upload_dir_progress(
+                        &profile,
+                        std::path::Path::new(&local),
+                        &remote,
+                        |d, t| set_progress("Uploading", d, t),
+                    )
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
                     Ok(FileResult::Done(format!(
                         "Uploaded directory ({n} bytes) → {remote}"
                     )))
                 }
                 FileCmd::DownloadDir(remote, local) => {
-                    let n = transfer::download_dir(&profile, &remote, std::path::Path::new(&local))
-                        .await
-                        .map_err(|e| format!("{e:#}"))?;
+                    let n = transfer::download_dir_progress(
+                        &profile,
+                        &remote,
+                        std::path::Path::new(&local),
+                        |d, t| set_progress("Downloading", d, t),
+                    )
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
                     Ok(FileResult::Done(format!(
                         "Downloaded directory ({n} bytes) → {local}"
                     )))
@@ -3260,6 +3456,12 @@ impl GuiApp {
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     Ok(FileResult::Done(format!("Renamed → {new}")))
+                }
+                FileCmd::Chmod(path, mode) => {
+                    transfer::chmod(&profile, &path, mode)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!("chmod {mode:o} {path}")))
                 }
             }
         };
@@ -5978,6 +6180,7 @@ impl GuiApp {
         self.show_tunnels_dialog(ctx);
         self.show_monitor_dialog(ctx);
         self.show_ec2_dialog(ctx);
+        self.show_sso_dialog(ctx);
         self.show_agents_dialog(ctx);
         self.show_approvals_dialog(ctx);
         self.show_ai_dialog(ctx);
@@ -6247,6 +6450,34 @@ impl GuiApp {
                                             s.env.push(EnvVar::default());
                                         }
                                     });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("headers").size(10.0).color(text_faint()),
+                                        );
+                                        let mut rem = None;
+                                        for (ei, e) in s.headers.iter_mut().enumerate() {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut e.name)
+                                                    .hint_text("Authorization")
+                                                    .desired_width(100.0),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut e.value)
+                                                    .hint_text("Bearer …")
+                                                    .desired_width(200.0),
+                                            );
+                                            if ui.small_button("×").clicked() {
+                                                rem = Some(ei);
+                                            }
+                                        }
+                                        if let Some(ei) = rem {
+                                            s.headers.remove(ei);
+                                        }
+                                        if ui.small_button("+header").clicked() {
+                                            s.headers.push(EnvVar::default());
+                                        }
+                                    });
                                 }
                             });
                         }
@@ -6492,6 +6723,23 @@ impl GuiApp {
                     if let Some(e) = &tools.files_error {
                         ui.colored_label(red_color(), e);
                     }
+                    if let Ok(guard) = tools.files_progress.lock() {
+                        if let Some((label, done, total)) = guard.as_ref() {
+                            let pct = if *total > 0 {
+                                (*done as f32 / *total as f32) * 100.0
+                            } else {
+                                0.0
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{label}: {done} / {total} bytes ({pct:.0}%)"
+                                ))
+                                .size(10.5)
+                                .color(accent_color()),
+                            );
+                            ui.add(egui::ProgressBar::new(pct / 100.0).desired_width(300.0));
+                        }
+                    }
                     if let Some(m) = &tools.files_message {
                         ui.label(RichText::new(m).color(green_color()));
                     }
@@ -6629,6 +6877,20 @@ impl GuiApp {
                                     };
                                     tools.files_rename_to.clear();
                                     cmd = Some(FileCmd::Rename(old.clone(), new));
+                                }
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Permissions (octal)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.files_mode).desired_width(70.0),
+                        );
+                        if ui.button("Chmod selected").clicked() {
+                            if let Some(path) = &selected {
+                                match transfer::parse_mode(&tools.files_mode) {
+                                    Ok(mode) => cmd = Some(FileCmd::Chmod(path.clone(), mode)),
+                                    Err(e) => tools.files_error = Some(e),
                                 }
                             }
                         }
@@ -7160,6 +7422,7 @@ impl GuiApp {
         let mut refresh = false;
         let mut open_ssh: Option<String> = None;
         let mut open_ssm: Option<String> = None;
+        let mut open_sso = false;
         {
             let tools = &mut self.tools;
             egui::Window::new("EC2 instances & SSM")
@@ -7185,13 +7448,16 @@ impl GuiApp {
                         if ui.button("Refresh").clicked() {
                             refresh = true;
                         }
+                        if ui.button("AWS SSO login…").clicked() {
+                            open_sso = true;
+                        }
                         if tools.ec2_loading {
                             ui.spinner();
                         }
                     });
                     ui.label(
                         RichText::new(
-                            "Uses AWS CLI credentials (env / ~/.aws / SSO). SSM opening requires session-manager-plugin.",
+                            "Built-in SigV4 inventory + cached SSO role credentials (falls back to AWS CLI). SSM opening requires session-manager-plugin.",
                         )
                         .size(10.5)
                         .color(text_dim()),
@@ -7239,6 +7505,10 @@ impl GuiApp {
                     });
                 });
         }
+        if open_sso {
+            self.tools.sso_open = true;
+            self.tools.sso_error = None;
+        }
         if refresh {
             self.refresh_ec2();
         }
@@ -7276,6 +7546,86 @@ impl GuiApp {
         }
     }
 
+    fn show_sso_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.sso_open {
+            return;
+        }
+        let mut open = true;
+        let mut start = false;
+        let mut poll = false;
+        let mut copy_code: Option<String> = None;
+        {
+            let tools = &mut self.tools;
+            egui::Window::new("AWS SSO login (device flow)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(520.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Start URL (IAM Identity Center)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut tools.sso_start_url)
+                            .hint_text("https://d-1234567890.awsapps.com/start")
+                            .desired_width(480.0),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Region");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.sso_region).desired_width(160.0),
+                        );
+                        if ui.button("Start login").clicked() {
+                            start = true;
+                        }
+                        if tools.sso_device.is_some() && ui.button("Poll status").clicked() {
+                            poll = true;
+                        }
+                        if tools.sso_loading {
+                            ui.spinner();
+                        }
+                    });
+                    if let Some(dev) = &tools.sso_device {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("User code: {}", dev.user_code))
+                                .monospace()
+                                .strong(),
+                        );
+                        ui.label(RichText::new(format!("Open: {}", dev.best_url())).monospace());
+                        if ui.button("Copy code").clicked() {
+                            copy_code = Some(dev.user_code.clone());
+                        }
+                        if ui.button("Copy URL").clicked() {
+                            copy_code = Some(dev.best_url().to_string());
+                        }
+                        ui.label(
+                            RichText::new("Complete the browser sign-in, then press Poll status.")
+                                .size(10.5)
+                                .color(text_dim()),
+                        );
+                    }
+                    if let Some(msg) = &tools.sso_message {
+                        ui.label(RichText::new(msg).color(green_color()));
+                    }
+                    if let Some(e) = &tools.sso_error {
+                        ui.colored_label(red_color(), e);
+                    }
+                });
+        }
+        if start {
+            self.start_sso_login();
+        }
+        if poll {
+            self.poll_sso_login();
+        }
+        if let Some(t) = copy_code {
+            ctx.copy_text(t);
+        }
+        if !open {
+            self.tools.sso_open = false;
+        }
+    }
+
     fn show_agents_dialog(&mut self, ctx: &egui::Context) {
         if !self.tools.agents_open {
             return;
@@ -7296,6 +7646,7 @@ impl GuiApp {
         let sessions = self.tools.agent_sessions.clone();
         let captures = self.tools.agent_captures.clone();
         let worktrees = self.tools.agent_worktrees.clone();
+        let log_usage = self.tools.agent_log_usage.clone();
         {
             let tools = &mut self.tools;
             egui::Window::new("Agent manager (Claude Code / Codex)")
@@ -7395,7 +7746,14 @@ impl GuiApp {
                                         .monospace(),
                                 );
                             }
-                            let usage = agent::parse_usage(cap);
+                            let mut usage = agent::parse_usage(cap);
+                            if usage.is_empty() {
+                                if let Some(kind) = agent::kind_from_session(&s.name) {
+                                    if let Some(u) = log_usage.get(kind.key()) {
+                                        usage = u.clone();
+                                    }
+                                }
+                            }
                             if !usage.is_empty() {
                                 ui.label(
                                     RichText::new(format!("   usage: {}", usage.display()))
@@ -9481,6 +9839,19 @@ mod tests {
         app.tools.monitor_metrics = Some(Metrics::default());
         app.tools.ec2_open = true;
         app.tools.ec2_error = Some("no aws cli".into());
+        app.tools.sso_open = true;
+        app.tools.sso_device = Some(aws_sso::DeviceAuth {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            device_code: "dev".into(),
+            user_code: "ABCD-EFGH".into(),
+            verification_uri: "https://device.example/".into(),
+            verification_uri_complete: None,
+            interval_secs: 5,
+            expires_at: u64::MAX,
+            region: "ap-southeast-1".into(),
+            start_url: "https://example.awsapps.com/start".into(),
+        });
         app.tools.agents_open = true;
         app.tools.agent_error = Some("no ssh profile".into());
         app.tools.approvals_open = true;

@@ -79,6 +79,9 @@ pub struct McpServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: Vec<EnvVar>,
+    /// Extra HTTP headers for `http`/`sse` transports (e.g. Authorization).
+    #[serde(default)]
+    pub headers: Vec<EnvVar>,
 }
 
 fn default_mcp_transport() -> String {
@@ -196,6 +199,7 @@ mod tests {
             command: "node".into(),
             args: vec!["server.js".into()],
             env: Vec::new(),
+            headers: Vec::new(),
         });
         let text = toml::to_string(&s).unwrap();
         let back: AppSettings = toml::from_str(&text).unwrap();

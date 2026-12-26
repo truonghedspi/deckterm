@@ -1,11 +1,16 @@
 //! Remote resource monitoring over SSH (`/proc`, `df`, `ps`) with threshold
 //! alerts (CPU / memory / disk). Runs on Linux hosts (EC2, containers).
 
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
 use crate::config::Profile;
 use crate::settings::AppSettings;
 use crate::ssh;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub command: String,
@@ -13,7 +18,7 @@ pub struct ProcessInfo {
     pub mem_percent: f64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
     pub cpu_percent: f64,
     pub mem_total_kb: u64,
@@ -203,9 +208,44 @@ pub async fn collect(profile: &Profile) -> Result<Metrics, String> {
     Ok(parse_metrics(&out.stdout))
 }
 
+/// Persist per-profile monitoring histories (up to 60 samples each) as JSON.
+pub fn save_histories(
+    path: &Path,
+    histories: &HashMap<String, Vec<Metrics>>,
+) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(histories).map_err(|e| e.to_string())?;
+    std::fs::write(path, text).map_err(|e| format!("saving monitor history: {e}"))
+}
+
+pub fn load_histories(path: &Path) -> HashMap<String, Vec<Metrics>> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn histories_roundtrip_json() {
+        let path =
+            std::env::temp_dir().join(format!("deckterm-mon-hist-{}.json", std::process::id()));
+        let mut map: HashMap<String, Vec<Metrics>> = HashMap::new();
+        map.insert(
+            "prod".into(),
+            vec![Metrics {
+                cpu_percent: 42.5,
+                ..Default::default()
+            }],
+        );
+        save_histories(&path, &map).unwrap();
+        let loaded = load_histories(&path);
+        assert_eq!(loaded["prod"][0].cpu_percent, 42.5);
+        assert!(load_histories(&path.with_extension("missing")).is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
 
     const SAMPLE: &str = "@@CPU\ncpu  100 0 50 850 0 0 0 0 0 0\n@@MEM\nMemTotal: 1000 kB\nMemAvailable: 250 kB\n@@DISK\n/dev/root 10000 4000 6000 40% /\n@@LOAD\n0.50 0.25 0.10 1/100 123\n@@PS\n  42 node 12.5 3.0\n  7 systemd 1.0 2.0\n";
 

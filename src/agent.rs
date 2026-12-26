@@ -452,6 +452,117 @@ pub async fn remove_worktree(
     Ok(())
 }
 
+/// Parse Claude Code JSONL transcripts (assistant messages carry per-turn
+/// `message.usage` tokens and optionally `total_cost_usd` on result lines).
+pub fn parse_claude_jsonl(text: &str) -> AgentUsage {
+    let mut u = AgentUsage::default();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(usage) = v.pointer("/message/usage") {
+            u.input_tokens += usage
+                .get("input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                + usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0)
+                + usage
+                    .get("cache_read_input_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+            u.output_tokens += usage
+                .get("output_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+        }
+        if let Some(cost) = v.get("total_cost_usd").and_then(|x| x.as_f64()) {
+            u.cost_usd = Some(cost);
+        }
+    }
+    if u.total_tokens == 0 {
+        u.total_tokens = u.input_tokens + u.output_tokens;
+    }
+    u
+}
+
+/// Parse Codex rollout JSONL (`token_count` events with cumulative
+/// `total_token_usage`). Last cumulative event wins.
+pub fn parse_codex_jsonl(text: &str) -> AgentUsage {
+    let mut u = AgentUsage::default();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let payload = v.get("payload").unwrap_or(&v);
+        let total = payload
+            .pointer("/info/total_token_usage")
+            .or_else(|| payload.get("total_token_usage"));
+        if let Some(t) = total {
+            u.input_tokens = t
+                .get("input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(u.input_tokens);
+            u.output_tokens = t
+                .get("output_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(u.output_tokens);
+            u.total_tokens = t
+                .get("total_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(u.total_tokens);
+        }
+    }
+    if u.total_tokens == 0 {
+        u.total_tokens = u.input_tokens + u.output_tokens;
+    }
+    u
+}
+
+/// Read the newest Claude/Codex session transcript from the SSH host and
+/// parse token/cost usage. Returns None when no transcript is present.
+pub async fn usage_from_logs(
+    profile: &Profile,
+    kind: AgentKind,
+) -> Result<Option<AgentUsage>, String> {
+    let cmd = match kind {
+        AgentKind::Claude => {
+            "f=$(ls -t \"$HOME\"/.claude/projects/*/*.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 3000 \"$f\" || true"
+        }
+        AgentKind::Codex => {
+            "f=$(ls -t \"$HOME\"/.codex/sessions/*/*/*/*.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 3000 \"$f\" || true"
+        }
+    };
+    let out = ssh::exec(profile, cmd)
+        .await
+        .map_err(|e| format!("SSH exec failed: {e:#}"))?;
+    if out.stdout.trim().is_empty() {
+        return Ok(None);
+    }
+    let usage = match kind {
+        AgentKind::Claude => parse_claude_jsonl(&out.stdout),
+        AgentKind::Codex => parse_codex_jsonl(&out.stdout),
+    };
+    if usage.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(usage))
+    }
+}
+
+/// Infer the agent kind from a tmux session name (`agent-claude-*` / `agent-codex-*`).
+pub fn kind_from_session(session: &str) -> Option<AgentKind> {
+    if session.starts_with("agent-claude-") {
+        Some(AgentKind::Claude)
+    } else if session.starts_with("agent-codex-") {
+        Some(AgentKind::Codex)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,5 +633,33 @@ mod tests {
         assert_eq!(wts[1].path, "/srv/app-worktrees/feat-1");
         assert!(wts[1].agent_branch_like);
         assert!(wts[2].detached);
+    }
+    #[test]
+    fn parses_claude_and_codex_jsonl_usage() {
+        let claude = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":50}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
+            "{\"type\":\"result\",\"total_cost_usd\":0.0123}\n"
+        );
+        let u = parse_claude_jsonl(claude);
+        assert_eq!(u.input_tokens, 160);
+        assert_eq!(u.output_tokens, 25);
+        assert_eq!(u.total_tokens, 185);
+        assert!((u.cost_usd.unwrap() - 0.0123).abs() < 1e-9);
+
+        let codex = concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"output_tokens\":50,\"total_tokens\":150}}}}\n"
+        );
+        let u = parse_codex_jsonl(codex);
+        assert_eq!(u.input_tokens, 100);
+        assert_eq!(u.output_tokens, 50);
+        assert_eq!(u.total_tokens, 150);
+        assert_eq!(
+            kind_from_session("agent-claude-fix1"),
+            Some(AgentKind::Claude)
+        );
+        assert_eq!(kind_from_session("agent-codex-a"), Some(AgentKind::Codex));
+        assert_eq!(kind_from_session("agent-other-x"), None);
     }
 }

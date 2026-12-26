@@ -4,6 +4,7 @@ pub mod agent;
 pub mod ai;
 pub mod app;
 pub mod aws_sig;
+pub mod aws_sso;
 pub mod config;
 pub mod ec2;
 pub mod gui;

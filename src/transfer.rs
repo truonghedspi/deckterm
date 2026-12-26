@@ -179,12 +179,22 @@ pub async fn rename(profile: &Profile, old: &str, new: &str) -> Result<()> {
 /// Recursively upload a local directory (or single file) to a remote path.
 /// Existing directories are reused; files are overwritten. Returns bytes sent.
 pub async fn upload_dir(profile: &Profile, local: &Path, remote: &str) -> Result<u64> {
+    upload_dir_progress(profile, local, remote, |_, _| {}).await
+}
+
+pub async fn upload_dir_progress<F: FnMut(u64, u64)>(
+    profile: &Profile,
+    local: &Path,
+    remote: &str,
+    mut progress: F,
+) -> Result<u64> {
     let conn = connect(profile).await?;
-    let remote = normalize_path(remote);
-    let mut stack: Vec<(std::path::PathBuf, String)> = vec![(local.to_path_buf(), remote)];
-    let mut total = 0u64;
-    while let Some((src, dst)) = stack.pop() {
-        let _ = conn.sftp.create_dir(dst.clone()).await;
+    let remote_root = normalize_path(remote);
+    let mut dirs: Vec<(std::path::PathBuf, String)> =
+        vec![(local.to_path_buf(), remote_root.clone())];
+    let mut remote_dirs: Vec<String> = vec![remote_root];
+    let mut files: Vec<(std::path::PathBuf, String, u64)> = Vec::new();
+    while let Some((src, dst)) = dirs.pop() {
         let rd = std::fs::read_dir(&src)
             .with_context(|| format!("reading local directory {}", src.display()))?;
         for entry in rd {
@@ -194,31 +204,51 @@ pub async fn upload_dir(profile: &Profile, local: &Path, remote: &str) -> Result
             let target = join_remote(&dst, &name);
             let meta = entry.metadata()?;
             if meta.is_dir() {
-                stack.push((child, target));
+                remote_dirs.push(target.clone());
+                dirs.push((child, target));
             } else if meta.is_file() {
-                let data = std::fs::read(&child)
-                    .with_context(|| format!("reading local {}", child.display()))?;
-                conn.sftp
-                    .write(target.clone(), &data)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("writing remote {target}: {e}"))?;
-                total += data.len() as u64;
+                files.push((child, target, meta.len()));
             }
         }
+    }
+    remote_dirs.sort_by_key(|p| p.matches('/').count());
+    for d in remote_dirs {
+        let _ = conn.sftp.create_dir(d.clone()).await;
+    }
+    let total: u64 = files.iter().map(|(_, _, n)| *n).sum();
+    let mut done = 0u64;
+    progress(0, total);
+    for (src, target, len) in files {
+        let data =
+            std::fs::read(&src).with_context(|| format!("reading local {}", src.display()))?;
+        conn.sftp
+            .write(target.clone(), &data)
+            .await
+            .map_err(|e| anyhow::anyhow!("writing remote {target}: {e}"))?;
+        done += len;
+        progress(done, total);
     }
     Ok(total)
 }
 
 /// Recursively download a remote directory into a local directory.
-/// Returns total bytes written.
 pub async fn download_dir(profile: &Profile, remote: &str, local: &Path) -> Result<u64> {
+    download_dir_progress(profile, remote, local, |_, _| {}).await
+}
+
+pub async fn download_dir_progress<F: FnMut(u64, u64)>(
+    profile: &Profile,
+    remote: &str,
+    local: &Path,
+    mut progress: F,
+) -> Result<u64> {
     let conn = connect(profile).await?;
     let root = normalize_path(remote);
     std::fs::create_dir_all(local)
         .with_context(|| format!("creating local directory {}", local.display()))?;
-    let mut stack: Vec<(String, std::path::PathBuf)> = vec![(root, local.to_path_buf())];
-    let mut total = 0u64;
-    while let Some((rdir, ldir)) = stack.pop() {
+    let mut dirs: Vec<(String, std::path::PathBuf)> = vec![(root, local.to_path_buf())];
+    let mut files: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    while let Some((rdir, ldir)) = dirs.pop() {
         std::fs::create_dir_all(&ldir)
             .with_context(|| format!("creating local directory {}", ldir.display()))?;
         let dir = conn
@@ -236,26 +266,63 @@ pub async fn download_dir(profile: &Profile, remote: &str, local: &Path) -> Resu
             let meta = entry.metadata();
             let ft = meta.file_type();
             if ft.is_dir() {
-                stack.push((rpath, lpath));
-            } else if ft.is_symlink() {
-                // Follow symlink only when it resolves to a regular file.
-                if let Ok(data) = conn.sftp.read(rpath.clone()).await {
-                    let _ = std::fs::write(&lpath, &data);
-                    total += data.len() as u64;
-                }
+                dirs.push((rpath, lpath));
             } else {
-                let data = conn
-                    .sftp
-                    .read(rpath.clone())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("reading remote {rpath}: {e}"))?;
-                std::fs::write(&lpath, &data)
-                    .with_context(|| format!("writing local {}", lpath.display()))?;
-                total += data.len() as u64;
+                files.push((rpath, lpath, meta.len()));
             }
         }
     }
+    let total: u64 = files.iter().map(|(_, _, n)| *n).sum();
+    let mut done = 0u64;
+    progress(0, total);
+    for (rpath, lpath, len) in files {
+        let data = conn
+            .sftp
+            .read(rpath.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("reading remote {rpath}: {e}"))?;
+        std::fs::write(&lpath, &data)
+            .with_context(|| format!("writing local {}", lpath.display()))?;
+        done += len;
+        progress(done, total);
+    }
     Ok(total)
+}
+
+/// Change POSIX permissions (e.g. `0o755`) of a remote file or directory.
+pub async fn chmod(profile: &Profile, path: &str, mode: u32) -> Result<()> {
+    if mode > 0o7777 {
+        anyhow::bail!("permissions must be octal 0000-7777");
+    }
+    let conn = connect(profile).await?;
+    let mut meta = conn
+        .sftp
+        .metadata(path.to_string())
+        .await
+        .map_err(|e| anyhow::anyhow!("stat remote {path}: {e}"))?;
+    meta.permissions = Some(mode);
+    conn.sftp
+        .set_metadata(path.to_string(), meta)
+        .await
+        .map_err(|e| anyhow::anyhow!("chmod remote {path}: {e}"))
+}
+
+/// Create a remote symlink at `link_path` pointing to `target`.
+pub async fn create_symlink(profile: &Profile, link_path: &str, target: &str) -> Result<()> {
+    let conn = connect(profile).await?;
+    conn.sftp
+        .symlink(link_path.to_string(), target.to_string())
+        .await
+        .map_err(|e| anyhow::anyhow!("symlink {link_path} -> {target}: {e}"))
+}
+
+/// Parse an octal chmod mode like `755` or `0644`.
+pub fn parse_mode(text: &str) -> Result<u32, String> {
+    let t = text.trim();
+    if t.is_empty() || t.len() > 4 || !t.chars().all(|c| ('0'..='7').contains(&c)) {
+        return Err("use an octal mode like 755 or 0644".into());
+    }
+    u32::from_str_radix(t, 8).map_err(|_| "invalid octal mode".to_string())
 }
 
 /// Local recursive copy used to prepare upload fixtures/tests.
@@ -296,5 +363,10 @@ mod tests {
         assert_eq!(join_remote("/", "etc"), "/etc");
         assert_eq!(join_remote("/home/u", "x"), "/home/u/x");
         assert_eq!(join_remote("/home/u/", "x"), "/home/u/x");
+        assert_eq!(parse_mode("755").unwrap(), 0o755);
+        assert_eq!(parse_mode("0644").unwrap(), 0o644);
+        assert!(parse_mode("888").is_err());
+        assert!(parse_mode("").is_err());
+        assert!(parse_mode("75555").is_err());
     }
 }

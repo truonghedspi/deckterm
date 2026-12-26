@@ -269,6 +269,26 @@ impl FakeSftp {
         }
         out
     }
+    #[allow(dead_code)]
+    async fn setstat(
+        &mut self,
+        id: u32,
+        _path: SftpString,
+        _attrs: FileAttributes,
+    ) -> Result<Status, anyhow::Error> {
+        Ok(Self::ok(id))
+    }
+
+    #[allow(dead_code)]
+    async fn symlink(
+        &mut self,
+        id: u32,
+        _linkpath: SftpString,
+        _targetpath: SftpString,
+    ) -> Result<Status, anyhow::Error> {
+        Ok(Self::ok(id))
+    }
+
     fn attr(meta: &std::fs::Metadata) -> FileAttributes {
         let mut a = FileAttributes::empty();
         a.size = Some(meta.len());

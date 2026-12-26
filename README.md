@@ -196,6 +196,22 @@ combining marks render correctly.
   transports verified with mock servers; ProxyJump verified through two SSH
   servers.
 
+- X11 forwarding: when `DISPLAY` is set (Xming/VcXsrv etc), SSH sessions send an
+  `x11-req` and bridge server-opened X11 channels to the local X server TCP
+  port (`:0` → 6000); optional cookie via `DECKTERM_X11_COOKIE`.
+- AWS SSO device login (`EC2/SSM → AWS SSO login…`): built-in OAuth device
+  authorization against IAM Identity Center OIDC, shows user code/URL, polls
+  status and writes the standard AWS SSO token cache; built-in SigV4 inventory
+  then exchanges it for role credentials without the AWS CLI.
+- Agent token/cost now also reads Claude Code and Codex JSONL transcripts over
+  SSH when terminal capture has no usage summary.
+- SFTP transfer progress bar + byte counters for uploads/downloads (including
+  recursive directories), chmod (octal permissions) and remote symlink creation.
+- MCP prompts (`prompts/list`, `prompts/get`), extra HTTP headers for
+  `http`/`sse` servers (e.g. Authorization bearer), persisted monitor history
+  (`<config>.monitor.json`) and Windows toast notifications for new approvals
+  and threshold alerts.
+
 ## Build
 
 ```text

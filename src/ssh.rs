@@ -20,6 +20,8 @@ struct Client {
     port: u16,
     id: usize,
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
+    /// Local X server endpoint for X11 forwarding when DISPLAY is set.
+    x11: Option<(String, u16)>,
 }
 
 /// Result of checking/pinning a server host key.
@@ -106,6 +108,49 @@ impl client::Handler for Client {
             }
         }
     }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some((host, port)) = self.x11.clone() else {
+            drop(reply);
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            match tokio::net::TcpStream::connect((host.as_str(), port)).await {
+                Ok(mut xserver) => {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut xserver).await;
+                }
+                Err(e) => {
+                    eprintln!("[deckterm] X11 forwarding could not connect to {host}:{port}: {e}");
+                }
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Parse `$DISPLAY` into a local X server TCP endpoint:
+/// `:0` → `127.0.0.1:6000`, `localhost:10.0` → `localhost:6010`,
+/// `192.168.1.5:0` → `192.168.1.5:6000`. Returns None when unset/empty.
+pub fn x11_endpoint(display: &str) -> Option<(String, u16)> {
+    let display = display.trim();
+    if display.is_empty() {
+        return None;
+    }
+    let (host, rest) = match display.rsplit_once(':') {
+        Some((h, r)) => (if h.is_empty() { "127.0.0.1" } else { h }, r),
+        None => return None,
+    };
+    let num = rest.split('.').next().unwrap_or(rest).parse::<u16>().ok()?;
+    Some((host.to_string(), 6000u16.checked_add(num)?))
 }
 
 /// Shell-style glob (`*`, `?`) used for known_hosts host patterns.
@@ -511,11 +556,13 @@ async fn run_inner(
     });
 
     let _ = out_tx.send((id, SessionMsg::Status("connecting".into())));
+    let x11 = std::env::var("DISPLAY").ok().and_then(|d| x11_endpoint(&d));
     let handler = Client {
         host: profile.host.clone(),
         port: profile.port,
         id,
         out_tx: out_tx.clone(),
+        x11: x11.clone(),
     };
     let (_jump_guard, mut session) = match proxy_jump_stream(&profile, 0).await? {
         Some((stream, guard)) => (
@@ -547,6 +594,18 @@ async fn run_inner(
     channel
         .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
         .await?;
+    if x11.is_some() {
+        let cookie = std::env::var("DECKTERM_X11_COOKIE").unwrap_or_default();
+        if let Err(e) = channel
+            .request_x11(true, false, "MIT-MAGIC-COOKIE-1", &cookie, 0)
+            .await
+        {
+            let _ = out_tx.send((
+                id,
+                SessionMsg::Status(format!("X11 forwarding request failed: {e}")),
+            ));
+        }
+    }
     for (k, v) in &profile.env {
         if !k.trim().is_empty() {
             channel.set_env(false, k.clone(), v.clone()).await?;
@@ -615,6 +674,22 @@ mod tests {
     use russh::keys::PrivateKey;
     use russh::keys::ssh_key::certificate::{Builder, CertType};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn parses_x11_display_endpoints() {
+        assert_eq!(x11_endpoint(":0"), Some(("127.0.0.1".into(), 6000)));
+        assert_eq!(
+            x11_endpoint("localhost:10.0"),
+            Some(("localhost".into(), 6010))
+        );
+        assert_eq!(
+            x11_endpoint("192.168.1.5:2"),
+            Some(("192.168.1.5".into(), 6002))
+        );
+        assert_eq!(x11_endpoint(""), None);
+        assert_eq!(x11_endpoint("not-a-display"), None);
+        assert_eq!(x11_endpoint(":70000"), None);
+    }
 
     #[test]
     fn known_hosts_patterns_and_wildcards() {

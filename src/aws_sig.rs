@@ -502,6 +502,20 @@ fn parse_unix_days(s: &str) -> Result<i64, ()> {
     Ok(days * 86400 + h * 3600 + mi * 60 + sec)
 }
 
+/// Format seconds since epoch as ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_iso8601(secs: i64) -> String {
+    let amz = format_amz_date(secs);
+    format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &amz[0..4],
+        &amz[4..6],
+        &amz[6..8],
+        &amz[9..11],
+        &amz[11..13],
+        &amz[13..15]
+    )
+}
+
 pub fn amz_date_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

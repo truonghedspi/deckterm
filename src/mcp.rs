@@ -34,12 +34,23 @@ struct StdioBackend {
 struct HttpBackend {
     url: String,
     session_id: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 struct SseBackend {
     endpoint: String,
     stream: BufReader<ureq::BodyReader<'static>>,
     session_id: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+fn server_headers(server: &McpServerConfig) -> Vec<(String, String)> {
+    server
+        .headers
+        .iter()
+        .filter(|h| !h.name.trim().is_empty())
+        .map(|h| (h.name.trim().to_string(), h.value.clone()))
+        .collect()
 }
 
 enum Backend {
@@ -218,6 +229,7 @@ impl McpClient {
                 Backend::Http(HttpBackend {
                     url: url.to_string(),
                     session_id: None,
+                    headers: server_headers(server),
                 })
             }
             "sse" => {
@@ -225,7 +237,7 @@ impl McpClient {
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err("MCP SSE transport requires an http(s) URL".into());
                 }
-                Backend::Sse(SseBackend::connect(url)?)
+                Backend::Sse(SseBackend::connect(url, server_headers(server))?)
             }
             other => return Err(format!("unsupported MCP transport '{other}'")),
         };
@@ -269,6 +281,9 @@ impl McpClient {
                     .post(&h.url)
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
+                for (k, v) in &h.headers {
+                    req = req.header(k, v);
+                }
                 if let Some(sid) = &h.session_id {
                     req = req.header("Mcp-Session-Id", sid);
                 }
@@ -295,6 +310,9 @@ impl McpClient {
                     .post(&s.endpoint)
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
+                for (k, v) in &s.headers {
+                    req = req.header(k, v);
+                }
                 if let Some(sid) = &s.session_id {
                     req = req.header("Mcp-Session-Id", sid);
                 }
@@ -410,6 +428,55 @@ impl McpClient {
         self.request("tools/call", json!({"name": name, "arguments": arguments}))
     }
 
+    /// List prompt templates exposed by the server.
+    pub fn list_prompts(&mut self) -> Result<Vec<(String, String)>, String> {
+        let result = self.request("prompts/list", json!({}))?;
+        Ok(result
+            .get("prompts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        Some((
+                            p.get("name")?.as_str()?.to_string(),
+                            p.get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Render a prompt template with `arguments`.
+    pub fn get_prompt(&mut self, name: &str, arguments: Value) -> Result<String, String> {
+        let result = self.request("prompts/get", json!({"name": name, "arguments": arguments}))?;
+        if let Some(msgs) = result.get("messages").and_then(Value::as_array) {
+            let mut out = Vec::new();
+            for m in msgs {
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+                if let Some(text) = m.pointer("/content/text").and_then(Value::as_str) {
+                    out.push(format!("{role}: {text}"));
+                } else if let Some(arr) = m.get("content").and_then(Value::as_array) {
+                    for c in arr {
+                        if let Some(text) = c.get("text").and_then(Value::as_str) {
+                            out.push(format!("{role}: {text}"));
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out.join("\n"));
+            }
+        }
+        if let Some(desc) = result.get("description").and_then(Value::as_str) {
+            return Ok(desc.to_string());
+        }
+        Ok(render_tool_result(&result))
+    }
+
     /// List resource URIs exposed by the server (empty when unsupported).
     pub fn list_resources(&mut self) -> Result<Vec<(String, String)>, String> {
         let result = self.request("resources/list", json!({}))?;
@@ -480,10 +547,12 @@ impl StdioBackend {
 }
 
 impl SseBackend {
-    fn connect(url: &str) -> Result<Self, String> {
-        let mut resp = agent()
-            .get(url)
-            .header("Accept", "text/event-stream")
+    fn connect(url: &str, headers: Vec<(String, String)>) -> Result<Self, String> {
+        let mut req = agent().get(url).header("Accept", "text/event-stream");
+        for (k, v) in &headers {
+            req = req.header(k, v);
+        }
+        let mut resp = req
             .call()
             .map_err(|e| format!("MCP SSE connect failed: {e}"))?;
         let status = resp.status().as_u16();
@@ -506,6 +575,7 @@ impl SseBackend {
             endpoint,
             stream,
             session_id,
+            headers,
         })
     }
 }
@@ -608,6 +678,11 @@ rl.on('line', (line) => {
   } else if (msg.method === 'tools/call') {
     const text = msg.params && msg.params.arguments && msg.params.arguments.text || '';
     console.log(JSON.stringify({jsonrpc:'2.0', id: msg.id, result:{content:[{type:'text', text:'mcp:' + text}]}}));
+  } else if (msg.method === 'prompts/list') {
+    console.log(JSON.stringify({jsonrpc:'2.0', id: msg.id, result:{prompts:[{name:'greet', description:'Greet someone'}]}}));
+  } else if (msg.method === 'prompts/get') {
+    const who = msg.params && msg.params.arguments && msg.params.arguments.who || 'world';
+    console.log(JSON.stringify({jsonrpc:'2.0', id: msg.id, result:{messages:[{role:'user', content:{type:'text', text:'hello ' + who}}]}}));
   } else if (msg.method === 'resources/list') {
     console.log(JSON.stringify({jsonrpc:'2.0', id: msg.id, result:{resources:[{uri:'mem://note', name:'note'}]}}));
   } else if (msg.method === 'resources/read') {
@@ -626,6 +701,7 @@ rl.on('line', (line) => {
             command: "node".into(),
             args: vec![script.to_string_lossy().into_owned()],
             env: Vec::new(),
+            headers: Vec::new(),
         };
         let mut client = McpClient::connect(&cfg).unwrap();
         assert_eq!(client.server_info["serverInfo"]["name"], "echo");
@@ -771,6 +847,7 @@ rl.on('line', (line) => {
             command: String::new(),
             args: vec![],
             env: vec![],
+            headers: Vec::new(),
         };
         let mut client = McpClient::connect(&cfg).unwrap();
         assert_eq!(client.server_info["serverInfo"]["name"], "http-mock");
@@ -786,6 +863,7 @@ rl.on('line', (line) => {
             command: String::new(),
             args: vec![],
             env: vec![],
+            headers: Vec::new(),
         };
         let mut client = McpClient::connect(&cfg).unwrap();
         assert_eq!(client.server_info["serverInfo"]["name"], "http-mock");
