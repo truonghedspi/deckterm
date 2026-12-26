@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -54,28 +56,89 @@ struct Cli {
     port: u16,
 }
 
-/// Hide the console window when a GUI-mode deckterm is double-clicked (when
-/// its console belongs only to this process). Launched from an existing
-/// terminal the parent shell is also attached, so the console is left alone.
-#[cfg(windows)]
-fn hide_own_console_for_gui() {
-    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
-    unsafe {
-        let hwnd = GetConsoleWindow();
-        if hwnd.is_null() {
-            return;
+/// Release builds use the Windows GUI subsystem so double-clicking the app
+/// never creates a console window beside the main window. When the binary is
+/// instead started from a terminal (CLI flags such as `--list`, `--tui`,
+/// `--daemon`, `--help`) or when the parent process has a console, attach to
+/// it and bind stdin/stdout/stderr so output and the TUI still work.
+#[cfg(all(windows, not(debug_assertions)))]
+fn prepare_console(need_console: bool) {
+    use std::fs::OpenOptions;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    static KEEP_HANDLES: OnceLock<Vec<std::fs::File>> = OnceLock::new();
+
+    fn valid(handle: HANDLE) -> bool {
+        !handle.is_null() && handle != INVALID_HANDLE_VALUE
+    }
+
+    /// Attach or allocate a console, but keep any std handles that were
+    /// redirected to files/pipes by the caller. Missing handles are opened on
+    /// the console (`CONIN$` / `CONOUT$`) so printing and the TUI work.
+    unsafe fn bind_console_handles(
+        saved_stdin: HANDLE,
+        saved_stdout: HANDLE,
+        saved_stderr: HANDLE,
+        keep_redirected: bool,
+    ) {
+        let mut kept = Vec::new();
+        if keep_redirected && valid(saved_stdin) {
+            unsafe {
+                SetStdHandle(STD_INPUT_HANDLE, saved_stdin);
+            }
+        } else if let Ok(stdin) = OpenOptions::new().read(true).write(true).open("CONIN$") {
+            unsafe {
+                SetStdHandle(STD_INPUT_HANDLE, stdin.as_raw_handle());
+            }
+            kept.push(stdin);
         }
-        let mut pids = [0u32; 4];
-        let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
-        if count <= 1 {
-            ShowWindow(hwnd, SW_HIDE);
+        if keep_redirected && valid(saved_stdout) {
+            unsafe {
+                SetStdHandle(STD_OUTPUT_HANDLE, saved_stdout);
+            }
+        } else if let Ok(stdout) = OpenOptions::new().read(true).write(true).open("CONOUT$") {
+            let handle = stdout.as_raw_handle();
+            unsafe {
+                SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            }
+            kept.push(stdout);
+        }
+        if keep_redirected && valid(saved_stderr) {
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, saved_stderr);
+            }
+        } else if let Ok(stderr) = OpenOptions::new().read(true).write(true).open("CONOUT$") {
+            let handle = stderr.as_raw_handle();
+            unsafe {
+                SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+            kept.push(stderr);
+        }
+        if !kept.is_empty() {
+            let _ = KEEP_HANDLES.set(kept);
+        }
+    }
+
+    unsafe {
+        let saved_stdin = GetStdHandle(STD_INPUT_HANDLE);
+        let saved_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+        let saved_stderr = GetStdHandle(STD_ERROR_HANDLE);
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            bind_console_handles(saved_stdin, saved_stdout, saved_stderr, true);
+        } else if need_console && AllocConsole() != 0 {
+            bind_console_handles(saved_stdin, saved_stdout, saved_stderr, false);
         }
     }
 }
 
-#[cfg(not(windows))]
-fn hide_own_console_for_gui() {}
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn prepare_console(_need_console: bool) {}
 
 fn launched_for_console(args: &[String]) -> bool {
     args.iter().any(|a| {
@@ -89,9 +152,7 @@ fn launched_for_console(args: &[String]) -> bool {
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if !launched_for_console(&raw_args) {
-        hide_own_console_for_gui();
-    }
+    prepare_console(launched_for_console(&raw_args));
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(config::Config::default_path);
     let config = config::Config::load(&cfg_path)?;
