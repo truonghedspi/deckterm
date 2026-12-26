@@ -103,6 +103,7 @@ async fn ssh_client_roundtrip_against_local_server() {
         command: None,
         shell: None,
         local: false,
+        env: Default::default(),
     };
 
     let (in_tx, in_rx) = mpsc::unbounded_channel();

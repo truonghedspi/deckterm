@@ -35,6 +35,7 @@ async fn real_tmux_over_real_sshd_in_docker() {
         command: None,
         shell: None,
         local: false,
+        env: Default::default(),
     };
 
     // List works against the real sshd + tmux (may be empty or have leftovers).

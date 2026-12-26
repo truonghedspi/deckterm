@@ -121,6 +121,52 @@ combining marks render correctly.
 - Correct key encoding: arrow/Home/End/F-keys honour application-cursor mode,
   Ctrl-<letter> control chars, Alt-<key> meta prefix.
 
+- Settings dialog (`Ctrl+,`, Tools menu, palette): Dark/Light theme, default
+  terminal font size, monitoring interval/alerts, global environment variables,
+  reusable command templates (palette: `Template: …`), AI endpoint/model/key,
+  and MCP server list — persisted under `[settings]`.
+- Credentials at rest: SSH passwords and stored AI API keys are encrypted with
+  Windows DPAPI (`dpapi:<base64>`) on save and decrypted on load; legacy
+  plaintext values still load and are protected on the next save. Per-profile
+  `env` variables are passed to local PTYs and requested in SSH sessions.
+- Per-pane font size (`Ctrl+=` / `Ctrl+-` on the focused pane, persisted in
+  `[ui].font_sizes`).
+- Remote file explorer over SFTP (Tools → Remote files): browse directories,
+  open/edit UTF-8 files in-app, save, upload/download local paths, create
+  folders, delete files/folders; connection kept alive for the operation.
+- Port forwarding tunnels (Tools → Port forwarding): local `-L` and dynamic
+  SOCKS5 `-D` tunnels over SSH, start/stop, saved under `[[tunnels]]`.
+- Remote monitoring (Tools → Monitoring): CPU / memory / disk / load average /
+  top processes over SSH (`/proc`, `df`, `ps`), auto-refresh interval and
+  threshold alerts with configurable limits.
+- EC2 inventory & SSM (`Tools → EC2/SSM`): lists instances via AWS CLI
+  (`describe-instances`), opens SSH (public/private IP) or SSM Session Manager
+  (`aws ssm start-session`, requires `session-manager-plugin`). AWS CLI path can
+  be overridden with `DECKTERM_AWS_CLI`.
+- Agent manager (Tools → Agents): starts Claude Code or Codex inside persistent
+  remote tmux sessions, optionally creating a git worktree per agent at
+  `<repo>-worktrees/<branch>`; lists `agent-*` sessions, captures output,
+  flags pending approval prompts, attaches or stops them.
+- Approval Center (`Ctrl+Shift+Y`): destructive voice/history commands and
+  agent approval prompts wait for explicit Approve / Deny before any command
+  is sent.
+- AI assistant (`Ctrl+Shift+A`): OpenAI-compatible chat completions, optional
+  active-terminal context, "Explain error from terminal", copy/send-to-terminal
+  actions, conversation context. Endpoint/model/key configured in Settings.
+- MCP tools dialog (Tools → MCP tools): connects to configured stdio MCP
+  servers (initialize handshake, `tools/list`, `tools/call`) and shows rendered
+  results.
+- Terminal output search (`Ctrl+Shift+F`): retained ANSI-stripped output per
+  pane, case-insensitive line matches, copy match line.
+- Shell integration markers: parses OSC 133 (prompt/command/output + exit
+  status) and OSC 7 (cwd) and shows cwd / non-zero exit in the status bar.
+- Host certificates: validates `@cert-authority` entries in known_hosts
+  (fingerprint, hostname principal, critical options, validity window); plain
+  host keys remain TOFU-pinned.
+- Mux daemon: reattaching UIs replay retained scrollback (200 KB/session),
+  `--daemon --shell <spec>` configures local shells created in the daemon, and
+  session ids increment by one per new session.
+
 ## Build
 
 ```text

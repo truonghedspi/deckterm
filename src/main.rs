@@ -78,7 +78,7 @@ async fn main() -> Result<()> {
     if cli.daemon {
         let addr: SocketAddr = format!("127.0.0.1:{}", cli.port).parse()?;
         eprintln!("[deckterm] mux daemon listening on {addr}");
-        return mux::run_daemon(addr).await;
+        return mux::run_daemon_with_shell(addr, cli.shell).await;
     }
 
     // Default: native GUI window (sidebar beside the terminal). The TUI in a
@@ -253,6 +253,7 @@ fn direct_specs(
             command: None,
             shell,
             local: true,
+            env: Default::default(),
         });
     }
 

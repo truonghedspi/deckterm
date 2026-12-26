@@ -190,6 +190,32 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
 
 ## Known limitations / roadmap
 
+- **Windows-first:** local PTYs use ConPTY, voice uses SAPI / System.Speech,
+  and credential at-rest encryption uses DPAPI. Linux/macOS builds and
+  non-Windows keyring/voice paths are not wired or tested.
+- **Tunnels:** local (`-L`) and dynamic SOCKS5 (`-D`) forwarding are
+  implemented; remote `-R` (server-to-client) forwarding is not.
+- **AI/agents:** the AI client speaks OpenAI-compatible chat completions; MCP
+  supports stdio servers (no HTTP/SSE MCP transport). Agent adapters run the
+  configured `claude`/`codex` binaries in tmux and infer pending approvals from
+  captured output; token/cost accounting and protocol-level agent hooks are not
+  implemented.
+- **EC2/SSM:** inventory shells out to the AWS CLI and SSM sessions require the
+  AWS CLI + `session-manager-plugin`; no built-in SigV4 client or SSO flow.
+- **Light theme:** egui dialogs/menus/widgets switch to the light palette; the
+  custom-painted sidebar/terminal workspace surfaces keep their dark palette.
+- **Fonts/CJK:** double-width glyphs render and continuation cells are skipped,
+  but exact CJK cell-width alignment can still drift by small margins depending
+  on the fallback font; application-keypad mode is not tracked.
+- **Testing:** E2E covers SFTP, local+SOCKS tunnels, monitoring, agent
+  worktree/tmux/approval flow, remote tmux, SSH echo, mux replay and local
+  shells over real SSH/PTY connections. The Docker-based EC2 stand-in test
+  (`scripts/e2e-docker.sh`) is prepared but requires Docker (not installed on
+  this machine). Voice STT is tested with synthesized WAV speech; a physical
+  microphone path was not available.
+- **Docker EC2 stand-in:** `tests/tmux_e2e_docker.rs` is `#[ignore]` by
+  default and run by `scripts/e2e-docker.sh`.
+
 - Local PTY (Windows ConPTY) sessions (`--local` / `local = true`); round-trip
   is covered by an integration test (`tests/local_session.rs`).
 - Double-width glyphs (CJK) render; the cell to their right is not drawn, so

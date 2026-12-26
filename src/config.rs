@@ -3,8 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::secrets;
+use crate::settings::AppSettings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -31,6 +36,10 @@ pub struct Profile {
     /// Run a local PTY (Windows ConPTY) instead of an SSH connection.
     #[serde(default)]
     pub local: bool,
+    /// Extra environment variables for this session (local PTY env, or
+    /// exported at the start of an SSH session's command).
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 }
 
 fn default_user() -> String {
@@ -68,6 +77,10 @@ pub struct UiState {
     /// Whether the focused pane was zoomed.
     #[serde(default)]
     pub zoomed: bool,
+    /// Per-session terminal font sizes (session name → px), set with
+    /// Ctrl+= / Ctrl+- and restored on launch.
+    #[serde(default)]
+    pub font_sizes: HashMap<String, f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +97,12 @@ pub struct Config {
     /// Named project workspaces (groups of profiles).
     #[serde(default)]
     pub workspaces: Vec<Workspace>,
+    /// Application settings (theme, font size, env, templates, AI, MCP).
+    #[serde(default)]
+    pub settings: AppSettings,
+    /// Saved SSH port-forwarding rules.
+    #[serde(default)]
+    pub tunnels: Vec<crate::tunnel::TunnelConfig>,
 }
 
 impl Config {
@@ -99,8 +118,13 @@ impl Config {
     /// user has something to edit, and returns an empty config.
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("parsing config {}", path.display())),
+            Ok(text) => {
+                let mut cfg: Config = toml::from_str(&text)
+                    .with_context(|| format!("parsing config {}", path.display()))?;
+                cfg.decrypt_secrets()
+                    .with_context(|| format!("decrypting secrets in {}", path.display()))?;
+                Ok(cfg)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let starter = include_str!("../config.example.toml");
                 if let Some(dir) = path.parent() {
@@ -118,8 +142,106 @@ impl Config {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        let text = toml::to_string_pretty(self).context("serializing config")?;
+        let mut copy = self.clone();
+        copy.encrypt_secrets()
+            .context("encrypting stored secrets")?;
+        let text = toml::to_string_pretty(&copy).context("serializing config")?;
         fs::write(path, text).with_context(|| format!("writing config {}", path.display()))?;
         Ok(())
+    }
+
+    /// Decrypt DPAPI-protected passwords/API keys after loading.
+    pub fn decrypt_secrets(&mut self) -> Result<()> {
+        for p in &mut self.profiles {
+            if let Some(stored) = p.password.clone() {
+                p.password = secrets::decrypt_opt(Some(&stored))?;
+            }
+        }
+        if let Some(stored) = self.settings.ai.api_key.clone() {
+            self.settings.ai.api_key = secrets::decrypt_opt(Some(&stored))?;
+        }
+        Ok(())
+    }
+
+    /// Encrypt secrets before writing. Legacy plaintext is protected too.
+    pub fn encrypt_secrets(&mut self) -> Result<()> {
+        for p in &mut self.profiles {
+            p.password = secrets::encrypt_opt(p.password.as_deref())?;
+        }
+        self.settings.ai.api_key =
+            secrets::encrypt_opt(self.settings.ai.api_key.as_deref())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::AppSettings;
+
+    fn sample(path: &Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.settings = AppSettings::default();
+        cfg.profiles.push(Profile {
+            name: "prod".into(),
+            host: "example.com".into(),
+            user: "ubuntu".into(),
+            port: 22,
+            key: None,
+            password: Some("p@ssw0rd!".into()),
+            command: None,
+            shell: None,
+            local: false,
+            env: HashMap::from([("FOO".to_string(), "bar".to_string())]),
+        });
+        cfg.settings.ai.api_key = Some("sk-test-secret".into());
+        cfg.save(path).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn save_encrypts_secrets_and_load_decrypts() {
+        let path = std::env::temp_dir().join(format!(
+            "deckterm-config-secret-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let cfg = sample(&path);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(!raw.contains("p@ssw0rd!"));
+            assert!(!raw.contains("sk-test-secret"));
+            assert!(raw.contains("dpapi:"));
+        }
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.profiles[0].password.as_deref(),
+            Some("p@ssw0rd!")
+        );
+        assert_eq!(loaded.profiles[0].env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(
+            loaded.settings.ai.api_key.as_deref(),
+            Some("sk-test-secret")
+        );
+        assert_eq!(loaded.profiles[0].name, "prod");
+        let _ = cfg;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_plaintext_password_still_loads() {
+        let path = std::env::temp_dir().join(format!(
+            "deckterm-config-legacy-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[[profiles]]\nname = \"a\"\nhost = \"h\"\npassword = \"plain\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.profiles[0].password.as_deref(), Some("plain"));
+        let _ = std::fs::remove_file(&path);
     }
 }

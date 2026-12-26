@@ -209,6 +209,7 @@ impl ProfileEditor {
             command: opt(&self.command),
             shell: opt(&self.shell),
             local: self.local,
+            env: Default::default(),
         })
     }
 }
@@ -432,6 +433,7 @@ impl App {
             command: None,
             shell: self.default_shell.clone(),
             local: true,
+            env: Default::default(),
         }
     }
 
@@ -1108,9 +1110,11 @@ impl App {
         let Some(ed) = self.editor.as_ref() else {
             return Err("no editor".into());
         };
-        let prof = ed.to_profile()?;
+        let mut prof = ed.to_profile()?;
         let idx = match ed.idx {
             Some(i) if i < self.profiles.len() => {
+                // Editor does not edit env vars; keep any configured on the profile.
+                prof.env = self.profiles[i].env.clone();
                 self.profiles[i] = prof;
                 i
             }
@@ -1842,6 +1846,7 @@ mod tests {
             command: None,
             shell: None,
             local: true,
+            env: Default::default(),
         }
     }
 

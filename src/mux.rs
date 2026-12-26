@@ -58,17 +58,34 @@ fn b64_decode(s: &str) -> Result<Vec<u8>> {
         .context("decoding base64 payload")
 }
 
+/// Retained output replay (bytes) per daemon session for reattaching UIs.
+pub const REPLAY_BUFFER_BYTES: usize = 200_000;
+
 struct SessionHandles {
     name: String,
     in_tx: mpsc::UnboundedSender<Vec<u8>>,
     resize_tx: mpsc::UnboundedSender<(u32, u32)>,
+    /// Recent raw output replayed on attach (scrollback retention).
+    buffer: Vec<u8>,
 }
 
-#[derive(Default)]
 struct MuxState {
     sessions: HashMap<usize, SessionHandles>,
     next_id: usize,
     clients: Vec<mpsc::UnboundedSender<ServerMsg>>,
+    /// Local shell used for mux-owned local sessions (`--daemon --shell`).
+    default_shell: Option<String>,
+}
+
+impl Default for MuxState {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            next_id: 0,
+            clients: Vec::new(),
+            default_shell: None,
+        }
+    }
 }
 
 impl MuxState {
@@ -81,11 +98,18 @@ impl MuxState {
 
 /// Run the daemon until the process is killed. Never returns on success.
 pub async fn run_daemon(addr: SocketAddr) -> Result<()> {
+    run_daemon_with_shell(addr, None).await
+}
+
+/// Run the daemon with a default local shell for mux-owned local sessions.
+pub async fn run_daemon_with_shell(addr: SocketAddr, default_shell: Option<String>) -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding mux daemon to {addr}"))?;
 
-    let state = Arc::new(Mutex::new(MuxState::default()));
+    let mut initial = MuxState::default();
+    initial.default_shell = default_shell;
+    let state = Arc::new(Mutex::new(initial));
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(usize, SessionMsg)>();
 
     // Pump session output/status/closed to every connected client.
@@ -94,10 +118,20 @@ pub async fn run_daemon(addr: SocketAddr) -> Result<()> {
         tokio::spawn(async move {
             while let Some((id, msg)) = out_rx.recv().await {
                 let server = match msg {
-                    SessionMsg::Output(data) => ServerMsg::Output {
-                        id,
-                        b64: b64_encode(&data),
-                    },
+                    SessionMsg::Output(data) => {
+                        let mut s = state.lock().await;
+                        if let Some(h) = s.sessions.get_mut(&id) {
+                            h.buffer.extend_from_slice(&data);
+                            if h.buffer.len() > REPLAY_BUFFER_BYTES {
+                                let excess = h.buffer.len() - REPLAY_BUFFER_BYTES;
+                                h.buffer.drain(..excess);
+                            }
+                        }
+                        ServerMsg::Output {
+                            id,
+                            b64: b64_encode(&data),
+                        }
+                    }
                     SessionMsg::Status(status) => ServerMsg::Status { id, status },
                     SessionMsg::Closed => ServerMsg::Closed { id },
                 };
@@ -167,7 +201,19 @@ async fn handle_client(
                 }
                 let _ = client_tx.send(ServerMsg::ListEnd);
             }
-            ClientMsg::Attach { id } => ensure_session(&state, &out_tx, id).await,
+            ClientMsg::Attach { id } => {
+                ensure_session(&state, &out_tx, id).await;
+                // Replay retained scrollback so a reattaching UI restores context.
+                let s = state.lock().await;
+                if let Some(h) = s.sessions.get(&id) {
+                    if !h.buffer.is_empty() {
+                        let _ = client_tx.send(ServerMsg::Output {
+                            id,
+                            b64: b64_encode(&h.buffer),
+                        });
+                    }
+                }
+            }
             ClientMsg::New { profile } => {
                 let (id, name) = spawn_session(&state, &out_tx, profile).await;
                 let _ = client_tx.send(ServerMsg::Session { id, name });
@@ -216,13 +262,15 @@ async fn ensure_session(
     }
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (resize_tx, resize_rx) = mpsc::unbounded_channel();
-    tokio::spawn(crate::pty::run(id, None, out_tx.clone(), in_rx, resize_rx));
+    let shell = s.default_shell.clone();
+    tokio::spawn(crate::pty::run(id, shell, out_tx.clone(), in_rx, resize_rx));
     s.sessions.insert(
         id,
         SessionHandles {
             name: format!("local{id}"),
             in_tx,
             resize_tx,
+            buffer: Vec::new(),
         },
     );
     s.next_id = s.next_id.max(id + 1);
@@ -240,6 +288,7 @@ async fn spawn_session(
     s.next_id += 1;
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (resize_tx, resize_rx) = mpsc::unbounded_channel();
+    let shell = s.default_shell.clone();
     let name = match profile {
         Some(p) => {
             let name = p.name.clone();
@@ -247,7 +296,7 @@ async fn spawn_session(
             name
         }
         None => {
-            tokio::spawn(crate::pty::run(id, None, out_tx.clone(), in_rx, resize_rx));
+            tokio::spawn(crate::pty::run(id, shell, out_tx.clone(), in_rx, resize_rx));
             format!("local{id}")
         }
     };
@@ -257,6 +306,7 @@ async fn spawn_session(
             name: name.clone(),
             in_tx,
             resize_tx,
+            buffer: Vec::new(),
         },
     );
     (id, name)

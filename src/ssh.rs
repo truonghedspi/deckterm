@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use russh::client;
@@ -39,12 +38,16 @@ fn verify_host_key(
 ) -> HostKeyOutcome {
     use russh::keys::PublicKeyOrCertificate;
     match key {
-        // Host certificates aren't pinned yet; accept and surface the
-        // fingerprint rather than risk false lockouts.
+        // Host certificates are trusted only when signed by a CA pinned with
+        // `@cert-authority` in known_hosts, valid for this hostname and time.
         PublicKeyOrCertificate::Certificate(cert) => {
             let pk = russh::keys::PublicKey::from(cert.public_key().clone());
-            HostKeyOutcome::Certificate {
-                fingerprint: pk.fingerprint(russh::keys::HashAlg::Sha256).to_string(),
+            let fingerprint = pk.fingerprint(russh::keys::HashAlg::Sha256).to_string();
+            match verify_host_certificate(host, port, cert) {
+                Ok(()) => HostKeyOutcome::Certificate { fingerprint },
+                Err(why) => HostKeyOutcome::Refused(format!(
+                    "host certificate for {host}:{port} refused: {why}"
+                )),
             }
         }
         PublicKeyOrCertificate::PublicKey { key, .. } => {
@@ -111,14 +114,117 @@ impl client::Handler for Client {
     }
 }
 
-/// One-shot SSH client handler used by [`exec`]: same host-key pinning, no UI
-/// status reporting.
-struct ExecClient {
+/// Shell-style glob (`*`, `?`) used for known_hosts host patterns.
+fn host_pattern_matches(pattern: &str, host: &str) -> bool {
+    fn go(p: &[char], h: &[char]) -> bool {
+        match (p.first(), h.first()) {
+            (None, None) => true,
+            (Some('*'), _) => go(&p[1..], h) || (!h.is_empty() && go(p, &h[1..])),
+            (Some('?'), Some(_)) => go(&p[1..], &h[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &h[1..]),
+            _ => false,
+        }
+    }
+    go(
+        &pattern.to_lowercase().chars().collect::<Vec<_>>(),
+        &host.to_lowercase().chars().collect::<Vec<_>>(),
+    )
+}
+
+/// Host field of a known_hosts entry matches `host` (or `[host]:port`).
+fn known_host_field_matches(field: &str, host: &str, port: u16) -> bool {
+    let bracketed = format!("[{host}]:{port}");
+    field.split(',').any(|raw| {
+        let pat = raw.trim();
+        let pat = if port != 22 && pat.starts_with('[') {
+            // Strip the bracketed ``[host]:port`` for matching either full
+            // `[host]:port` or the inner host pattern.
+            if host_pattern_matches(pat, &bracketed) {
+                return true;
+            }
+            pat.trim_start_matches('[')
+                .split(']')
+                .next()
+                .unwrap_or(pat)
+        } else {
+            pat
+        };
+        host_pattern_matches(pat, host)
+    })
+}
+
+/// Parse `@cert-authority` fingerprints for host/port from known_hosts text.
+fn cert_authorities_in(
+    text: &str,
+    host: &str,
+    port: u16,
+) -> Vec<russh::keys::ssh_key::Fingerprint> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("@cert-authority") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(hosts) = parts.next() else { continue };
+        let Some(_key_type) = parts.next() else { continue };
+        let Some(key_b64) = parts.next() else { continue };
+        if !known_host_field_matches(hosts, host, port) {
+            continue;
+        }
+        if let Ok(key) = russh::keys::parse_public_key_base64(key_b64) {
+            out.push(key.fingerprint(russh::keys::HashAlg::Sha256));
+        }
+    }
+    out
+}
+
+fn cert_authorities(host: &str, port: u16) -> Vec<russh::keys::ssh_key::Fingerprint> {
+    std::fs::read_to_string(known_hosts_path())
+        .map(|text| cert_authorities_in(&text, host, port))
+        .unwrap_or_default()
+}
+
+fn validate_host_certificate(
+    host: &str,
+    cert: &russh::keys::Certificate,
+    cas: &[russh::keys::ssh_key::Fingerprint],
+) -> Result<(), String> {
+    if !cert.cert_type().is_host() {
+        return Err("not a host certificate".into());
+    }
+    if !cert.critical_options().is_empty() {
+        return Err("unsupported critical options".into());
+    }
+    let principals = cert.valid_principals();
+    if !principals.is_empty() && !principals.iter().any(|p| p.eq_ignore_ascii_case(host)) {
+        return Err("certificate is not valid for this hostname".into());
+    }
+    if cas.is_empty() {
+        return Err(format!("no @cert-authority pinned for {host} in known_hosts"));
+    }
+    cert.validate(cas.iter())
+        .map_err(|_| "certificate signature/validity/CA check failed".to_string())
+}
+
+/// Validate a host certificate against pinned `@cert-authority` entries.
+fn verify_host_certificate(
+    host: &str,
+    port: u16,
+    cert: &russh::keys::Certificate,
+) -> Result<(), String> {
+    let cas = cert_authorities(host, port);
+    validate_host_certificate(host, cert, &cas)
+}
+
+/// Public one-shot SSH client handler used by remote tools (exec, SFTP,
+/// tunnels). Host-key pinning matches interactive sessions.
+pub struct TunnelClient {
     host: String,
     port: u16,
 }
 
-impl client::Handler for ExecClient {
+impl client::Handler for TunnelClient {
     type Error = russh::Error;
 
     async fn check_server_key(
@@ -166,18 +272,7 @@ pub struct ExecOutput {
 /// Run a command over SSH and collect stdout+stderr plus its exit status.
 /// Used by the remote tmux manager; reuses host-key pinning and auth.
 pub async fn exec(profile: &Profile, command: &str) -> Result<ExecOutput> {
-    let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(20)),
-        ..Default::default()
-    });
-    let handler = ExecClient {
-        host: profile.host.clone(),
-        port: profile.port,
-    };
-    let mut session = client::connect(config, (profile.host.as_str(), profile.port), handler)
-        .await
-        .with_context(|| format!("connecting to {}:{}", profile.host, profile.port))?;
-    authenticate(&mut session, profile).await?;
+    let session = connect_client(profile).await?;
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, command.to_string()).await?;
     let mut data = Vec::new();
@@ -201,6 +296,26 @@ pub async fn exec(profile: &Profile, command: &str) -> Result<ExecOutput> {
         stdout: String::from_utf8_lossy(&data).into_owned(),
         exit_code,
     })
+}
+
+/// Handle to an authenticated one-shot SSH connection (SFTP, tunnels, exec).
+pub type TunnelHandle = client::Handle<TunnelClient>;
+
+/// Connect and authenticate; used by remote file transfer and port tunnels.
+pub async fn connect_client(profile: &Profile) -> Result<TunnelHandle> {
+    let config = Arc::new(client::Config {
+        inactivity_timeout: None,
+        ..Default::default()
+    });
+    let handler = TunnelClient {
+        host: profile.host.clone(),
+        port: profile.port,
+    };
+    let mut session = client::connect(config, (profile.host.as_str(), profile.port), handler)
+        .await
+        .with_context(|| format!("connecting to {}:{}", profile.host, profile.port))?;
+    authenticate(&mut session, profile).await?;
+    Ok(session)
 }
 
 /// known_hosts location. `DECKTERM_KNOWN_HOSTS` overrides it (used by tests
@@ -286,6 +401,11 @@ async fn run_inner(
     channel
         .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
         .await?;
+    for (k, v) in &profile.env {
+        if !k.trim().is_empty() {
+            channel.set_env(false, k.clone(), v.clone()).await?;
+        }
+    }
 
     match &profile.command {
         Some(cmd) => channel.exec(true, cmd.clone()).await?,
@@ -341,4 +461,79 @@ async fn run_inner(
         .disconnect(Disconnect::ByApplication, "", "English")
         .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    use russh::keys::PrivateKey;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn known_hosts_patterns_and_wildcards() {
+        assert!(known_host_field_matches("host.example", "host.example", 22));
+        assert!(known_host_field_matches("*.example,other", "web.example", 22));
+        assert!(known_host_field_matches("host.exampl?", "host.example", 22));
+        assert!(!known_host_field_matches("*.prod.example", "host.example", 22));
+        assert!(known_host_field_matches("[host.example]:2222", "host.example", 2222));
+        assert!(!known_host_field_matches("host.example", "other.example", 22));
+    }
+
+    #[test]
+    fn host_certificate_validates_against_pinned_ca_only() {
+        let ca = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let host_key =
+            PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut b = Builder::new_with_random_nonce(
+            &mut rand::rng(),
+            host_key.public_key(),
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        b.serial(1).unwrap();
+        b.key_id("host-test").unwrap();
+        b.cert_type(CertType::Host).unwrap();
+        b.valid_principal("host.example").unwrap();
+        let cert = b.sign(&ca).unwrap();
+
+        let ca_line = format!("ssh-ed25519 {}", ca.public_key().to_openssh().unwrap().split_whitespace().nth(1).unwrap());
+        let known = format!(
+            "@cert-authority *.example {}\n",
+            ca_line
+        );
+        let cas = cert_authorities_in(&known, "host.example", 22);
+        assert_eq!(cas.len(), 1);
+        assert!(validate_host_certificate("host.example", &cert, &cas).is_ok());
+        // Wrong hostname principal is rejected even with the right CA.
+        assert!(validate_host_certificate("other.example", &cert, &cas).is_err());
+        // CA not pinned is rejected.
+        assert!(validate_host_certificate("host.example", &cert, &[]).is_err());
+        // A different CA fingerprint is rejected.
+        let other_ca = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let other_fp = other_ca.public_key().fingerprint(russh::keys::HashAlg::Sha256);
+        assert!(validate_host_certificate("host.example", &cert, &[other_fp]).is_err());
+        // A user certificate is not accepted as a host certificate.
+        let mut ub = Builder::new_with_random_nonce(
+            &mut rand::rng(),
+            host_key.public_key(),
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        ub.serial(2).unwrap();
+        ub.key_id("user-test").unwrap();
+        ub.cert_type(CertType::User).unwrap();
+        ub.valid_principal("host.example").unwrap();
+        let user_cert = ub.sign(&ca).unwrap();
+        assert!(validate_host_certificate("host.example", &user_cert, &cas).is_err());
+        // Non-matching host pattern contributes no CA.
+        let none = cert_authorities_in(&known, "example.org", 22);
+        assert!(none.is_empty());
+    }
 }

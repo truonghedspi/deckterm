@@ -14,15 +14,24 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, 
 use tokio::sync::mpsc;
 
 use crate::app::{SessionKind, SessionMsg, SessionSpec};
+use crate::agent::{self, AgentKind};
+use crate::ai::{self, ChatMessage};
 use crate::config::{Config, Profile, UiState, Workspace};
+use crate::ec2;
 use crate::history::{self, CommandHistory, LineTracker};
+use crate::mcp::{self, McpTool};
+use crate::monitor::{self, Metrics};
+use crate::search;
+use crate::settings::{AppSettings, AppTheme, CommandTemplate, EnvVar, McpServerConfig};
+use crate::shell_integration::{OscScanner, ShellState};
 use crate::tmux;
+use crate::transfer::{self, RemoteEntry};
+use crate::tunnel::{self, TunnelConfig, TunnelKind};
 use crate::voice::{self, ReadingMode, SttEvent, SttSession, TtsService};
 use crate::workspace::{self, PaneLayout, SavedLayout, SplitDir};
 use crate::{mux, pty, ssh, term};
 
 const SCROLLBACK: usize = 10_000;
-const FONT_SIZE: f32 = 15.0;
 /// Terminal foreground / background (#101722 per the design system).
 const FG: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
 const BG: Color32 = Color32::from_rgb(0x10, 0x17, 0x22);
@@ -118,6 +127,13 @@ struct GuiSession {
     spoken_seen: HashSet<u64>,
     /// Whether the initial screen has been primed for speech.
     voice_primed: bool,
+    /// ANSI-stripped output retained for Ctrl+Shift+F search.
+    output_text: String,
+    /// Shell-integration marker scanner + state (cwd, phase, exit code).
+    osc: OscScanner,
+    shell_state: ShellState,
+    /// Terminal font size for this pane (Ctrl+= / Ctrl+- override default).
+    font_size: f32,
 }
 
 /// Voice mode UI + engines: local TTS queue, dictation session, response
@@ -367,8 +383,20 @@ impl EditorState {
             command: opt(&self.command),
             shell,
             local: self.local,
+            env: Default::default(),
         })
     }
+}
+
+/// Operations queued from the SFTP dialog (run after the UI closure).
+enum FileCmd {
+    List(String),
+    Read(String),
+    SaveAndClose(String, String),
+    Remove(String, bool),
+    Mkdir(String),
+    Upload(String, String),
+    Download(String, String),
 }
 
 #[derive(Clone, Copy)]
@@ -397,6 +425,20 @@ enum UiAction {
     DeleteWorkspace(usize),
     OpenTmux,
     ToggleShortcuts,
+    OpenSettings,
+    OpenSearch,
+    OpenFiles,
+    OpenTunnels,
+    OpenMonitor,
+    OpenAgents,
+    OpenApprovals,
+    OpenAi,
+    OpenMcp,
+    OpenEc2,
+    FontBigger,
+    FontSmaller,
+    RunTemplate(usize),
+    OpenTunnel(usize),
 }
 
 fn status_color(status: &str, error: bool) -> Color32 {
@@ -447,6 +489,208 @@ struct PaletteItem {
     label: String,
     hint: String,
     action: UiAction,
+}
+
+/// A pending confirmation from voice/agent output, listed in the Approval
+/// Center until approved or denied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApprovalRequest {
+    id: usize,
+    source: String,
+    description: String,
+    command: Option<String>,
+}
+
+/// Result payload from a background SFTP operation.
+enum FileResult {
+    List(Vec<RemoteEntry>),
+    Content { path: String, text: String },
+    Done(String),
+}
+
+/// Background result for MCP dialogs (list tools vs call result).
+enum McpActionResult {
+    Tools(Vec<McpTool>),
+    Output(String),
+}
+
+/// Background result for the Agents dialog (sessions + captured output).
+struct AgentLoad {
+    sessions: Vec<tmux::TmuxSession>,
+    captures: HashMap<String, String>,
+}
+
+/// Working copy of a port-forwarding rule in the tunnel editor.
+struct TunnelEditor {
+    idx: Option<usize>,
+    name: String,
+    profile: String,
+    listen_host: String,
+    listen_port: String,
+    kind_local: bool,
+    remote_host: String,
+    remote_port: String,
+    error: Option<String>,
+}
+
+/// Dialogs + async state for the Tools menu (settings, SFTP, tunnels,
+/// monitoring, EC2, agents, approvals, AI, MCP).
+struct ToolsUi {
+    settings_open: bool,
+    settings_draft: AppSettings,
+    settings_error: Option<String>,
+    search_open: bool,
+    search_query: String,
+    search_selected: usize,
+    files_open: bool,
+    files_profile: Option<usize>,
+    files_path: String,
+    files_entries: Vec<RemoteEntry>,
+    files_selected: Option<String>,
+    files_loading: bool,
+    files_error: Option<String>,
+    files_message: Option<String>,
+    files_rx: Option<std::sync::mpsc::Receiver<Result<FileResult, String>>>,
+    files_editor: Option<(String, String)>,
+    files_local_path: String,
+    files_new_path: String,
+    tunnels_open: bool,
+    tunnel_editor: Option<TunnelEditor>,
+    tunnels_error: Option<String>,
+    monitor_open: bool,
+    monitor_profile: Option<usize>,
+    monitor_metrics: Option<Metrics>,
+    monitor_loading: bool,
+    monitor_error: Option<String>,
+    monitor_last: Option<Instant>,
+    monitor_rx: Option<std::sync::mpsc::Receiver<Result<Metrics, String>>>,
+    ec2_open: bool,
+    ec2_region: String,
+    ec2_aws_profile: String,
+    ec2_instances: Vec<ec2::Ec2Instance>,
+    ec2_loading: bool,
+    ec2_error: Option<String>,
+    ec2_rx: Option<std::sync::mpsc::Receiver<Result<Vec<ec2::Ec2Instance>, String>>>,
+    agents_open: bool,
+    agent_profile: Option<usize>,
+    agent_kind: AgentKind,
+    agent_label: String,
+    agent_repo: String,
+    agent_branch: String,
+    agent_sessions: Vec<tmux::TmuxSession>,
+    agent_captures: HashMap<String, String>,
+    agent_loading: bool,
+    agent_error: Option<String>,
+    agent_rx: Option<std::sync::mpsc::Receiver<Result<AgentLoad, String>>>,
+    approvals_open: bool,
+    approvals: Vec<ApprovalRequest>,
+    next_approval_id: usize,
+    ai_open: bool,
+    ai_prompt: String,
+    ai_include_context: bool,
+    ai_answer: Option<String>,
+    ai_loading: bool,
+    ai_error: Option<String>,
+    ai_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ai_history: Vec<ChatMessage>,
+    mcp_open: bool,
+    mcp_server_idx: Option<usize>,
+    mcp_tools: Vec<McpTool>,
+    mcp_tool: Option<usize>,
+    mcp_args: String,
+    mcp_output: String,
+    mcp_loading: bool,
+    mcp_error: Option<String>,
+    mcp_rx: Option<std::sync::mpsc::Receiver<Result<McpActionResult, String>>>,
+}
+
+impl Default for ToolsUi {
+    fn default() -> Self {
+        Self {
+            settings_open: false,
+            settings_draft: AppSettings::default(),
+            settings_error: None,
+            search_open: false,
+            search_query: String::new(),
+            search_selected: 0,
+            files_open: false,
+            files_profile: None,
+            files_path: "/".into(),
+            files_entries: Vec::new(),
+            files_selected: None,
+            files_loading: false,
+            files_error: None,
+            files_message: None,
+            files_rx: None,
+            files_editor: None,
+            files_local_path: String::new(),
+            files_new_path: String::new(),
+            tunnels_open: false,
+            tunnel_editor: None,
+            tunnels_error: None,
+            monitor_open: false,
+            monitor_profile: None,
+            monitor_metrics: None,
+            monitor_loading: false,
+            monitor_error: None,
+            monitor_last: None,
+            monitor_rx: None,
+            ec2_open: false,
+            ec2_region: String::new(),
+            ec2_aws_profile: String::new(),
+            ec2_instances: Vec::new(),
+            ec2_loading: false,
+            ec2_error: None,
+            ec2_rx: None,
+            agents_open: false,
+            agent_profile: None,
+            agent_kind: AgentKind::Claude,
+            agent_label: "agent1".into(),
+            agent_repo: String::new(),
+            agent_branch: String::new(),
+            agent_sessions: Vec::new(),
+            agent_captures: HashMap::new(),
+            agent_loading: false,
+            agent_error: None,
+            agent_rx: None,
+            approvals_open: false,
+            approvals: Vec::new(),
+            next_approval_id: 1,
+            ai_open: false,
+            ai_prompt: String::new(),
+            ai_include_context: true,
+            ai_answer: None,
+            ai_loading: false,
+            ai_error: None,
+            ai_rx: None,
+            ai_history: Vec::new(),
+            mcp_open: false,
+            mcp_server_idx: None,
+            mcp_tools: Vec::new(),
+            mcp_tool: None,
+            mcp_args: "{}".into(),
+            mcp_output: String::new(),
+            mcp_loading: false,
+            mcp_error: None,
+            mcp_rx: None,
+        }
+    }
+}
+
+impl ToolsUi {
+    fn any_dialog_open(&self) -> bool {
+        self.settings_open
+            || self.search_open
+            || self.files_open
+            || self.tunnels_open
+            || self.tunnel_editor.is_some()
+            || self.monitor_open
+            || self.ec2_open
+            || self.agents_open
+            || self.approvals_open
+            || self.ai_open
+            || self.mcp_open
+    }
 }
 
 /// Terminal presets offered in the session editor's "Terminal" dropdown.
@@ -567,25 +811,48 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Force a dark, compact theme regardless of the OS light/dark setting.
-fn configure_style(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = APP_BG;
-    visuals.window_fill = CARD_BG;
-    visuals.extreme_bg_color = APP_BG;
-    visuals.faint_bg_color = ROW_HOVER;
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+/// Apply the selected TermFlow theme (dark default, or light) + compact spacing.
+fn configure_style(ctx: &egui::Context, theme: AppTheme) {
+    let light = theme == AppTheme::Light;
+    ctx.set_theme(if light {
+        egui::ThemePreference::Light
+    } else {
+        egui::ThemePreference::Dark
+    });
+    let mut visuals = if light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    if light {
+        visuals.panel_fill = Color32::from_rgb(0xf3, 0xf5, 0xf9);
+        visuals.window_fill = Color32::from_rgb(0xff, 0xff, 0xff);
+        visuals.extreme_bg_color = Color32::from_rgb(0xe8, 0xed, 0xf5);
+        visuals.faint_bg_color = Color32::from_rgb(0xe9, 0xee, 0xf6);
+        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xc9, 0xd3, 0xe0));
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(0xc9, 0xd3, 0xe0));
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xe6, 0xeb, 0xf3);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xd8, 0xe2, 0xf0);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0xc8, 0xd8, 0xef);
+        visuals.override_text_color = Some(Color32::from_rgb(0x1c, 0x24, 0x30));
+    } else {
+        visuals.panel_fill = APP_BG;
+        visuals.window_fill = CARD_BG;
+        visuals.extreme_bg_color = APP_BG;
+        visuals.faint_bg_color = ROW_HOVER;
+        visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x1a, 0x24, 0x32);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x22, 0x2d, 0x3e);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2a, 0x37, 0x4b);
+    }
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xf0, 0xf6, 0xff));
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
     visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
     visuals.widgets.active.rounding = egui::Rounding::same(8.0);
     visuals.widgets.open.rounding = egui::Rounding::same(8.0);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x1a, 0x24, 0x32);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x22, 0x2d, 0x3e);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2a, 0x37, 0x4b);
     ctx.set_visuals(visuals);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
@@ -679,6 +946,16 @@ pub struct GuiApp {
     pane_geoms: HashMap<usize, PaneGeom>,
     /// Keyboard shortcuts help overlay (F1).
     shortcuts_open: bool,
+    /// Application settings (theme, font size, env, templates, AI, MCP).
+    settings: AppSettings,
+    /// Saved port-forwarding tunnels.
+    tunnels: Vec<TunnelConfig>,
+    /// Running tunnel stop senders keyed by tunnel name.
+    tunnel_stops: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    /// Per-session font sizes persisted across restarts.
+    font_sizes: HashMap<String, f32>,
+    /// Tools dialogs and background state.
+    tools: ToolsUi,
 }
 
 impl GuiApp {
@@ -696,6 +973,8 @@ impl GuiApp {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let history_path = cfg_path.with_extension("history.toml");
         let history = CommandHistory::load(&history_path);
+        let stored = Config::load(&cfg_path).unwrap_or_default();
+        let font_sizes = ui_state.font_sizes.clone();
         let mut app = Self {
             rt,
             out_tx,
@@ -727,6 +1006,11 @@ impl GuiApp {
             selection: None,
             pane_geoms: HashMap::new(),
             shortcuts_open: false,
+            settings: stored.settings,
+            tunnels: stored.tunnels,
+            tunnel_stops: HashMap::new(),
+            font_sizes,
+            tools: ToolsUi::default(),
         };
         app.voice.open = ui_state.voice_open.unwrap_or(true);
         for spec in specs {
@@ -957,6 +1241,11 @@ impl GuiApp {
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (resize_tx, resize_rx) = mpsc::unbounded_channel();
         let (close_tx, close_rx) = mpsc::unbounded_channel();
+        let font_size = self
+            .font_sizes
+            .get(&name)
+            .copied()
+            .unwrap_or(self.settings.font_size);
         let parser = vt100::Parser::new_with_callbacks(
             NonZeroU16::new(24).unwrap(),
             NonZeroU16::new(80).unwrap(),
@@ -970,9 +1259,23 @@ impl GuiApp {
         match kind {
             SessionKind::Direct(p) => {
                 if p.local {
-                    self.rt.spawn(pty::run(
+                    let mut env: Vec<(String, String)> = self
+                        .settings
+                        .env
+                        .iter()
+                        .filter(|e| !e.name.trim().is_empty())
+                        .map(|e| (e.name.trim().to_string(), e.value.clone()))
+                        .collect();
+                    for (k, v) in &p.env {
+                        if !k.trim().is_empty() {
+                            env.retain(|(ek, _)| ek != k);
+                            env.push((k.clone(), v.clone()));
+                        }
+                    }
+                    self.rt.spawn(pty::run_with_env(
                         id,
                         p.shell.clone(),
+                        env,
                         self.out_tx.clone(),
                         in_rx,
                         resize_rx,
@@ -1010,6 +1313,10 @@ impl GuiApp {
             last_output: Instant::now(),
             spoken_seen: HashSet::new(),
             voice_primed: false,
+            output_text: String::new(),
+            osc: OscScanner::new(),
+            shell_state: ShellState::default(),
+            font_size,
         });
         id
     }
@@ -1025,6 +1332,7 @@ impl GuiApp {
             command: None,
             shell: self.default_shell.clone(),
             local: true,
+            env: Default::default(),
         }
     }
 
@@ -1130,12 +1438,15 @@ impl GuiApp {
             tabs,
             active,
             zoomed: self.zoomed,
+            font_sizes: self.font_sizes.clone(),
         };
         let cfg = Config {
             ui,
             profiles: self.profiles.clone(),
             layout,
             workspaces: self.workspaces.clone(),
+            settings: self.settings.clone(),
+            tunnels: self.tunnels.clone(),
         };
         cfg.save(&self.cfg_path).map_err(|e| format!("{e:#}"))
     }
@@ -1351,9 +1662,11 @@ impl GuiApp {
 
     fn commit_editor(&mut self) -> Result<usize, String> {
         let ed = self.editor.as_ref().ok_or_else(|| "no editor".to_string())?;
-        let prof = ed.to_profile()?;
+        let mut prof = ed.to_profile()?;
         let idx = match ed.idx {
             Some(i) if i < self.profiles.len() => {
+                // Editor does not edit env vars; keep any configured on the profile.
+                prof.env = self.profiles[i].env.clone();
                 self.profiles[i] = prof;
                 i
             }
@@ -1406,6 +1719,13 @@ impl GuiApp {
             };
             match msg {
                 SessionMsg::Output(bytes) => {
+                    let events = s.osc.feed(&bytes);
+                    for ev in &events {
+                        s.shell_state.apply(ev);
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    let stripped = voice::strip_ansi(&text);
+                    search::push_capped(&mut s.output_text, &search::clean_output_text(&stripped));
                     s.parser.process(&bytes);
                     s.last_output = Instant::now();
                 }
@@ -1426,7 +1746,8 @@ impl GuiApp {
             || self.history_ui.open
             || self.workspace_editor.is_some()
             || self.tmux_ui.open
-            || self.tmux_ui.confirm_kill.is_some();
+            || self.tmux_ui.confirm_kill.is_some()
+            || self.tools.any_dialog_open();
         if modal {
             return;
         }
@@ -1497,6 +1818,39 @@ impl GuiApp {
         });
         if sc.open_palette {
             self.palette = Some(PaletteState::open());
+        }
+        let open_search = ctx.input(|i| {
+            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F)
+        });
+        if open_search {
+            self.open_search_dialog();
+        }
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Comma))
+        {
+            self.open_settings_dialog();
+        }
+        if ctx.input(|i| {
+            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::A)
+        }) {
+            self.open_ai_dialog();
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Y)) {
+            self.tools.approvals_open = true;
+        }
+        let font_delta = ctx.input(|i| {
+            let mut d = 0.0;
+            if i.modifiers.ctrl && !i.modifiers.shift {
+                if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                    d += 1.0;
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    d -= 1.0;
+                }
+            }
+            d
+        });
+        if font_delta != 0.0 {
+            self.change_active_font(font_delta);
         }
         if sc.open_history {
             if self.history_ui.open {
@@ -1577,7 +1931,7 @@ impl GuiApp {
             return;
         }
         let mut close = false;
-        let sections: [(&str, &[(&str, &str)]); 4] = [
+        let sections: [(&str, &[(&str, &str)]); 5] = [
             (
                 "Sessions & workspaces",
                 &[
@@ -1625,6 +1979,17 @@ impl GuiApp {
                     ("Click [sessions] / tabs", "Open the sessions panel / focus a tab"),
                     ("F1", "Toggle this shortcuts panel"),
                     ("Esc", "Close this panel or any dialog"),
+                ],
+            ),
+            (
+                "Tools & AI",
+                &[
+                    ("Ctrl+,", "Settings (theme, fonts, env, templates, AI/MCP)"),
+                    ("Ctrl+Shift+F", "Search terminal output"),
+                    ("Ctrl+Shift+A", "AI assistant (explain error, ask)"),
+                    ("Ctrl+Shift+Y", "Approval Center"),
+                    ("Ctrl+= / Ctrl+-", "Per-pane terminal font size"),
+                    ("Tools ▾ menu", "SFTP files, tunnels, monitoring, agents, EC2/SSM, MCP"),
                 ],
             ),
         ];
@@ -1719,6 +2084,7 @@ impl GuiApp {
             || self.tmux_ui.open
             || self.tmux_ui.confirm_kill.is_some()
             || self.shortcuts_open
+            || self.tools.any_dialog_open()
         {
             return;
         }
@@ -1775,6 +2141,7 @@ impl GuiApp {
             || self.tmux_ui.open
             || self.tmux_ui.confirm_kill.is_some()
             || self.shortcuts_open
+            || self.tools.any_dialog_open()
             || ctx.memory(|m| m.focused().is_some())
         {
             return;
@@ -1904,6 +2271,588 @@ impl GuiApp {
         }
     }
 
+    fn spawn_tool<T: Send + 'static>(
+        &self,
+        fut: impl Future<Output = Result<T, String>> + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<Result<T, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rt.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx
+    }
+
+    fn spawn_blocking_tool<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<Result<T, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx
+    }
+
+    fn remote_profile(&self, idx: Option<usize>) -> Option<(usize, Profile)> {
+        if let Some(i) = idx {
+            let p = self.profiles.get(i)?;
+            if !p.local {
+                return Some((i, p.clone()));
+            }
+        }
+        self.profiles
+            .iter()
+            .enumerate()
+            .find(|(_, p)| !p.local)
+            .map(|(i, p)| (i, p.clone()))
+    }
+
+    fn push_approval(&mut self, source: &str, description: String, command: Option<String>) {
+        let desc = description.trim().to_string();
+        if desc.is_empty() {
+            return;
+        }
+        if self
+            .tools
+            .approvals
+            .iter()
+            .any(|a| a.description == desc && a.command == command)
+        {
+            return;
+        }
+        let id = self.tools.next_approval_id;
+        self.tools.next_approval_id += 1;
+        self.tools.approvals.push(ApprovalRequest {
+            id,
+            source: source.to_string(),
+            description: desc,
+            command,
+        });
+    }
+
+    fn start_file_list(&mut self) {
+        let Some((_, profile)) = self.remote_profile(self.tools.files_profile) else {
+            self.tools.files_error = Some("No SSH profile configured.".into());
+            return;
+        };
+        let path = if self.tools.files_path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            self.tools.files_path.trim().to_string()
+        };
+        self.tools.files_loading = true;
+        self.tools.files_error = None;
+        self.tools.files_message = None;
+        let fut = async move {
+            transfer::list(&profile, &path)
+                .await
+                .map(FileResult::List)
+                .map_err(|e| format!("{e:#}"))
+        };
+        self.tools.files_rx = Some(self.spawn_tool(fut));
+    }
+
+    fn open_settings_dialog(&mut self) {
+        self.tools.settings_draft = self.settings.clone();
+        self.tools.settings_error = None;
+        self.tools.settings_open = true;
+    }
+
+    fn open_search_dialog(&mut self) {
+        self.tools.search_open = true;
+        self.tools.search_query.clear();
+        self.tools.search_selected = 0;
+    }
+
+    fn open_files_dialog(&mut self) {
+        self.tools.files_open = true;
+        if self.tools.files_profile.is_none() {
+            self.tools.files_profile = self.remote_profile(None).map(|(i, _)| i);
+        }
+        if self.tools.files_entries.is_empty() && self.tools.files_rx.is_none() {
+            self.start_file_list();
+        }
+    }
+
+    fn open_tunnels_dialog(&mut self) {
+        self.tools.tunnels_open = true;
+        self.tools.tunnels_error = None;
+    }
+
+    fn open_monitor_dialog(&mut self) {
+        self.tools.monitor_open = true;
+        if self.tools.monitor_profile.is_none() {
+            self.tools.monitor_profile = self.remote_profile(None).map(|(i, _)| i);
+        }
+        if self.tools.monitor_metrics.is_none() {
+            self.refresh_monitor();
+        }
+    }
+
+    fn open_agents_dialog(&mut self) {
+        self.tools.agents_open = true;
+        if self.tools.agent_profile.is_none() {
+            self.tools.agent_profile = self.remote_profile(None).map(|(i, _)| i);
+        }
+        self.refresh_agents();
+    }
+
+    fn open_ai_dialog(&mut self) {
+        self.tools.ai_open = true;
+    }
+
+    fn open_mcp_dialog(&mut self) {
+        self.tools.mcp_open = true;
+        self.tools.mcp_error = None;
+    }
+
+    fn open_ec2_dialog(&mut self) {
+        self.tools.ec2_open = true;
+        self.tools.ec2_error = None;
+    }
+
+    fn refresh_monitor(&mut self) {
+        let Some((_, profile)) = self.remote_profile(self.tools.monitor_profile) else {
+            self.tools.monitor_error = Some("No SSH profile configured.".into());
+            return;
+        };
+        self.tools.monitor_loading = true;
+        self.tools.monitor_error = None;
+        self.tools.monitor_last = Some(Instant::now());
+        let fut = async move { monitor::collect(&profile).await };
+        self.tools.monitor_rx = Some(self.spawn_tool(fut));
+    }
+
+    fn refresh_agents(&mut self) {
+        let Some((_, profile)) = self.remote_profile(self.tools.agent_profile) else {
+            self.tools.agent_error = Some("No SSH profile configured.".into());
+            return;
+        };
+        self.tools.agent_loading = true;
+        self.tools.agent_error = None;
+        let fut = async move {
+            let sessions = agent::list_sessions(&profile).await?;
+            let mut captures = HashMap::new();
+            for s in &sessions {
+                if let Ok(text) = agent::capture(&profile, &s.name).await {
+                    captures.insert(s.name.clone(), text);
+                }
+            }
+            Ok(AgentLoad { sessions, captures })
+        };
+        self.tools.agent_rx = Some(self.spawn_tool(fut));
+    }
+
+    fn start_agent_session(&mut self) {
+        let Some((_, profile)) = self.remote_profile(self.tools.agent_profile) else {
+            self.tools.agent_error = Some("No SSH profile configured.".into());
+            return;
+        };
+        let kind = self.tools.agent_kind;
+        let label = self.tools.agent_label.trim().to_string();
+        let repo = self.tools.agent_repo.trim().to_string();
+        let branch = self.tools.agent_branch.trim().to_string();
+        self.tools.agent_loading = true;
+        self.tools.agent_error = None;
+        let fut = async move {
+            agent::start(
+                &profile,
+                kind,
+                &label,
+                if repo.is_empty() { None } else { Some(repo.as_str()) },
+                if branch.is_empty() { None } else { Some(branch.as_str()) },
+            )
+            .await?;
+            let sessions = agent::list_sessions(&profile).await?;
+            let mut captures = HashMap::new();
+            for s in &sessions {
+                if let Ok(text) = agent::capture(&profile, &s.name).await {
+                    captures.insert(s.name.clone(), text);
+                }
+            }
+            Ok(AgentLoad { sessions, captures })
+        };
+        self.tools.agent_rx = Some(self.spawn_tool(fut));
+    }
+
+    fn stop_agent_session(&mut self, session: String) {
+        let Some((_, profile)) = self.remote_profile(self.tools.agent_profile) else {
+            self.tools.agent_error = Some("No SSH profile configured.".into());
+            return;
+        };
+        self.tools.agent_loading = true;
+        self.tools.agent_error = None;
+        let fut = async move {
+            agent::stop(&profile, &session).await?;
+            let sessions = agent::list_sessions(&profile).await?;
+            let mut captures = HashMap::new();
+            for s in &sessions {
+                if let Ok(text) = agent::capture(&profile, &s.name).await {
+                    captures.insert(s.name.clone(), text);
+                }
+            }
+            Ok(AgentLoad { sessions, captures })
+        };
+        self.tools.agent_rx = Some(self.spawn_tool(fut));
+    }
+
+    fn refresh_ec2(&mut self) {
+        let region = self.tools.ec2_region.trim().to_string();
+        let aws_profile = self.tools.ec2_aws_profile.trim().to_string();
+        self.tools.ec2_loading = true;
+        self.tools.ec2_error = None;
+        self.tools.ec2_rx = Some(self.spawn_blocking_tool(move || {
+            ec2::describe_instances(
+                if region.is_empty() { None } else { Some(region.as_str()) },
+                if aws_profile.is_empty() {
+                    None
+                } else {
+                    Some(aws_profile.as_str())
+                },
+            )
+        }));
+    }
+
+    fn ask_ai(&mut self, prompt_override: Option<&str>) {
+        let prompt = prompt_override
+            .map(str::to_string)
+            .unwrap_or_else(|| self.tools.ai_prompt.trim().to_string());
+        if prompt.is_empty() {
+            return;
+        }
+        let mut user = prompt.clone();
+        if self.tools.ai_include_context {
+            if let Some(s) = self
+                .active
+                .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            {
+                let context = &s.output_text;
+                let tail: String = context
+                    .chars()
+                    .rev()
+                    .take(8000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                if !tail.trim().is_empty() {
+                    user.push_str("\n\nTerminal output:\n```\n");
+                    user.push_str(&tail);
+                    user.push_str("\n```");
+                }
+            }
+        }
+        let user_msg = ChatMessage::user(user);
+        let system = ChatMessage::system(
+            "You are a concise terminal assistant inside deckterm. Explain errors, suggest fixes, and give copy-pasteable commands.",
+        );
+        let mut messages = vec![system];
+        for m in self.tools.ai_history.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+            messages.push(m.clone());
+        }
+        messages.push(user_msg);
+        let ai_cfg = self.settings.ai.clone();
+        self.tools.ai_loading = true;
+        self.tools.ai_error = None;
+        self.tools.ai_prompt.clear();
+        self.tools.ai_rx = Some(self.spawn_blocking_tool(move || ai::chat(&ai_cfg, &messages)));
+    }
+
+    fn mcp_load_tools(&mut self) {
+        let Some(idx) = self.tools.mcp_server_idx else {
+            self.tools.mcp_error = Some("Choose an MCP server in Settings first.".into());
+            return;
+        };
+        let Some(server) = self.settings.mcp_servers.get(idx).cloned() else {
+            self.tools.mcp_error = Some("MCP server not found.".into());
+            return;
+        };
+        self.tools.mcp_loading = true;
+        self.tools.mcp_error = None;
+        self.tools.mcp_rx = Some(self.spawn_blocking_tool(move || {
+            let mut client = mcp::McpClient::connect(&server)?;
+            client.list_tools().map(McpActionResult::Tools)
+        }));
+    }
+
+    fn mcp_call_tool(&mut self) {
+        let Some(idx) = self.tools.mcp_server_idx else {
+            self.tools.mcp_error = Some("Choose an MCP server in Settings first.".into());
+            return;
+        };
+        let Some(tool_idx) = self.tools.mcp_tool else {
+            self.tools.mcp_error = Some("Choose a tool after listing tools.".into());
+            return;
+        };
+        let Some(server) = self.settings.mcp_servers.get(idx).cloned() else {
+            return;
+        };
+        let Some(tool) = self.tools.mcp_tools.get(tool_idx).cloned() else {
+            return;
+        };
+        let args_text = if self.tools.mcp_args.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            self.tools.mcp_args.trim().to_string()
+        };
+        let args: serde_json::Value = match serde_json::from_str(&args_text) {
+            Ok(v) => v,
+            Err(e) => {
+                self.tools.mcp_error = Some(format!("Arguments must be valid JSON: {e}"));
+                return;
+            }
+        };
+        self.tools.mcp_loading = true;
+        self.tools.mcp_error = None;
+        self.tools.mcp_rx = Some(self.spawn_blocking_tool(move || {
+            let mut client = mcp::McpClient::connect(&server)?;
+            let result = client.call_tool(&tool.name, args)?;
+            Ok(McpActionResult::Output(mcp::render_tool_result(&result)))
+        }));
+    }
+
+    fn poll_tools(&mut self) {
+        if let Some(rx) = self.tools.files_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(FileResult::List(entries))) => {
+                    self.tools.files_entries = entries;
+                    self.tools.files_loading = false;
+                    self.tools.files_error = None;
+                }
+                Ok(Ok(FileResult::Content { path, text })) => {
+                    self.tools.files_editor = Some((path, text));
+                    self.tools.files_loading = false;
+                }
+                Ok(Ok(FileResult::Done(msg))) => {
+                    self.tools.files_message = Some(msg);
+                    self.tools.files_loading = false;
+                    self.start_file_list();
+                }
+                Ok(Err(e)) => {
+                    self.tools.files_error = Some(e);
+                    self.tools.files_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.tools.files_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tools.files_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = self.tools.monitor_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(m)) => {
+                    self.tools.monitor_metrics = Some(m);
+                    self.tools.monitor_loading = false;
+                }
+                Ok(Err(e)) => {
+                    self.tools.monitor_error = Some(e);
+                    self.tools.monitor_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.tools.monitor_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tools.monitor_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = self.tools.ec2_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    self.tools.ec2_instances = list;
+                    self.tools.ec2_loading = false;
+                    self.tools.ec2_error = None;
+                }
+                Ok(Err(e)) => {
+                    self.tools.ec2_error = Some(e);
+                    self.tools.ec2_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.tools.ec2_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tools.ec2_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = self.tools.agent_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(load)) => {
+                    for (session, text) in &load.captures {
+                        if let Some(prompt) = agent::pending_approval(text) {
+                            self.push_approval(
+                                &format!("Agent {session}"),
+                                prompt,
+                                None,
+                            );
+                        }
+                    }
+                    self.tools.agent_sessions = load.sessions;
+                    self.tools.agent_captures = load.captures;
+                    self.tools.agent_loading = false;
+                    self.tools.agent_error = None;
+                }
+                Ok(Err(e)) => {
+                    self.tools.agent_error = Some(e);
+                    self.tools.agent_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.tools.agent_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tools.agent_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = self.tools.ai_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(answer)) => {
+                    self.tools.ai_history.push(ChatMessage::assistant(answer.clone()));
+                    self.tools.ai_answer = Some(answer);
+                    self.tools.ai_loading = false;
+                }
+                Ok(Err(e)) => {
+                    self.tools.ai_error = Some(e);
+                    self.tools.ai_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.tools.ai_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tools.ai_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = self.tools.mcp_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(McpActionResult::Tools(tools))) => {
+                    self.tools.mcp_tools = tools;
+                    self.tools.mcp_tool = None;
+                    self.tools.mcp_loading = false;
+                    self.tools.mcp_error = None;
+                }
+                Ok(Ok(McpActionResult::Output(text))) => {
+                    self.tools.mcp_output = text;
+                    self.tools.mcp_loading = false;
+                    self.tools.mcp_error = None;
+                }
+                Ok(Err(e)) => {
+                    self.tools.mcp_error = Some(e);
+                    self.tools.mcp_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.tools.mcp_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tools.mcp_loading = false;
+                }
+            }
+        }
+        if self.tools.monitor_open && !self.tools.monitor_loading && self.tools.monitor_rx.is_none()
+        {
+            let interval = Duration::from_secs(self.settings.monitor_interval_secs.max(1));
+            if self
+                .tools
+                .monitor_last
+                .is_none_or(|t| t.elapsed() >= interval)
+            {
+                self.refresh_monitor();
+            }
+        }
+    }
+
+    fn change_active_font(&mut self, delta: f32) {
+        let Some(id) = self.active else {
+            return;
+        };
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+            s.font_size = AppSettings::clamped_font_size(s.font_size + delta);
+            self.font_sizes.insert(s.name.clone(), s.font_size);
+            self.persist_quiet();
+        }
+    }
+
+    fn run_file_cmd(&mut self, cmd: FileCmd) {
+        let Some((_, profile)) = self.remote_profile(self.tools.files_profile) else {
+            self.tools.files_error = Some("No SSH profile configured.".into());
+            return;
+        };
+        self.tools.files_loading = true;
+        self.tools.files_error = None;
+        let fut = async move {
+            match cmd {
+                FileCmd::List(path) => transfer::list(&profile, &path)
+                    .await
+                    .map(FileResult::List)
+                    .map_err(|e| format!("{e:#}")),
+                FileCmd::Read(path) => {
+                    let data = transfer::read(&profile, &path)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    let text = String::from_utf8(data)
+                        .map_err(|_| "file is not valid UTF-8 (binary); use Download".to_string())?;
+                    Ok(FileResult::Content { path, text })
+                }
+                FileCmd::SaveAndClose(path, text) => {
+                    transfer::write(&profile, &path, text.as_bytes())
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!("Saved {path}")))
+                }
+                FileCmd::Remove(path, is_dir) => {
+                    if is_dir {
+                        transfer::remove_dir(&profile, &path).await
+                    } else {
+                        transfer::remove_file(&profile, &path).await
+                    }
+                    .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!("Removed {path}")))
+                }
+                FileCmd::Mkdir(path) => {
+                    transfer::create_dir(&profile, &path)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!("Created {path}")))
+                }
+                FileCmd::Upload(local, remote) => {
+                    let n = transfer::upload(&profile, std::path::Path::new(&local), &remote)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!("Uploaded {n} bytes → {remote}")))
+                }
+                FileCmd::Download(remote, local) => {
+                    let n = transfer::download(&profile, &remote, std::path::Path::new(&local))
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!("Downloaded {n} bytes → {local}")))
+                }
+            }
+        };
+        self.tools.files_rx = Some(self.spawn_tool(fut));
+    }
+
+    /// Spawn an ad-hoc profile (not saved in config) and focus its session.
+    fn open_adhoc_profile(&mut self, mut profile: Profile) {
+        let base = profile.name.clone();
+        let mut n = 1;
+        while self.profiles.iter().any(|p| p.name == profile.name) {
+            profile.name = format!("{base}-{n}");
+            n += 1;
+        }
+        let id = self.next_id;
+        let name = profile.name.clone();
+        let kind = if self.mux_addr.is_some() && profile.local {
+            SessionKind::Mux
+        } else {
+            SessionKind::Direct(profile)
+        };
+        self.push_session(id, name, kind, None);
+        self.focus_session(id);
+    }
+
+
     fn apply_actions(&mut self, actions: Vec<UiAction>) {
         for a in actions {
             match a {
@@ -1971,6 +2920,53 @@ impl GuiApp {
                 UiAction::ToggleShortcuts => {
                     self.shortcuts_open = !self.shortcuts_open;
                 }
+                UiAction::OpenSettings => self.open_settings_dialog(),
+                UiAction::OpenSearch => self.open_search_dialog(),
+                UiAction::OpenFiles => self.open_files_dialog(),
+                UiAction::OpenTunnels => self.open_tunnels_dialog(),
+                UiAction::OpenMonitor => self.open_monitor_dialog(),
+                UiAction::OpenAgents => self.open_agents_dialog(),
+                UiAction::OpenApprovals => self.tools.approvals_open = true,
+                UiAction::OpenAi => self.open_ai_dialog(),
+                UiAction::OpenMcp => self.open_mcp_dialog(),
+                UiAction::OpenEc2 => self.open_ec2_dialog(),
+                UiAction::FontBigger => self.change_active_font(1.0),
+                UiAction::FontSmaller => self.change_active_font(-1.0),
+                UiAction::RunTemplate(idx) => {
+                    if let Some(t) = self.settings.templates.get(idx).cloned() {
+                        self.send_to_active(&t.command);
+                    }
+                }
+                UiAction::OpenTunnel(idx) => {
+                    if let Some(t) = self.tunnels.get(idx).cloned() {
+                        if self.tunnel_stops.remove(&t.name).is_some() {
+                            self.persist_quiet();
+                        } else if let Some(p) = self
+                            .profiles
+                            .iter()
+                            .find(|p| p.name == t.profile)
+                            .cloned()
+                        {
+                            let started = {
+                                let _guard = self.rt.enter();
+                                tunnel::start(t.clone(), p)
+                            };
+                            match started {
+                                Ok(stop) => {
+                                    self.tunnel_stops.insert(t.name.clone(), stop);
+                                    self.tools.tunnels_error = None;
+                                    self.persist_quiet();
+                                }
+                                Err(e) => self.tools.tunnels_error = Some(e),
+                            }
+                        } else {
+                            self.tools.tunnels_error = Some(format!(
+                                "profile '{}' not found for tunnel '{}'",
+                                t.profile, t.name
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2017,7 +3013,8 @@ impl GuiApp {
             return;
         }
         if voice::needs_confirmation(&t) {
-            self.voice.confirm_send = Some(t);
+            self.push_approval("Voice / history command", t.clone(), Some(t));
+            self.tools.approvals_open = true;
         } else {
             self.send_to_active(&t);
         }
@@ -2206,6 +3203,37 @@ impl GuiApp {
             UiAction::ToggleVoice,
         );
         push("Stop speaking".into(), String::new(), UiAction::StopSpeaking);
+        push(
+            "Increase terminal font size".into(),
+            "Ctrl+=".into(),
+            UiAction::FontBigger,
+        );
+        push(
+            "Decrease terminal font size".into(),
+            "Ctrl+-".into(),
+            UiAction::FontSmaller,
+        );
+        push("Settings…".into(), "Ctrl+,".into(), UiAction::OpenSettings);
+        push("Search terminal output…".into(), "Ctrl+Shift+F".into(), UiAction::OpenSearch);
+        push("Remote files (SFTP)…".into(), String::new(), UiAction::OpenFiles);
+        push("Port forwarding (tunnels)…".into(), String::new(), UiAction::OpenTunnels);
+        push("Remote monitoring…".into(), String::new(), UiAction::OpenMonitor);
+        push("Agent manager…".into(), String::new(), UiAction::OpenAgents);
+        push(
+            format!("Approval Center ({})", self.tools.approvals.len()),
+            "Ctrl+Shift+Y".into(),
+            UiAction::OpenApprovals,
+        );
+        push("AI assistant…".into(), "Ctrl+Shift+A".into(), UiAction::OpenAi);
+        push("MCP tools…".into(), String::new(), UiAction::OpenMcp);
+        push("EC2 / SSM…".into(), String::new(), UiAction::OpenEc2);
+        for (idx, t) in self.settings.templates.iter().enumerate() {
+            push(
+                format!("Template: {}", t.name),
+                t.command.clone(),
+                UiAction::RunTemplate(idx),
+            );
+        }
         push(
             "Keyboard shortcuts".into(),
             "F1".into(),
@@ -2598,6 +3626,26 @@ impl GuiApp {
                         {
                             actions.push(UiAction::OpenPalette);
                         }
+                        ui.menu_button("Tools ▾", |ui| {
+                            let items: [(&str, UiAction); 10] = [
+                                ("Settings…", UiAction::OpenSettings),
+                                ("Remote files (SFTP)…", UiAction::OpenFiles),
+                                ("Port forwarding…", UiAction::OpenTunnels),
+                                ("Monitoring…", UiAction::OpenMonitor),
+                                ("Agents (Claude/Codex)…", UiAction::OpenAgents),
+                                ("Approval Center…", UiAction::OpenApprovals),
+                                ("AI assistant…", UiAction::OpenAi),
+                                ("MCP tools…", UiAction::OpenMcp),
+                                ("EC2 / SSM…", UiAction::OpenEc2),
+                                ("Search output…", UiAction::OpenSearch),
+                            ];
+                            for (label, act) in items {
+                                if ui.button(label).clicked() {
+                                    actions.push(act);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         if ui
                             .add(
                                 egui::Button::new(
@@ -2704,7 +3752,10 @@ impl GuiApp {
         let detail = self
             .active
             .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            .map(|s| s.detail.clone())
+            .map(|s| match s.shell_state.status_suffix() {
+                Some(extra) => format!("{} · {}", s.detail, extra),
+                None => s.detail.clone(),
+            })
             .unwrap_or_else(|| "Local".into());
         let (cols, rows) = (self.last_cols, self.last_rows);
         let voice_state: Option<(String, Color32)> = if self.voice.listening {
@@ -2971,9 +4022,15 @@ impl GuiApp {
         let Some(idx) = self.sessions.iter().position(|s| s.id == id) else {
             return;
         };
-        let (name, stat, closed, detail) = {
+        let (name, stat, closed, detail, font_size) = {
             let s = &self.sessions[idx];
-            (s.name.clone(), s.status.clone(), s.closed, s.detail.clone())
+            (
+                s.name.clone(),
+                s.status.clone(),
+                s.closed,
+                s.detail.clone(),
+                s.font_size,
+            )
         };
         let painter_all = ui.painter_at(full);
         painter_all.rect_filled(full, 0.0, BG);
@@ -3118,7 +4175,7 @@ impl GuiApp {
             }
             ui.ctx().memory_mut(|m| m.stop_text_input());
         }
-        let font = FontId::monospace(FONT_SIZE);
+        let font = FontId::monospace(font_size);
         let (cw, ch) = ui
             .ctx()
             .fonts(|f| (f.glyph_width(&font, ' '), f.row_height(&font)));
@@ -4293,6 +5350,1422 @@ impl GuiApp {
     }
 
     /// Command palette (Ctrl+K): fuzzy search over sessions and actions.
+    fn show_tool_dialogs(&mut self, ctx: &egui::Context) {
+        self.show_settings_dialog(ctx);
+        self.show_search_dialog(ctx);
+        self.show_files_dialog(ctx);
+        self.show_tunnels_dialog(ctx);
+        self.show_monitor_dialog(ctx);
+        self.show_ec2_dialog(ctx);
+        self.show_agents_dialog(ctx);
+        self.show_approvals_dialog(ctx);
+        self.show_ai_dialog(ctx);
+        self.show_mcp_dialog(ctx);
+    }
+
+    fn show_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut draft = std::mem::take(&mut self.tools.settings_draft);
+        let mut save = false;
+        let mut cancel = false;
+        let mut validate_error: Option<String> = None;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                    ui.label(RichText::new("Appearance").strong().color(ACCENT));
+                    ui.horizontal(|ui| {
+                        ui.label("Theme");
+                        ui.selectable_value(&mut draft.theme, AppTheme::Dark, "Dark");
+                        ui.selectable_value(&mut draft.theme, AppTheme::Light, "Light");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Terminal font size (default)");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut draft.font_size,
+                                9.0..=28.0,
+                            )
+                            .step_by(1.0),
+                        );
+                        ui.label(format!("{:.0}px", draft.font_size));
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Per-pane override: Ctrl+= / Ctrl+- adjusts the focused pane.",
+                        )
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("Monitoring thresholds").strong().color(ACCENT));
+                    ui.horizontal(|ui| {
+                        ui.label("Interval (s)");
+                        ui.add(egui::DragValue::new(&mut draft.monitor_interval_secs).range(1..=300));
+                        ui.label("CPU %");
+                        ui.add(egui::DragValue::new(&mut draft.cpu_alert_percent).range(1.0..=100.0));
+                        ui.label("RAM %");
+                        ui.add(egui::DragValue::new(&mut draft.mem_alert_percent).range(1.0..=100.0));
+                        ui.label("Disk %");
+                        ui.add(egui::DragValue::new(&mut draft.disk_alert_percent).range(1.0..=100.0));
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("Environment variables (all local sessions)").strong().color(ACCENT));
+                    let mut remove_env = None;
+                    for (i, e) in draft.env.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut e.name).hint_text("NAME").desired_width(150.0));
+                            ui.label("=");
+                            ui.add(egui::TextEdit::singleline(&mut e.value).hint_text("value").desired_width(240.0));
+                            if ui.small_button("×").clicked() {
+                                remove_env = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove_env {
+                        draft.env.remove(i);
+                    }
+                    if ui.small_button("+ Add env var").clicked() {
+                        draft.env.push(EnvVar::default());
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Command templates").strong().color(ACCENT));
+                    let mut remove_tpl = None;
+                    for (i, t) in draft.templates.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut t.name).hint_text("Name").desired_width(140.0));
+                            ui.add(egui::TextEdit::singleline(&mut t.command).hint_text("command sent to terminal").desired_width(300.0));
+                            if ui.small_button("×").clicked() {
+                                remove_tpl = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove_tpl {
+                        draft.templates.remove(i);
+                    }
+                    if ui.small_button("+ Add template").clicked() {
+                        draft.templates.push(CommandTemplate::default());
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("AI assistant (OpenAI-compatible)").strong().color(ACCENT));
+                    ui.horizontal(|ui| {
+                        ui.label("Endpoint");
+                        ui.add(egui::TextEdit::singleline(&mut draft.ai.endpoint).desired_width(380.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Model");
+                        ui.add(egui::TextEdit::singleline(&mut draft.ai.model).desired_width(160.0));
+                        ui.label("API key env");
+                        ui.add(egui::TextEdit::singleline(&mut draft.ai.api_key_env).desired_width(160.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("API key (stored encrypted; optional)");
+                        let mut key = draft.ai.api_key.clone().unwrap_or_default();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut key)
+                                    .hint_text("sk-… (or leave empty and use env var)")
+                                    .password(true)
+                                    .desired_width(300.0),
+                            )
+                            .changed()
+                        {
+                            draft.ai.api_key = if key.trim().is_empty() { None } else { Some(key) };
+                        }
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("MCP servers (stdio)").strong().color(ACCENT));
+                    let mut remove_mcp = None;
+                    for (i, s) in draft.mcp_servers.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut s.name).hint_text("Name").desired_width(90.0));
+                            ui.add(egui::TextEdit::singleline(&mut s.command).hint_text("command").desired_width(110.0));
+                            let mut args = s.args.join(" ");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut args)
+                                        .hint_text("arguments")
+                                        .desired_width(220.0),
+                                )
+                                .changed()
+                            {
+                                s.args = args.split_whitespace().map(str::to_string).collect();
+                            }
+                            if ui.small_button("×").clicked() {
+                                remove_mcp = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove_mcp {
+                        draft.mcp_servers.remove(i);
+                    }
+                    if ui.small_button("+ Add MCP server").clicked() {
+                        draft.mcp_servers.push(McpServerConfig::default());
+                    }
+                });
+                if let Some(e) = &self.tools.settings_error {
+                    ui.colored_label(RED, e);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Save").strong()).fill(ACCENT))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if let Some(e) = &validate_error {
+                        ui.colored_label(RED, e);
+                    }
+                });
+                if save {
+                    for e in &draft.env {
+                        if !e.name.trim().is_empty() && !AppSettings::valid_env_name(&e.name) {
+                            validate_error = Some(format!("Invalid env var name '{}'", e.name));
+                            save = false;
+                        }
+                    }
+                }
+            });
+        if cancel {
+            open = false;
+        }
+        if save && validate_error.is_none() {
+            draft.font_size = AppSettings::clamped_font_size(draft.font_size);
+            self.settings = draft;
+            for s in &mut self.sessions {
+                s.font_size = self.settings.font_size;
+            }
+            self.font_sizes.clear();
+            self.tools.settings_open = false;
+            self.tools.settings_error = None;
+            configure_style(ctx, self.settings.theme);
+            self.persist_quiet();
+        } else {
+            self.tools.settings_draft = draft;
+            if validate_error.is_some() {
+                self.tools.settings_error = validate_error;
+            }
+            if !open {
+                self.tools.settings_open = false;
+            }
+        }
+    }
+
+    fn show_search_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.search_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.tools.search_open = false;
+            return;
+        }
+        let active_text = self
+            .active
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .map(|s| s.output_text.clone())
+            .unwrap_or_default();
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut copy: Option<String> = None;
+        let query = self.tools.search_query.clone();
+        let hits = search::search_lines(&active_text, &query, 300);
+        let selected = self.tools.search_selected;
+        egui::Window::new("Search terminal output")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(620.0)
+            .anchor(Align2::CENTER_TOP, [0.0, 60.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Find");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.tools.search_query)
+                            .desired_width(360.0)
+                            .hint_text("text to search in retained output"),
+                    );
+                    if self.tools.search_selected == 0 && !resp.has_focus() {
+                        resp.request_focus();
+                    }
+                    ui.label(
+                        RichText::new(format!("{} matches", hits.len()))
+                            .size(11.5)
+                            .color(TEXT_DIM),
+                    );
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                    for (i, h) in hits.iter().enumerate() {
+                        let label = format!("{:>5}  {}", h.line, h.text);
+                        let sel = i == selected;
+                        if ui
+                            .selectable_label(sel, RichText::new(label).monospace().size(11.5))
+                            .clicked()
+                        {
+                            self.tools.search_selected = i;
+                            copy = Some(h.text.clone());
+                        }
+                    }
+                    if hits.is_empty() && !query.trim().is_empty() {
+                        ui.label(RichText::new("No matches").color(TEXT_DIM));
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Copy selected line").clicked() {
+                        if let Some(h) = hits.get(self.tools.search_selected) {
+                            copy = Some(h.text.clone());
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                    ui.label(
+                        RichText::new("Ctrl+Shift+F toggles · Esc closes")
+                            .size(10.5)
+                            .color(TEXT_FAINT),
+                    );
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+        if let Some(text) = copy {
+            ctx.copy_text(text);
+        }
+        if !open {
+            self.tools.search_open = false;
+        }
+    }
+
+    fn show_files_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.files_open {
+            return;
+        }
+        let profiles: Vec<(usize, String)> = self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.local)
+            .map(|(i, p)| (i, p.name.clone()))
+            .collect();
+        let mut open = true;
+        let mut cmd: Option<FileCmd> = None;
+        let mut editor_state = self.tools.files_editor.take();
+        {
+            let tools = &mut self.tools;
+            egui::Window::new("Remote files (SFTP)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(660.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Host");
+                        let current = tools
+                            .files_profile
+                            .and_then(|i| profiles.iter().find(|(idx, _)| *idx == i))
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "select SSH profile".into());
+                        egui::ComboBox::from_id_salt("sftp_profile")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (i, name) in &profiles {
+                                    ui.selectable_value(
+                                        &mut tools.files_profile,
+                                        Some(*i),
+                                        name,
+                                    );
+                                }
+                            });
+                        if ui.button("Connect / Refresh").clicked() {
+                            cmd = Some(FileCmd::List(tools.files_path.clone()));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Path");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.files_path)
+                                .desired_width(300.0),
+                        );
+                        if ui.button("Go").clicked() {
+                            cmd = Some(FileCmd::List(tools.files_path.clone()));
+                        }
+                        if ui.button("Up").clicked() {
+                            let up = transfer::normalize_path(
+                                &format!("{}/..", tools.files_path.trim_end_matches('/')),
+                            );
+                            tools.files_path = up.clone();
+                            cmd = Some(FileCmd::List(up));
+                        }
+                    });
+                    if tools.files_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Working over SSH/SFTP…");
+                        });
+                    }
+                    if let Some(e) = &tools.files_error {
+                        ui.colored_label(RED, e);
+                    }
+                    if let Some(m) = &tools.files_message {
+                        ui.label(RichText::new(m).color(GREEN));
+                    }
+                    ui.separator();
+                    egui::ScrollArea::both().max_height(240.0).show(ui, |ui| {
+                        for entry in &tools.files_entries {
+                            let icon = if entry.is_dir { "📁" } else { "📄" };
+                            let size = if entry.is_dir {
+                                String::new()
+                            } else {
+                                format!("  {} B", entry.size)
+                            };
+                            let selected = tools.files_selected.as_deref()
+                                == Some(entry.path.as_str());
+                            let label = format!("{icon} {}{size}", entry.name);
+                            if ui.selectable_label(selected, label).clicked() {
+                                tools.files_selected = Some(entry.path.clone());
+                                if entry.is_dir {
+                                    tools.files_path = entry.path.clone();
+                                    cmd = Some(FileCmd::List(entry.path.clone()));
+                                } else {
+                                    cmd = Some(FileCmd::Read(entry.path.clone()));
+                                }
+                            }
+                        }
+                        if tools.files_entries.is_empty() && !tools.files_loading {
+                            ui.label(RichText::new("(empty or not connected)").color(TEXT_DIM));
+                        }
+                    });
+                    ui.separator();
+                    let selected = tools.files_selected.clone();
+                    ui.horizontal(|ui| {
+                        let sel_label = selected.as_deref().unwrap_or("(no file selected)");
+                        ui.label(RichText::new(sel_label).size(11.0).monospace());
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Open / Edit").clicked() {
+                            if let Some(p) = &selected {
+                                cmd = Some(FileCmd::Read(p.clone()));
+                            }
+                        }
+                        if ui.button("Download to local").clicked() {
+                            if let (Some(remote), false) = (&selected, tools.files_local_path.trim().is_empty()) {
+                                cmd = Some(FileCmd::Download(
+                                    remote.clone(),
+                                    tools.files_local_path.trim().to_string(),
+                                ));
+                            }
+                        }
+                        if ui.button("Delete selected").clicked() {
+                            if let Some(p) = &selected {
+                                let is_dir = tools
+                                    .files_entries
+                                    .iter()
+                                    .find(|e| &e.path == p)
+                                    .is_some_and(|e| e.is_dir);
+                                cmd = Some(FileCmd::Remove(p.clone(), is_dir));
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Local path");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.files_local_path)
+                                .hint_text("C:/Users/me/file.txt")
+                                .desired_width(250.0),
+                        );
+                        if ui.button("Upload to this folder").clicked() {
+                            let local = tools.files_local_path.trim().to_string();
+                            if !local.is_empty() {
+                                let name = std::path::Path::new(&local)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("upload.bin")
+                                    .to_string();
+                                let dir = tools.files_path.trim_end_matches('/');
+                                let remote = format!("{dir}/{name}");
+                                cmd = Some(FileCmd::Upload(local, remote));
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("New folder");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.files_new_path)
+                                .desired_width(200.0),
+                        );
+                        if ui.button("Create").clicked() {
+                            let n = tools.files_new_path.trim().to_string();
+                            if !n.is_empty() {
+                                let remote = format!(
+                                    "{}/{}",
+                                    tools.files_path.trim_end_matches('/'),
+                                    n.trim_start_matches('/')
+                                );
+                                tools.files_new_path.clear();
+                                cmd = Some(FileCmd::Mkdir(remote));
+                            }
+                        }
+                    });
+                });
+        }
+        if let Some((path, mut text)) = editor_state.take() {
+            let mut edit_open = true;
+            let mut edit_cancel = false;
+            let mut save = false;
+            egui::Window::new(format!("Edit {path}"))
+                .open(&mut edit_open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(620.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .code_editor()
+                                .desired_rows(18)
+                                .desired_width(590.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Save").strong()).fill(ACCENT))
+                            .clicked()
+                        {
+                            save = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            edit_cancel = true;
+                        }
+                    });
+                });
+            if edit_cancel {
+                edit_open = false;
+            }
+            if save {
+                cmd = Some(FileCmd::SaveAndClose(path, text));
+            } else if edit_open {
+                editor_state = Some((path, text));
+            }
+        }
+        self.tools.files_editor = editor_state;
+        if let Some(c) = cmd {
+            self.run_file_cmd(c);
+        }
+        if !open {
+            self.tools.files_open = false;
+            self.tools.files_editor = None;
+        }
+    }
+
+    fn show_tunnels_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.tunnels_open {
+            return;
+        }
+        let mut open = true;
+        let mut actions: Vec<UiAction> = Vec::new();
+        let mut edit_idx: Option<Option<usize>> = None;
+        let mut delete_idx: Option<usize> = None;
+        let running: Vec<bool> = self
+            .tunnels
+            .iter()
+            .map(|t| self.tunnel_stops.contains_key(&t.name))
+            .collect();
+        let tunnels = self.tunnels.clone();
+        {
+            let tools = &mut self.tools;
+            egui::Window::new("Port forwarding (SSH tunnels)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(620.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Local (-L) and dynamic SOCKS5 (-D) tunnels run over SSH.",
+                        )
+                        .size(11.0)
+                        .color(TEXT_DIM),
+                    );
+                    if let Some(e) = &tools.tunnels_error {
+                        ui.colored_label(RED, e);
+                    }
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for (i, t) in tunnels.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let dot = if running.get(i).copied().unwrap_or(false) {
+                                    RichText::new("● running").color(GREEN)
+                                } else {
+                                    RichText::new("○ stopped").color(TEXT_DIM)
+                                };
+                                ui.label(dot.size(11.0));
+                                ui.label(RichText::new(&t.name).strong());
+                                ui.label(RichText::new(t.summary()).size(11.0).color(TEXT_DIM));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if running.get(i).copied().unwrap_or(false) {
+                                        if ui.button("Stop").clicked() {
+                                            actions.push(UiAction::OpenTunnel(i));
+                                        }
+                                    } else if ui.button("Start").clicked() {
+                                        actions.push(UiAction::OpenTunnel(i));
+                                    }
+                                    if ui.button("Edit").clicked() {
+                                        edit_idx = Some(Some(i));
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        delete_idx = Some(i);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    ui.separator();
+                    if ui.button("+ New tunnel").clicked() {
+                        edit_idx = Some(None);
+                    }
+                });
+        }
+        if let Some(di) = delete_idx {
+            if di < self.tunnels.len() {
+                let t = self.tunnels.remove(di);
+                self.tunnel_stops.remove(&t.name);
+                self.persist_quiet();
+            }
+        }
+        if let Some(sel) = edit_idx {
+            let mut ed = match sel {
+                Some(i) => {
+                    let t = &self.tunnels[i];
+                    let (kind_local, remote_host, remote_port) = match &t.kind {
+                        TunnelKind::Local {
+                            remote_host,
+                            remote_port,
+                        } => (true, remote_host.clone(), remote_port.to_string()),
+                        TunnelKind::Dynamic => (false, String::new(), String::new()),
+                    };
+                    TunnelEditor {
+                        idx: Some(i),
+                        name: t.name.clone(),
+                        profile: t.profile.clone(),
+                        listen_host: t.listen_host.clone(),
+                        listen_port: t.listen_port.to_string(),
+                        kind_local,
+                        remote_host,
+                        remote_port,
+                        error: None,
+                    }
+                }
+                None => TunnelEditor {
+                    idx: None,
+                    name: String::new(),
+                    profile: self
+                        .profiles
+                        .iter()
+                        .find(|p| !p.local)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default(),
+                    listen_host: "127.0.0.1".into(),
+                    listen_port: "1080".into(),
+                    kind_local: true,
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: "8080".into(),
+                    error: None,
+                },
+            };
+            let profiles: Vec<(String, String)> = self
+                .profiles
+                .iter()
+                .filter(|p| !p.local)
+                .map(|p| (p.name.clone(), format!("{}@{}", p.user, p.host)))
+                .collect();
+            let mut keep = true;
+            let mut save = false;
+            egui::Window::new(if ed.idx.is_some() {
+                "Edit tunnel"
+            } else {
+                "New tunnel"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .default_width(400.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::Grid::new("tunnel_fields")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(260.0));
+                        ui.end_row();
+                        ui.label("SSH profile");
+                        let current = if ed.profile.is_empty() {
+                            "(select)".to_string()
+                        } else {
+                            ed.profile.clone()
+                        };
+                        egui::ComboBox::from_id_salt("tunnel_profile")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (name, desc) in &profiles {
+                                    ui.selectable_value(
+                                        &mut ed.profile,
+                                        name.clone(),
+                                        format!("{name} · {desc}"),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Listen host");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ed.listen_host)
+                                .desired_width(180.0),
+                        );
+                        ui.end_row();
+                        ui.label("Listen port");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ed.listen_port)
+                                .desired_width(100.0),
+                        );
+                        ui.end_row();
+                        ui.label("Type");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut ed.kind_local, true, "Local (-L)");
+                            ui.radio_value(&mut ed.kind_local, false, "SOCKS5 (-D)");
+                        });
+                        ui.end_row();
+                        if ed.kind_local {
+                            ui.label("Remote host");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.remote_host)
+                                    .desired_width(200.0),
+                            );
+                            ui.end_row();
+                            ui.label("Remote port");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.remote_port)
+                                    .desired_width(100.0),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                if let Some(e) = &ed.error {
+                    ui.colored_label(RED, e);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Save").strong()).fill(ACCENT))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if save {
+                let parse = |s: &str, what: &str| -> Result<u16, String> {
+                    s.trim()
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .ok_or_else(|| format!("{what} must be 1-65535"))
+                };
+                let build = || -> Result<TunnelConfig, String> {
+                    let kind = if ed.kind_local {
+                        TunnelKind::Local {
+                            remote_host: ed.remote_host.trim().to_string(),
+                            remote_port: parse(&ed.remote_port, "remote port")?,
+                        }
+                    } else {
+                        TunnelKind::Dynamic
+                    };
+                    let cfg = TunnelConfig {
+                        name: ed.name.trim().to_string(),
+                        profile: ed.profile.trim().to_string(),
+                        listen_host: ed.listen_host.trim().to_string(),
+                        listen_port: parse(&ed.listen_port, "listen port")?,
+                        kind,
+                    };
+                    cfg.validate()?;
+                    if cfg.profile.is_empty() {
+                        return Err("choose an SSH profile".into());
+                    }
+                    Ok(cfg)
+                };
+                match build() {
+                    Ok(cfg) => {
+                        if let Some(i) = ed.idx {
+                            let old_name = self.tunnels[i].name.clone();
+                            self.tunnel_stops.remove(&old_name);
+                            self.tunnels[i] = cfg;
+                        } else {
+                            self.tunnels.push(cfg);
+                        }
+                        self.persist_quiet();
+                        keep = false;
+                    }
+                    Err(e) => ed.error = Some(e),
+                }
+            }
+            if keep {
+                self.tools.tunnel_editor = Some(ed);
+            }
+        }
+        self.apply_actions(actions);
+        if !open {
+            self.tools.tunnels_open = false;
+        }
+    }
+
+    fn show_monitor_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.monitor_open {
+            return;
+        }
+        let profiles: Vec<(usize, String)> = self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.local)
+            .map(|(i, p)| (i, p.name.clone()))
+            .collect();
+        let mut open = true;
+        let mut refresh = false;
+        let mut metrics = self.tools.monitor_metrics.clone();
+        let tools = &mut self.tools;
+        egui::Window::new("Remote monitoring")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("SSH host");
+                    let current = tools
+                        .monitor_profile
+                        .and_then(|i| profiles.iter().find(|(idx, _)| *idx == i))
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| "select".into());
+                    egui::ComboBox::from_id_salt("monitor_profile")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for (i, name) in &profiles {
+                                ui.selectable_value(&mut tools.monitor_profile, Some(*i), name);
+                            }
+                        });
+                    if ui.button("Refresh").clicked() {
+                        refresh = true;
+                    }
+                    if tools.monitor_loading {
+                        ui.spinner();
+                    }
+                });
+                if let Some(e) = &tools.monitor_error {
+                    ui.colored_label(RED, e);
+                }
+                if let Some(m) = &metrics {
+                    let alerts = m.alerts(&self.settings);
+                    for a in alerts {
+                        ui.colored_label(ORANGE, format!("⚠ {a}"));
+                    }
+                    ui.separator();
+                    egui::Grid::new("monitor_metrics")
+                        .num_columns(2)
+                        .spacing([20.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("CPU");
+                            ui.label(format!("{:.1}%", m.cpu_percent));
+                            ui.end_row();
+                            ui.label("Memory");
+                            ui.label(format!(
+                                "{:.1}% ({} / {} MB)",
+                                m.mem_used_percent,
+                                m.mem_used_kb() / 1024,
+                                m.mem_total_kb / 1024
+                            ));
+                            ui.end_row();
+                            ui.label("Disk /");
+                            ui.label(format!(
+                                "{:.1}% ({} / {} MB)",
+                                m.disk_used_percent,
+                                m.disk_used_kb / 1024,
+                                m.disk_total_kb / 1024
+                            ));
+                            ui.end_row();
+                            ui.label("Load average");
+                            ui.label(format!("{:.2} {:.2} {:.2}", m.load[0], m.load[1], m.load[2]));
+                            ui.end_row();
+                        });
+                    ui.separator();
+                    ui.label(RichText::new("Top processes").strong());
+                    egui::Grid::new("monitor_ps")
+                        .num_columns(4)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label("PID");
+                            ui.label("Command");
+                            ui.label("CPU %");
+                            ui.label("MEM %");
+                            ui.end_row();
+                            for p in &m.processes {
+                                ui.label(p.pid.to_string());
+                                ui.label(&p.command);
+                                ui.label(format!("{:.1}", p.cpu_percent));
+                                ui.label(format!("{:.1}", p.mem_percent));
+                                ui.end_row();
+                            }
+                        });
+                } else if !tools.monitor_loading {
+                    ui.label(RichText::new("No metrics yet — press Refresh.").color(TEXT_DIM));
+                }
+                let _ = &mut metrics;
+            });
+        if refresh {
+            self.refresh_monitor();
+        }
+        if !open {
+            self.tools.monitor_open = false;
+        }
+    }
+
+    fn show_ec2_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.ec2_open {
+            return;
+        }
+        let mut open = true;
+        let mut refresh = false;
+        let mut open_ssh: Option<String> = None;
+        let mut open_ssm: Option<String> = None;
+        {
+            let tools = &mut self.tools;
+            egui::Window::new("EC2 instances & SSM")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(680.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Region");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.ec2_region)
+                                .hint_text("e.g. ap-southeast-1")
+                                .desired_width(150.0),
+                        );
+                        ui.label("AWS profile");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.ec2_aws_profile)
+                                .hint_text("default")
+                                .desired_width(140.0),
+                        );
+                        if ui.button("Refresh").clicked() {
+                            refresh = true;
+                        }
+                        if tools.ec2_loading {
+                            ui.spinner();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Uses AWS CLI credentials (env / ~/.aws / SSO). SSM opening requires session-manager-plugin.",
+                        )
+                        .size(10.5)
+                        .color(TEXT_DIM),
+                    );
+                    if let Some(e) = &tools.ec2_error {
+                        ui.colored_label(RED, e);
+                    }
+                    egui::ScrollArea::both().max_height(320.0).show(ui, |ui| {
+                        for inst in &tools.ec2_instances {
+                            ui.horizontal(|ui| {
+                                let dot = if inst.state == "running" {
+                                    RichText::new("●").color(GREEN)
+                                } else {
+                                    RichText::new("○").color(TEXT_DIM)
+                                };
+                                ui.label(dot);
+                                ui.label(RichText::new(&inst.name).strong());
+                                ui.label(RichText::new(&inst.id).monospace().size(11.0));
+                                ui.label(RichText::new(&inst.state).size(11.0).color(TEXT_DIM));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        inst.instance_type,
+                                        inst.public_ip
+                                            .as_deref()
+                                            .or(inst.private_ip.as_deref())
+                                            .unwrap_or("-")
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_DIM),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("SSM").clicked() {
+                                        open_ssm = Some(inst.id.clone());
+                                    }
+                                    if ui.button("SSH").clicked() {
+                                        open_ssh = Some(inst.id.clone());
+                                    }
+                                });
+                            });
+                        }
+                        if tools.ec2_instances.is_empty() && !tools.ec2_loading {
+                            ui.label(RichText::new("No instances loaded — press Refresh.").color(TEXT_DIM));
+                        }
+                    });
+                });
+        }
+        if refresh {
+            self.refresh_ec2();
+        }
+        let instances = self.tools.ec2_instances.clone();
+        let region = self.tools.ec2_region.trim().to_string();
+        let aws_prof = self.tools.ec2_aws_profile.trim().to_string();
+        if let Some(id) = open_ssh {
+            if let Some(inst) = instances.iter().find(|i| i.id == id) {
+                match ec2::ssh_profile(inst, "ubuntu") {
+                    Ok(p) => self.open_adhoc_profile(p),
+                    Err(e) => self.tools.ec2_error = Some(e),
+                }
+            }
+        }
+        if let Some(id) = open_ssm {
+            if let Some(inst) = instances.iter().find(|i| i.id == id) {
+                let p = ec2::ssm_profile(
+                    inst,
+                    if region.is_empty() { None } else { Some(&region) },
+                    if aws_prof.is_empty() { None } else { Some(&aws_prof) },
+                );
+                self.open_adhoc_profile(p);
+            }
+        }
+        if !open {
+            self.tools.ec2_open = false;
+        }
+    }
+
+    fn show_agents_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.agents_open {
+            return;
+        }
+        let profiles: Vec<(usize, String)> = self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.local)
+            .map(|(i, p)| (i, p.name.clone()))
+            .collect();
+        let mut open = true;
+        let mut refresh = false;
+        let mut start = false;
+        let mut stop: Option<String> = None;
+        let mut attach: Option<String> = None;
+        let sessions = self.tools.agent_sessions.clone();
+        let captures = self.tools.agent_captures.clone();
+        {
+            let tools = &mut self.tools;
+            egui::Window::new("Agent manager (Claude Code / Codex)")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(700.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("SSH host");
+                        let current = tools
+                            .agent_profile
+                            .and_then(|i| profiles.iter().find(|(idx, _)| *idx == i))
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "select".into());
+                        egui::ComboBox::from_id_salt("agent_profile")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (i, name) in &profiles {
+                                    ui.selectable_value(&mut tools.agent_profile, Some(*i), name);
+                                }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            refresh = true;
+                        }
+                        if tools.agent_loading {
+                            ui.spinner();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for k in AgentKind::all() {
+                            ui.selectable_value(&mut tools.agent_kind, k, k.label());
+                        }
+                        ui.label("Label");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.agent_label)
+                                .hint_text("task1")
+                                .desired_width(90.0),
+                        );
+                        ui.label("Repo");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.agent_repo)
+                                .hint_text("/home/ubuntu/app (optional)")
+                                .desired_width(200.0),
+                        );
+                        ui.label("Branch");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.agent_branch)
+                                .hint_text("feat-x (optional)")
+                                .desired_width(110.0),
+                        );
+                        if ui
+                            .add(egui::Button::new(RichText::new("Start agent").strong()).fill(ACCENT))
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "With Repo set, each agent gets its own git worktree at <repo>-worktrees/<branch>. Pending approval prompts are added to the Approval Center.",
+                        )
+                        .size(10.5)
+                        .color(TEXT_DIM),
+                    );
+                    if let Some(e) = &tools.agent_error {
+                        ui.colored_label(RED, e);
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                        for s in &sessions {
+                            let cap = captures.get(&s.name).map(String::as_str).unwrap_or("");
+                            let pending = agent::pending_approval(cap);
+                            ui.horizontal(|ui| {
+                                let (label, color) = if pending.is_some() {
+                                    ("⏳ approval", ORANGE)
+                                } else {
+                                    ("● running", GREEN)
+                                };
+                                ui.label(RichText::new(label).color(color).size(11.0));
+                                ui.label(RichText::new(&s.name).monospace());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Attach").clicked() {
+                                        attach = Some(s.name.clone());
+                                    }
+                                    if ui.button("Stop").clicked() {
+                                        stop = Some(s.name.clone());
+                                    }
+                                });
+                            });
+                            if let Some(p) = pending {
+                                ui.label(
+                                    RichText::new(format!("   {p}"))
+                                        .size(10.5)
+                                        .color(ORANGE)
+                                        .monospace(),
+                                );
+                            }
+                        }
+                        if sessions.is_empty() && !tools.agent_loading {
+                            ui.label(RichText::new("No agent-* tmux sessions on this host.").color(TEXT_DIM));
+                        }
+                    });
+                });
+        }
+        if refresh {
+            self.refresh_agents();
+        }
+        if start {
+            self.start_agent_session();
+        }
+        if let Some(s) = stop {
+            self.stop_agent_session(s);
+        }
+        if let Some(s) = attach {
+            if let Some(pi) = self.tools.agent_profile {
+                self.tmux_ui.profile_idx = Some(pi);
+                self.tmux_attach(&s);
+            }
+        }
+        if !open {
+            self.tools.agents_open = false;
+        }
+    }
+
+    fn show_approvals_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.approvals_open {
+            return;
+        }
+        let mut open = true;
+        let mut decision: Option<(usize, bool)> = None;
+        let requests = self.tools.approvals.clone();
+        egui::Window::new(format!("Approval Center ({})", requests.len()))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(620.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if requests.is_empty() {
+                    ui.label(RichText::new("No pending approvals.").color(TEXT_DIM));
+                }
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for r in &requests {
+                        ui.group(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&r.source).strong().color(ACCENT));
+                                ui.label(RichText::new(format!("#{}", r.id)).size(10.5).color(TEXT_FAINT));
+                            });
+                            ui.label(RichText::new(&r.description).monospace().size(11.5));
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Approve").strong()).fill(GREEN))
+                                    .clicked()
+                                {
+                                    decision = Some((r.id, true));
+                                }
+                                if ui
+                                    .add(egui::Button::new("Deny").fill(RED))
+                                    .clicked()
+                                {
+                                    decision = Some((r.id, false));
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+        if let Some((id, approve)) = decision {
+            let req = self
+                .tools
+                .approvals
+                .iter()
+                .find(|r| r.id == id)
+                .cloned();
+            self.tools.approvals.retain(|r| r.id != id);
+            if approve {
+                if let Some(r) = req {
+                    if let Some(cmd) = r.command {
+                        self.send_to_active(&cmd);
+                    }
+                }
+            }
+        }
+        if !open {
+            self.tools.approvals_open = false;
+        }
+    }
+
+    fn show_ai_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.ai_open {
+            return;
+        }
+        let mut open = true;
+        let mut ask: Option<Option<String>> = None;
+        let mut copy: Option<String> = None;
+        let mut send: Option<String> = None;
+        {
+            let tools = &mut self.tools;
+            egui::Window::new("AI assistant")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(620.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            self.settings.ai.model,
+                            self.settings.ai.endpoint
+                        ))
+                        .size(10.5)
+                        .color(TEXT_DIM),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut tools.ai_include_context, "Include active terminal output");
+                        if ui.button("Explain error from terminal").clicked() {
+                            ask = Some(Some(
+                                "Explain the error in this terminal output and how to fix it."
+                                    .to_string(),
+                            ));
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::multiline(&mut tools.ai_prompt)
+                            .desired_rows(3)
+                            .desired_width(580.0)
+                            .hint_text("Ask about the error, a command, or your project…"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Ask").strong()).fill(ACCENT))
+                            .clicked()
+                        {
+                            ask = Some(None);
+                        }
+                        if tools.ai_loading {
+                            ui.spinner();
+                            ui.label("Thinking…");
+                        }
+                        if ui.button("Clear conversation").clicked() {
+                            tools.ai_history.clear();
+                            tools.ai_answer = None;
+                        }
+                    });
+                    if let Some(e) = &tools.ai_error {
+                        ui.colored_label(RED, e);
+                    }
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        if let Some(ans) = &tools.ai_answer {
+                            ui.label(
+                                RichText::new(ans)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(TEXT),
+                            );
+                        } else {
+                            ui.label(RichText::new("No answer yet.").color(TEXT_DIM));
+                        }
+                    });
+                    if let Some(ans) = &tools.ai_answer {
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy answer").clicked() {
+                                copy = Some(ans.clone());
+                            }
+                            if ui.button("Send answer to terminal").clicked() {
+                                send = Some(ans.clone());
+                            }
+                        });
+                    }
+                });
+        }
+        if let Some(p) = ask {
+            match p {
+                Some(prefill) => {
+                    self.tools.ai_prompt = prefill.clone();
+                    self.ask_ai(Some(&prefill));
+                }
+                None => self.ask_ai(None),
+            }
+        }
+        if let Some(t) = copy {
+            ctx.copy_text(t);
+        }
+        if let Some(t) = send {
+            self.tools.ai_prompt = t;
+        }
+        if !open {
+            self.tools.ai_open = false;
+        }
+    }
+
+    fn show_mcp_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.mcp_open {
+            return;
+        }
+        let servers: Vec<(usize, String)> = self
+            .settings
+            .mcp_servers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, if s.name.is_empty() { format!("server-{i}") } else { s.name.clone() }))
+            .collect();
+        let mut open = true;
+        let mut list_tools = false;
+        let mut call_tool = false;
+        {
+            let tools = &mut self.tools;
+            egui::Window::new("MCP tools")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(620.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("MCP server");
+                        let current = tools
+                            .mcp_server_idx
+                            .and_then(|i| servers.iter().find(|(idx, _)| *idx == i))
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "select (configure in Settings)".into());
+                        egui::ComboBox::from_id_salt("mcp_server")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for (i, name) in &servers {
+                                    ui.selectable_value(&mut tools.mcp_server_idx, Some(*i), name);
+                                }
+                            });
+                        if ui.button("List tools").clicked() {
+                            list_tools = true;
+                        }
+                        if tools.mcp_loading {
+                            ui.spinner();
+                        }
+                    });
+                    if let Some(e) = &tools.mcp_error {
+                        ui.colored_label(RED, e);
+                    }
+                    ui.label("Tools");
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        for (i, t) in tools.mcp_tools.iter().enumerate() {
+                            let selected = tools.mcp_tool == Some(i);
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    format!("{} — {}", t.name, t.description),
+                                )
+                                .clicked()
+                            {
+                                tools.mcp_tool = Some(i);
+                            }
+                        }
+                        if tools.mcp_tools.is_empty() {
+                            ui.label(RichText::new("No tools listed.").color(TEXT_DIM));
+                        }
+                    });
+                    ui.label("Arguments (JSON)");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut tools.mcp_args)
+                            .code_editor()
+                            .desired_rows(4)
+                            .desired_width(580.0),
+                    );
+                    if ui
+                        .add(egui::Button::new(RichText::new("Call tool").strong()).fill(ACCENT))
+                        .clicked()
+                    {
+                        call_tool = true;
+                    }
+                    ui.separator();
+                    ui.label("Result");
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.label(RichText::new(&tools.mcp_output).monospace().size(11.5));
+                    });
+                });
+        }
+        if list_tools {
+            self.mcp_load_tools();
+        }
+        if call_tool {
+            self.mcp_call_tool();
+        }
+        if !open {
+            self.tools.mcp_open = false;
+        }
+    }
+
     fn show_palette(&mut self, ctx: &egui::Context) {
         let Some(query) = self.palette.as_ref().map(|p| p.query.clone()) else {
             return;
@@ -4434,6 +6907,7 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_messages();
+        self.poll_tools();
         // Keep output responsive while any session is live.
         if self.sessions.iter().any(|s| !s.closed) {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -4455,10 +6929,12 @@ impl eframe::App for GuiApp {
         self.handle_input(ctx);
 
         let mut actions: Vec<UiAction> = Vec::new();
-        self.show_sidebar(ctx, &mut actions);
-        self.show_voice_panel(ctx, &mut actions);
+        // Top toolbar + status bar span the full window; side panels fill the
+        // area between them (avoids toolbar clipping in narrow layouts).
         self.show_tabs(ctx, &mut actions);
         self.show_status(ctx);
+        self.show_sidebar(ctx, &mut actions);
+        self.show_voice_panel(ctx, &mut actions);
         self.apply_actions(actions);
         let mut central_actions: Vec<UiAction> = Vec::new();
         // Only currently visible panes may receive pointer selection; stale
@@ -4475,6 +6951,7 @@ impl eframe::App for GuiApp {
         self.show_tmux_dialog(ctx);
         self.show_confirm_tmux_kill(ctx);
         self.show_shortcuts(ctx);
+        self.show_tool_dialogs(ctx);
     }
 
     /// Save the running state (open tabs, layout, focus, panels) when the app
@@ -5116,7 +7593,6 @@ pub fn run(
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            configure_style(&cc.egui_ctx);
             let app = GuiApp::new(
                 rt,
                 specs,
@@ -5128,6 +7604,7 @@ pub fn run(
                 workspaces,
                 ui_state,
             );
+            configure_style(&cc.egui_ctx, app.settings.theme);
             Ok(Box::new(app))
         }),
     )
@@ -5185,6 +7662,7 @@ mod tests {
             command: None,
             shell: shell.map(str::to_string),
             local,
+            env: Default::default(),
         }
     }
 
@@ -5279,6 +7757,7 @@ mod tests {
                 command: None,
                 shell: None,
                 local: true,
+                env: Default::default(),
             }),
         }
     }
@@ -5455,10 +7934,20 @@ mod tests {
         app.history.toggle_favorite_at(1);
         app.history.save(&hist).unwrap();
         assert!(CommandHistory::load(&hist).entries()[1].favorite);
-        // Re-running a destructive command asks for confirmation instead of
-        // sending it straight to the terminal.
+        // Re-running a destructive command goes to the Approval Center instead
+        // of being sent straight to the terminal.
         app.submit_voice_text("rm -rf /tmp/x".into());
-        assert_eq!(app.voice.confirm_send.as_deref(), Some("rm -rf /tmp/x"));
+        assert!(app.tools.approvals_open);
+        assert_eq!(app.tools.approvals.len(), 1);
+        assert_eq!(
+            app.tools.approvals[0].command.as_deref(),
+            Some("rm -rf /tmp/x")
+        );
+        // Denying removes it without sending; approving sends and removes.
+        let id = app.tools.approvals[0].id;
+        app.tools.approvals.retain(|r| r.id != id);
+        app.submit_voice_text("rm -rf /tmp/y".into());
+        assert_eq!(app.tools.approvals.len(), 1);
         let _ = std::fs::remove_file(&cfg);
         let _ = std::fs::remove_file(&hist);
     }
@@ -5753,5 +8242,159 @@ mod tests {
             encode_key(egui::Key::ArrowUp, none, false),
             Some(b"\x1b[A".to_vec())
         );
+    }
+
+    #[test]
+    fn output_capture_shell_markers_and_font_persist() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-tools.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            vec![local_spec(1, "ps")],
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let id = app.sessions[0].id;
+        app.out_tx
+            .send((
+                id,
+                SessionMsg::Output(
+                    b"\x1b]7;file://host/work%20dir\x07\x1b]133;D;7\x07Error: boom\n".to_vec(),
+                ),
+            ))
+            .unwrap();
+        app.drain_messages();
+        let s = &app.sessions[0];
+        assert_eq!(s.shell_state.cwd.as_deref(), Some("/work dir"));
+        assert_eq!(s.shell_state.last_exit, Some(7));
+        assert!(s.output_text.contains("Error: boom"));
+        let hits = search::search_lines(&s.output_text, "BOOM", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 1);
+        // Per-pane font override persists in [ui].font_sizes.
+        app.change_active_font(2.0);
+        assert_eq!(app.sessions[0].font_size, 17.0);
+        app.persist_profiles().unwrap();
+        let loaded = Config::load(&cfg).unwrap();
+        assert_eq!(
+            loaded.ui.font_sizes.get("ps").copied(),
+            Some(17.0)
+        );
+        assert_eq!(loaded.settings.theme, AppTheme::Dark);
+        // Palette exposes every new tool + template.
+        app.settings.templates.push(CommandTemplate {
+            name: "build".into(),
+            command: "cargo build".into(),
+        });
+        let labels: Vec<String> = app.palette_items("").into_iter().map(|i| i.label).collect();
+        for needle in [
+            "Settings…",
+            "Search terminal output…",
+            "Remote files (SFTP)…",
+            "Port forwarding (tunnels)…",
+            "Remote monitoring…",
+            "Agent manager…",
+            "Approval Center (0)",
+            "AI assistant…",
+            "MCP tools…",
+            "EC2 / SSM…",
+            "Template: build",
+            "Increase terminal font size",
+        ] {
+            assert!(
+                labels.iter().any(|l| l == needle),
+                "palette missing {needle}: {labels:?}"
+            );
+        }
+        // Settings + tunnels round-trip through config.toml.
+        app.settings.font_size = 18.0;
+        app.settings.theme = AppTheme::Light;
+        app.tunnels.push(TunnelConfig {
+            name: "db".into(),
+            profile: "prod".into(),
+            listen_host: "127.0.0.1".into(),
+            listen_port: 15432,
+            kind: TunnelKind::Local {
+                remote_host: "127.0.0.1".into(),
+                remote_port: 5432,
+            },
+        });
+        app.persist_profiles().unwrap();
+        let loaded = Config::load(&cfg).unwrap();
+        assert_eq!(loaded.settings.font_size, 18.0);
+        assert_eq!(loaded.settings.theme, AppTheme::Light);
+        assert_eq!(loaded.tunnels.len(), 1);
+        assert_eq!(loaded.tunnels[0].name, "db");
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn approval_requests_deduplicate_and_all_tools_render() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-dialogs.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            vec![local_spec(1, "ps")],
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.push_approval("Agent x", "Do you want to proceed?".into(), None);
+        app.push_approval("Agent x", "Do you want to proceed?".into(), None);
+        app.push_approval(
+            "Voice",
+            "rm -rf /tmp/a".into(),
+            Some("rm -rf /tmp/a".into()),
+        );
+        assert_eq!(app.tools.approvals.len(), 2);
+        assert_eq!(app.tools.approvals[1].command.as_deref(), Some("rm -rf /tmp/a"));
+
+        // Every tool dialog renders without panicking in a headless egui frame.
+        app.tools.settings_open = true;
+        app.tools.settings_draft = app.settings.clone();
+        app.tools.search_open = true;
+        app.tools.search_query = "Error".into();
+        app.tools.files_open = true;
+        app.tools.files_error = Some("not connected".into());
+        app.tools.tunnels_open = true;
+        app.tools.monitor_open = true;
+        app.tools.monitor_metrics = Some(Metrics::default());
+        app.tools.ec2_open = true;
+        app.tools.ec2_error = Some("no aws cli".into());
+        app.tools.agents_open = true;
+        app.tools.agent_error = Some("no ssh profile".into());
+        app.tools.approvals_open = true;
+        app.tools.ai_open = true;
+        app.tools.ai_answer = Some("answer".into());
+        app.tools.mcp_open = true;
+        app.tools.mcp_output = "tool result".into();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_tool_dialogs(ctx);
+        });
+        let _ = std::fs::remove_file(&cfg);
     }
 }

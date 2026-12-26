@@ -17,10 +17,22 @@ pub async fn run(
     id: usize,
     shell: Option<String>,
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
+    in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    resize_rx: mpsc::UnboundedReceiver<(u32, u32)>,
+) {
+    run_with_env(id, shell, Vec::new(), out_tx, in_rx, resize_rx).await;
+}
+
+/// Run a local shell with extra environment variables.
+pub async fn run_with_env(
+    id: usize,
+    shell: Option<String>,
+    env: Vec<(String, String)>,
+    out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
     mut in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut resize_rx: mpsc::UnboundedReceiver<(u32, u32)>,
 ) {
-    let result = run_inner(id, shell.as_deref(), &out_tx, &mut in_rx, &mut resize_rx).await;
+    let result = run_inner(id, shell.as_deref(), &env, &out_tx, &mut in_rx, &mut resize_rx).await;
     match &result {
         Ok(()) => {
             let _ = out_tx.send((id, SessionMsg::Status("closed".into())));
@@ -35,6 +47,7 @@ pub async fn run(
 async fn run_inner(
     id: usize,
     shell: Option<&str>,
+    env: &[(String, String)],
     out_tx: &mpsc::UnboundedSender<(usize, SessionMsg)>,
     in_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: &mut mpsc::UnboundedReceiver<(u32, u32)>,
@@ -45,7 +58,7 @@ async fn run_inner(
         .context("opening local pty")?;
     let portable_pty::PtyPair { slave, master } = pair;
 
-    let cmd = command_builder(shell)?;
+    let cmd = command_builder(shell, env)?;
     let mut child = slave.spawn_command(cmd).context("spawning local shell")?;
     drop(slave);
 
@@ -121,14 +134,22 @@ async fn run_inner(
 /// platform default (cmd.exe on Windows); otherwise the value is a command
 /// line whose first word is the program (path or name on PATH) and the rest
 /// are arguments, e.g. `"wsl -d Ubuntu"` or `"pwsh"`.
-fn command_builder(shell: Option<&str>) -> Result<CommandBuilder> {
-    let Some(spec) = shell.filter(|s| !s.trim().is_empty()) else {
-        return Ok(CommandBuilder::new_default_prog());
+fn command_builder(shell: Option<&str>, env: &[(String, String)]) -> Result<CommandBuilder> {
+    let mut cb = match shell.filter(|s| !s.trim().is_empty()) {
+        None => CommandBuilder::new_default_prog(),
+        Some(spec) => {
+            let parts = split_command_line(spec);
+            let prog = parts.first().context("empty `shell` value")?;
+            let mut cb = CommandBuilder::new(resolve_program(prog));
+            cb.args(&parts[1..]);
+            cb
+        }
     };
-    let parts = split_command_line(spec);
-    let prog = parts.first().context("empty `shell` value")?;
-    let mut cb = CommandBuilder::new(resolve_program(prog));
-    cb.args(&parts[1..]);
+    for (k, v) in env {
+        if !k.trim().is_empty() {
+            cb.env(k.trim(), v);
+        }
+    }
     Ok(cb)
 }
 
@@ -266,7 +287,7 @@ mod tests {
 
     #[test]
     fn none_is_default_prog() {
-        assert!(command_builder(None).unwrap().is_default_prog());
+        assert!(command_builder(None, &[]).unwrap().is_default_prog());
     }
 
     #[test]

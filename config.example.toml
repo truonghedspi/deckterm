@@ -30,6 +30,39 @@ key = "C:/Users/you/.ssh/prod.pem"
 # local = true
 # shell = "pwsh"            # or "powershell", "wsl -d Ubuntu", "C:/Program Files/Git/bin/bash.exe"
 
+# Optional per-profile environment variables (local PTY env / SSH env request):
+# [profiles.env]
+# FOO = "bar"
+
+# Optional port-forwarding rule (local -L):
+# [[tunnels]]
+# name = "db"
+# profile = "prod"
+# listen_host = "127.0.0.1"
+# listen_port = 15432
+# type = "local"
+# remote_host = "127.0.0.1"
+# remote_port = 5432
+
+# Application settings (written by the Settings dialog):
+# [settings]
+# theme = "dark"            # or "light"
+# font_size = 15.0
+# monitor_interval_secs = 5
+# cpu_alert_percent = 85.0
+# mem_alert_percent = 85.0
+# disk_alert_percent = 90.0
+#
+# [settings.ai]
+# endpoint = "https://api.openai.com/v1/chat/completions"
+# model = "gpt-4o-mini"
+# api_key_env = "OPENAI_API_KEY"
+#
+# [[settings.mcp_servers]]
+# name = "filesystem"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+
 # Add more sessions; open several at once as tabs:
 # [[profiles]]
 # name = "staging"

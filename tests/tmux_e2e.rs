@@ -159,6 +159,7 @@ fn profile(port: u16, password: &str) -> Profile {
         command: None,
         shell: None,
         local: false,
+        env: Default::default(),
     }
 }
 
