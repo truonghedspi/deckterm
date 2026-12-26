@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::mpsc;
 
 use crate::app::SessionMsg;
@@ -32,7 +32,15 @@ pub async fn run_with_env(
     mut in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut resize_rx: mpsc::UnboundedReceiver<(u32, u32)>,
 ) {
-    let result = run_inner(id, shell.as_deref(), &env, &out_tx, &mut in_rx, &mut resize_rx).await;
+    let result = run_inner(
+        id,
+        shell.as_deref(),
+        &env,
+        &out_tx,
+        &mut in_rx,
+        &mut resize_rx,
+    )
+    .await;
     match &result {
         Ok(()) => {
             let _ = out_tx.send((id, SessionMsg::Status("closed".into())));
@@ -212,8 +220,7 @@ fn resolve_program(prog: &str) -> String {
 
 fn find_on_path(prog: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
-    let exts = std::env::var("PATHEXT")
-        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
     let has_ext = Path::new(prog).extension().is_some();
     for dir in std::env::split_paths(&path) {
         let direct = dir.join(prog);
@@ -307,7 +314,10 @@ mod tests {
     #[test]
     fn resolves_bash_and_registry_shorthands() {
         let resolved = resolve_program("cmd");
-        assert!(resolved.eq_ignore_ascii_case("cmd.exe") || resolved.to_lowercase().ends_with("cmd.exe"));
+        assert!(
+            resolved.eq_ignore_ascii_case("cmd.exe")
+                || resolved.to_lowercase().ends_with("cmd.exe")
+        );
         if Path::new(r"C:\Program Files\Git\bin\bash.exe").is_file() {
             let b = resolve_program("bash");
             assert!(

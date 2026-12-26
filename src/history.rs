@@ -108,8 +108,7 @@ impl CommandHistory {
             if q.is_empty() {
                 return true;
             }
-            fuzzy_match(&e.command.to_lowercase(), &q)
-                || fuzzy_match(&e.session.to_lowercase(), &q)
+            fuzzy_match(&e.command.to_lowercase(), &q) || fuzzy_match(&e.session.to_lowercase(), &q)
         };
         let mut out: Vec<usize> = self
             .entries
@@ -216,11 +215,7 @@ impl LineTracker {
         let text = self.buf.trim().to_string();
         let trusted = !self.dirty && !text.is_empty();
         self.reset();
-        if trusted {
-            Some(text)
-        } else {
-            None
-        }
+        if trusted { Some(text) } else { None }
     }
 }
 
@@ -253,7 +248,11 @@ mod tests {
             h.record(&format!("cmd {i}"), "ps", 100 + i as u64);
         }
         assert_eq!(h.entries().len(), MAX_ENTRIES);
-        assert!(h.entries().iter().any(|e| e.command == "keep me" && e.favorite));
+        assert!(
+            h.entries()
+                .iter()
+                .any(|e| e.command == "keep me" && e.favorite)
+        );
         h.clear_non_favorites();
         assert_eq!(h.entries().len(), 1);
         assert_eq!(h.entries()[0].command, "keep me");
@@ -281,10 +280,8 @@ mod tests {
 
     #[test]
     fn save_and_load_roundtrip() {
-        let path = std::env::temp_dir().join(format!(
-            "deckterm-history-test-{}.toml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("deckterm-history-test-{}.toml", std::process::id()));
         let _ = fs::remove_file(&path);
         let mut h = CommandHistory::default();
         h.record("echo hello", "ps", 42);

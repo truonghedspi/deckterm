@@ -23,8 +23,7 @@ async fn real_tmux_over_real_sshd_in_docker() {
         .parse()
         .expect("DECKTERM_E2E_PORT must be a port number");
     let user = std::env::var("DECKTERM_E2E_USER").unwrap_or_else(|_| "ubuntu".into());
-    let password =
-        std::env::var("DECKTERM_E2E_PASSWORD").unwrap_or_else(|_| "secret".into());
+    let password = std::env::var("DECKTERM_E2E_PASSWORD").unwrap_or_else(|_| "secret".into());
     let profile = Profile {
         name: "docker-ec2".into(),
         host,
@@ -75,7 +74,9 @@ async fn real_tmux_over_real_sshd_in_docker() {
     drop(in_tx);
     drop(rs_tx);
 
-    tmux::kill(&profile, &name).await.expect("kill tmux session");
+    tmux::kill(&profile, &name)
+        .await
+        .expect("kill tmux session");
     let list = tmux::list(&profile).await.expect("list after kill");
     assert!(
         !list.iter().any(|s| s.name == name),

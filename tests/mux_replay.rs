@@ -9,6 +9,11 @@ use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn mux_attach_replays_scrollback() {
+    // Unique mux auth token for this test process.
+    unsafe {
+        std::env::set_var("DECKTERM_MUX_TOKEN", "test-token-replay");
+    }
+
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         probe.local_addr().unwrap().port()

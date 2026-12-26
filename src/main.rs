@@ -2,7 +2,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use clap::Parser;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -235,7 +235,10 @@ fn direct_specs(
                 None => {
                     let known: Vec<&str> =
                         config.profiles.iter().map(|p| p.name.as_str()).collect();
-                    bail!("unknown profile '{name}' (configured: {})", known.join(", "));
+                    bail!(
+                        "unknown profile '{name}' (configured: {})",
+                        known.join(", ")
+                    );
                 }
             }
         }

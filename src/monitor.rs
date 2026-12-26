@@ -179,9 +179,9 @@ pub fn parse_metrics(output: &str) -> Metrics {
         }
     }
     if m.mem_total_kb > 0 {
-        m.mem_used_percent =
-            ((m.mem_total_kb.saturating_sub(m.mem_available_kb)) as f64 / m.mem_total_kb as f64)
-                * 100.0;
+        m.mem_used_percent = ((m.mem_total_kb.saturating_sub(m.mem_available_kb)) as f64
+            / m.mem_total_kb as f64)
+            * 100.0;
     }
     m
 }

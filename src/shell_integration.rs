@@ -96,13 +96,11 @@ pub fn parse_osc(payload: &str) -> Option<ShellEvent> {
     if let Some(rest) = payload.strip_prefix("133;") {
         let code = rest.chars().next()?;
         return match code {
-            'A' | 'B' => Some(ShellEvent::Phase(
-                if code == 'A' {
-                    ShellPhase::Prompt
-                } else {
-                    ShellPhase::Command
-                },
-            )),
+            'A' | 'B' => Some(ShellEvent::Phase(if code == 'A' {
+                ShellPhase::Prompt
+            } else {
+                ShellPhase::Command
+            })),
             'C' => Some(ShellEvent::Phase(ShellPhase::Output)),
             'D' => {
                 // `133;D` or `133;D;<exit-status>`
@@ -193,8 +191,14 @@ mod tests {
 
     #[test]
     fn parses_osc_133_and_7() {
-        assert_eq!(parse_osc("133;A"), Some(ShellEvent::Phase(ShellPhase::Prompt)));
-        assert_eq!(parse_osc("133;C"), Some(ShellEvent::Phase(ShellPhase::Output)));
+        assert_eq!(
+            parse_osc("133;A"),
+            Some(ShellEvent::Phase(ShellPhase::Prompt))
+        );
+        assert_eq!(
+            parse_osc("133;C"),
+            Some(ShellEvent::Phase(ShellPhase::Output))
+        );
         assert_eq!(parse_osc("133;D;7"), Some(ShellEvent::Exit(7)));
         assert_eq!(parse_osc("133;D"), Some(ShellEvent::Exit(0)));
         assert_eq!(
@@ -220,10 +224,7 @@ mod tests {
         // Split the sequence across calls.
         let mut sc = OscScanner::new();
         assert!(sc.feed(b"\x1b]133;").is_empty());
-        assert_eq!(
-            sc.feed(b"D;13\x1b\\"),
-            vec![ShellEvent::Exit(13)]
-        );
+        assert_eq!(sc.feed(b"D;13\x1b\\"), vec![ShellEvent::Exit(13)]);
     }
 
     #[test]

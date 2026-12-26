@@ -126,23 +126,26 @@ combining marks render correctly.
   reusable command templates (palette: `Template: …`), AI endpoint/model/key,
   and MCP server list — persisted under `[settings]`.
 - Credentials at rest: SSH passwords and stored AI API keys are encrypted with
-  Windows DPAPI (`dpapi:<base64>`) on save and decrypted on load; legacy
-  plaintext values still load and are protected on the next save. Per-profile
-  `env` variables are passed to local PTYs and requested in SSH sessions.
+  Windows DPAPI (`dpapi:<base64>`) on Windows, or AES-256-GCM (`file:<base64>`)
+  with a mode-0600 per-user key on Unix; legacy plaintext values still load and
+  are protected on the next save. Per-profile `env` variables (editable in the
+  session editor) are passed to local PTYs and requested in SSH sessions.
 - Per-pane font size (`Ctrl+=` / `Ctrl+-` on the focused pane, persisted in
   `[ui].font_sizes`).
 - Remote file explorer over SFTP (Tools → Remote files): browse directories,
-  open/edit UTF-8 files in-app, save, upload/download local paths, create
-  folders, delete files/folders; connection kept alive for the operation.
-- Port forwarding tunnels (Tools → Port forwarding): local `-L` and dynamic
-  SOCKS5 `-D` tunnels over SSH, start/stop, saved under `[[tunnels]]`.
+  open/edit UTF-8 files in-app, save, upload/download files or whole directories
+  recursively, rename, create folders, delete files/folders.
+- Port forwarding tunnels (Tools → Port forwarding): local `-L`, dynamic
+  SOCKS5 `-D`, and remote `-R` (server port → local target) tunnels over SSH,
+  start/stop, saved under `[[tunnels]]`.
 - Remote monitoring (Tools → Monitoring): CPU / memory / disk / load average /
   top processes over SSH (`/proc`, `df`, `ps`), auto-refresh interval and
   threshold alerts with configurable limits.
-- EC2 inventory & SSM (`Tools → EC2/SSM`): lists instances via AWS CLI
-  (`describe-instances`), opens SSH (public/private IP) or SSM Session Manager
-  (`aws ssm start-session`, requires `session-manager-plugin`). AWS CLI path can
-  be overridden with `DECKTERM_AWS_CLI`.
+- EC2 inventory & SSM (`Tools → EC2/SSM`): lists instances with a built-in
+  SigV4 Query API client (env/shared credentials or cached AWS SSO role
+  credentials, falling back to the AWS CLI), opens SSH (public/private IP) or
+  SSM Session Manager (`aws ssm start-session`, requires
+  `session-manager-plugin`).
 - Agent manager (Tools → Agents): starts Claude Code or Codex inside persistent
   remote tmux sessions, optionally creating a git worktree per agent at
   `<repo>-worktrees/<branch>`; lists `agent-*` sessions, captures output,
@@ -153,11 +156,13 @@ combining marks render correctly.
 - AI assistant (`Ctrl+Shift+A`): OpenAI-compatible chat completions, optional
   active-terminal context, "Explain error from terminal", copy/send-to-terminal
   actions, conversation context. Endpoint/model/key configured in Settings.
-- MCP tools dialog (Tools → MCP tools): connects to configured stdio MCP
-  servers (initialize handshake, `tools/list`, `tools/call`) and shows rendered
-  results.
+- MCP tools dialog (Tools → MCP tools): connects to configured `stdio`,
+  Streamable `http`, or legacy `sse` MCP servers (initialize handshake,
+  `tools/list`, `tools/call`, `resources/list`, `resources/read`) and shows
+  rendered results.
 - Terminal output search (`Ctrl+Shift+F`): retained ANSI-stripped output per
-  pane, case-insensitive line matches, copy match line.
+  pane, case-insensitive line matches, copy match line, click/Enter jumps the
+  terminal to the matching line with visible-match highlighting.
 - Shell integration markers: parses OSC 133 (prompt/command/output + exit
   status) and OSC 7 (cwd) and shows cwd / non-zero exit in the status bar.
 - Host certificates: validates `@cert-authority` entries in known_hosts
@@ -166,6 +171,30 @@ combining marks render correctly.
 - Mux daemon: reattaching UIs replay retained scrollback (200 KB/session),
   `--daemon --shell <spec>` configures local shells created in the daemon, and
   session ids increment by one per new session.
+
+- AI assistant upgrades: streaming SSE responses, OpenAI-style function/tool
+  calling that can invoke configured MCP tools in a multi-round loop, token
+  usage display, persisted conversation (`<config>.ai.json`), and offline
+  project RAG snippets included in prompts.
+- Agent upgrades: captured-output token/cost parsing, git worktree browser and
+  remove action, and usage display per session.
+- Approval Center now persists pending/decided requests (`approvals.json`),
+  keeps a recent-decisions history, and plays a short system beep on new
+  approvals/alerts. Port/remote monitor dialog shows a rolling CPU/memory/disk
+  sparkline (last 60 samples in memory).
+- SSH config support: parses `~/.ssh/config` (`Host`, `HostName`, `User`,
+  `Port`, `IdentityFile`, `ProxyJump`), imports hosts from the command palette
+  (`Import SSH config hosts…`), and connects through `ProxyJump` bastions.
+  Command palette also exports the active session log to Downloads
+  (`DECKTERM_EXPORT_DIR` override).
+- Tabs can be reordered by dragging; light theme now also switches the custom
+  sidebar/terminal surfaces; wide CJK glyphs are scaled to two-cell width;
+  DEC keypad mode is tracked.
+- Mux authentication: the daemon requires a shared token (`DECKTERM_MUX_TOKEN`
+  or generated token file); unauthenticated/wrong-token clients are rejected.
+- Tunnels: remote `-R` forwarding verified end-to-end; MCP HTTP and SSE
+  transports verified with mock servers; ProxyJump verified through two SSH
+  servers.
 
 ## Build
 

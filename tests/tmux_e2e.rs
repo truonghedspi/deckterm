@@ -178,9 +178,7 @@ async fn remote_tmux_flow_over_real_ssh() {
     let port = free_port();
     let sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let config = Arc::new(server::Config {
-        keys: vec![
-            PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap(),
-        ],
+        keys: vec![PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap()],
         ..Default::default()
     });
     let socket = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -286,7 +284,11 @@ async fn remote_tmux_flow_over_real_ssh() {
     })
     .await;
     assert!(result.is_ok(), "timed out waiting for attach output");
-    assert!(got_output, "attach output missing: {:?}", String::from_utf8_lossy(&output));
+    assert!(
+        got_output,
+        "attach output missing: {:?}",
+        String::from_utf8_lossy(&output)
+    );
     drop(in_tx);
     drop(resize_tx);
 

@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use deckterm::agent;
 use deckterm::config::Profile;
 use deckterm::ec2;
-use deckterm::agent;
 use deckterm::monitor;
+use deckterm::ssh;
 use deckterm::transfer;
 use deckterm::tunnel::{self, TunnelConfig, TunnelKind};
 use russh::keys::PrivateKey;
@@ -53,6 +54,11 @@ struct FakeConn {
 
 impl FakeConn {
     fn run_cmd(&self, cmd: &str) -> (String, u32) {
+        if !cmd.contains("@@")
+            && let Some(rest) = cmd.strip_prefix("echo ")
+        {
+            return (format!("{rest}\n"), 0);
+        }
         if cmd.contains("@@CPU") {
             return (
                 "@@CPU\ncpu  100 0 50 850 0 0 0 0 0 0\n@@MEM\nMemTotal: 1000 kB\nMemAvailable: 500 kB\n@@DISK\n/dev/root 10000 4000 6000 40% /\n@@LOAD\n0.50 0.25 0.10 1/100 123\n@@PS\n  42 node 12.5 3.0\n".into(),
@@ -71,9 +77,21 @@ impl FakeConn {
         }
         if cmd.contains("tmux capture-pane") {
             return (
-                "working on tests\nDo you want to allow this command?\n  npm test\n  1. Yes\n".into(),
+                "working on tests\nDo you want to allow this command?\n  npm test\n  1. Yes\nTotal tokens: 1,250 input, 340 output\nTotal cost: $0.0142\n".into(),
                 0,
             );
+        }
+        if cmd.contains("worktree list --porcelain") {
+            return (
+                "worktree /srv/app\nHEAD aaaa\nbranch refs/heads/main\n\nworktree /srv/app-worktrees/feat-1\nHEAD bbbb\nbranch refs/heads/agent-claude-feat-1\n\n".into(),
+                0,
+            );
+        }
+        if cmd.contains("worktree remove") {
+            if cmd.contains("/srv/app-worktrees/feat-1") {
+                return (String::new(), 0);
+            }
+            return ("fatal: not a worktree".into(), 128);
         }
         if cmd.contains("tmux new-session") {
             if let Some(start) = cmd.find("agent-") {
@@ -172,6 +190,44 @@ impl server::Handler for FakeConn {
         Ok(())
     }
 
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let bind_host = address.to_string();
+        let requested = *port as u16;
+        let listener = tokio::net::TcpListener::bind((bind_host.as_str(), requested))
+            .await
+            .map_err(|e| anyhow::anyhow!("bind remote forward: {e}"))?;
+        let actual = listener.local_addr()?.port();
+        *port = actual as u32;
+        let handle = session.handle();
+        let host_for_child = bind_host.clone();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, peer)) = listener.accept().await {
+                let handle = handle.clone();
+                let host = host_for_child.clone();
+                tokio::spawn(async move {
+                    if let Ok(channel) = handle
+                        .channel_open_forwarded_tcpip(
+                            host.as_str(),
+                            actual as u32,
+                            &peer.ip().to_string(),
+                            peer.port() as u32,
+                        )
+                        .await
+                    {
+                        let mut stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+                    }
+                });
+            }
+        });
+        Ok(true)
+    }
+
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: Channel<Msg>,
@@ -186,8 +242,11 @@ impl server::Handler for FakeConn {
         let echo = self.echo_addr;
         tokio::spawn(async move {
             let mut stream = channel.into_stream();
-            if let Ok(mut tcp) = tokio::net::TcpStream::connect(echo).await {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+            match tokio::net::TcpStream::connect(echo).await {
+                Ok(mut tcp) => {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+                }
+                Err(e) => eprintln!("[fake] direct_tcpip connect {echo} failed: {e}"),
             }
         });
         Ok(())
@@ -213,7 +272,11 @@ impl FakeSftp {
     fn attr(meta: &std::fs::Metadata) -> FileAttributes {
         let mut a = FileAttributes::empty();
         a.size = Some(meta.len());
-        a.set_type(if meta.is_dir() { FileMode::DIR } else { FileMode::REG });
+        a.set_type(if meta.is_dir() {
+            FileMode::DIR
+        } else {
+            FileMode::REG
+        });
         a
     }
     fn ok(id: u32) -> Status {
@@ -315,9 +378,9 @@ impl SftpHandler for FakeSftp {
     ) -> Result<Data, Self::Error> {
         use std::io::{Read, Seek, SeekFrom};
         let path = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let mut f = std::fs::File::open(self.local(&path))
-            .map_err(|_| StatusCode::NoSuchFile)?;
-        f.seek(SeekFrom::Start(offset)).map_err(|_| StatusCode::Failure)?;
+        let mut f = std::fs::File::open(self.local(&path)).map_err(|_| StatusCode::NoSuchFile)?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
         let mut buf = vec![0u8; len as usize];
         let n = f.read(&mut buf).map_err(|_| StatusCode::Failure)?;
         if n == 0 {
@@ -342,7 +405,8 @@ impl SftpHandler for FakeSftp {
             .write(true)
             .open(&path)
             .map_err(|_| StatusCode::Failure)?;
-        f.seek(SeekFrom::Start(offset)).map_err(|_| StatusCode::Failure)?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
         f.write_all(&data).map_err(|_| StatusCode::Failure)?;
         Ok(Self::ok(id))
     }
@@ -373,13 +437,17 @@ impl SftpHandler for FakeSftp {
         oldpath: SftpString,
         newpath: SftpString,
     ) -> Result<Status, Self::Error> {
-        std::fs::rename(self.local(oldpath.to_string()), self.local(newpath.to_string()))
-            .map_err(|_| StatusCode::Failure)?;
+        std::fs::rename(
+            self.local(oldpath.to_string()),
+            self.local(newpath.to_string()),
+        )
+        .map_err(|_| StatusCode::Failure)?;
         Ok(Self::ok(id))
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        let meta = std::fs::metadata(self.local(path.to_string())).map_err(|_| StatusCode::NoSuchFile)?;
+        let meta =
+            std::fs::metadata(self.local(path.to_string())).map_err(|_| StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
             attrs: Self::attr(&meta),
@@ -426,7 +494,9 @@ async fn remote_tools_over_real_ssh() {
     let echo_addr = echo_listener.local_addr().unwrap();
     let echo_task = tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = echo_listener.accept().await else { break };
+            let Ok((mut s, _)) = echo_listener.accept().await else {
+                break;
+            };
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
                 if let Ok(n) = s.read(&mut buf).await {
@@ -451,7 +521,9 @@ async fn remote_tools_over_real_ssh() {
         keys: vec![PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap()],
         ..Default::default()
     });
-    let socket = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
     let mut state = FakeRemote {
         sessions: sessions.clone(),
         sftp_root: sftp_root.clone(),
@@ -472,22 +544,62 @@ async fn remote_tools_over_real_ssh() {
     assert!(root_entry.is_dir);
     let data = transfer::read(&p, "/hello.txt").await.expect("read remote");
     assert_eq!(data, b"remote hello\n");
-    transfer::write(&p, "/new.txt", b"written over sftp").await.unwrap();
-    assert_eq!(std::fs::read(sftp_root.join("new.txt")).unwrap(), b"written over sftp");
+    transfer::write(&p, "/new.txt", b"written over sftp")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(sftp_root.join("new.txt")).unwrap(),
+        b"written over sftp"
+    );
     transfer::create_dir(&p, "/created").await.unwrap();
     assert!(sftp_root.join("created").is_dir());
     let local_dl = sftp_root.join("downloaded.txt");
-    transfer::download(&p, "/hello.txt", &local_dl).await.unwrap();
+    transfer::download(&p, "/hello.txt", &local_dl)
+        .await
+        .unwrap();
     assert_eq!(std::fs::read(&local_dl).unwrap(), b"remote hello\n");
     let local_up = sftp_root.join("upload-src.txt");
     std::fs::write(&local_up, b"uploaded body").unwrap();
     transfer::upload(&p, &local_up, "/up.txt").await.unwrap();
-    assert_eq!(std::fs::read(sftp_root.join("up.txt")).unwrap(), b"uploaded body");
-    transfer::rename(&p, "/up.txt", "/renamed.txt").await.unwrap();
+    assert_eq!(
+        std::fs::read(sftp_root.join("up.txt")).unwrap(),
+        b"uploaded body"
+    );
+    transfer::rename(&p, "/up.txt", "/renamed.txt")
+        .await
+        .unwrap();
     assert!(sftp_root.join("renamed.txt").is_file());
     transfer::remove_file(&p, "/renamed.txt").await.unwrap();
     transfer::remove_dir(&p, "/created").await.unwrap();
     assert!(!sftp_root.join("created").exists());
+
+    // Recursive directory upload/download.
+    let local_src = sftp_root.join("local_src_tree");
+    std::fs::create_dir_all(local_src.join("nested")).unwrap();
+    std::fs::write(local_src.join("a.txt"), b"alpha-dir").unwrap();
+    std::fs::write(local_src.join("nested/b.txt"), b"beta-dir").unwrap();
+    let up_bytes = transfer::upload_dir(&p, &local_src, "/uploaded_tree")
+        .await
+        .unwrap();
+    assert_eq!(up_bytes, (b"alpha-dir".len() + b"beta-dir".len()) as u64);
+    assert_eq!(
+        std::fs::read(sftp_root.join("uploaded_tree/a.txt")).unwrap(),
+        b"alpha-dir"
+    );
+    assert_eq!(
+        std::fs::read(sftp_root.join("uploaded_tree/nested/b.txt")).unwrap(),
+        b"beta-dir"
+    );
+    let local_dst = sftp_root.join("local_dst_tree");
+    let _ = std::fs::remove_dir_all(&local_dst);
+    let down_bytes = transfer::download_dir(&p, "/uploaded_tree", &local_dst)
+        .await
+        .unwrap();
+    assert_eq!(down_bytes, up_bytes);
+    assert_eq!(
+        std::fs::read(local_dst.join("nested/b.txt")).unwrap(),
+        b"beta-dir"
+    );
 
     // --- monitoring ---
     let metrics = monitor::collect(&p).await.expect("monitor collect");
@@ -509,7 +621,9 @@ async fn remote_tools_over_real_ssh() {
     };
     let stop = tunnel::start(tcfg, p.clone()).expect("start local tunnel");
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", listen_port))
+        .await
+        .unwrap();
     client.write_all(b"ping").await.unwrap();
     let mut buf = [0u8; 64];
     let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
@@ -531,7 +645,9 @@ async fn remote_tools_over_real_ssh() {
     };
     let stop = tunnel::start(socks_cfg, p.clone()).expect("start socks tunnel");
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", socks_port)).await.unwrap();
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .unwrap();
     // greeting: ver 5, 1 method, no auth
     s.write_all(&[5, 1, 0]).await.unwrap();
     let mut reply = [0u8; 2];
@@ -555,16 +671,69 @@ async fn remote_tools_over_real_ssh() {
     drop(s);
     drop(stop);
 
-    // --- agent manager: start with git worktree + tmux, list, capture approval, stop ---
-    let session = agent::start(&p, agent::AgentKind::Claude, "test", Some("/srv/app"), Some("feat-1"))
+    // Remote forwarding (`-R`): connect to the server-side listener and verify
+    // bytes arrive at the local echo target.
+    let remote_port = free_port();
+    let rcfg = TunnelConfig {
+        name: "reverse-echo".into(),
+        profile: p.name.clone(),
+        listen_host: "127.0.0.1".into(),
+        listen_port: remote_port,
+        kind: TunnelKind::Remote {
+            target_host: "127.0.0.1".into(),
+            target_port: echo_addr.port(),
+        },
+    };
+    let stop = tunnel::start(rcfg, p.clone()).expect("start reverse tunnel");
+    let mut reverse_client = None;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(c) = tokio::net::TcpStream::connect(("127.0.0.1", remote_port)).await {
+            reverse_client = Some(c);
+            break;
+        }
+    }
+    let mut rc = reverse_client.expect("connect to reverse forwarded port");
+    rc.write_all(b"reverse").await.unwrap();
+    let mut rbuf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), rc.read(&mut rbuf))
         .await
-        .expect("agent start");
+        .unwrap()
+        .unwrap();
+    assert_eq!(&rbuf[..n], b"echo:reverse");
+    drop(rc);
+    drop(stop);
+
+    // --- agent manager: start with git worktree + tmux, list, capture approval, stop ---
+    let session = agent::start(
+        &p,
+        agent::AgentKind::Claude,
+        "test",
+        Some("/srv/app"),
+        Some("feat-1"),
+    )
+    .await
+    .expect("agent start");
     assert_eq!(session, "agent-claude-test");
     let sessions_now = agent::list_sessions(&p).await.unwrap();
     assert!(sessions_now.iter().any(|s| s.name == "agent-claude-test"));
     let cap = agent::capture(&p, &session).await.unwrap();
     let pending = agent::pending_approval(&cap).expect("approval detected");
     assert!(pending.contains("npm test"));
+    let usage = agent::parse_usage(&cap);
+    assert_eq!(usage.input_tokens, 1250);
+    assert_eq!(usage.total_tokens, 1590);
+    let wts = agent::list_worktrees(&p, "/srv/app").await.unwrap();
+    assert_eq!(wts.len(), 2);
+    assert_eq!(wts[1].path, "/srv/app-worktrees/feat-1");
+    assert!(
+        agent::remove_worktree(&p, "/srv/app", "/srv/app", false)
+            .await
+            .is_err()
+    );
+    agent::remove_worktree(&p, "/srv/app", "/srv/app-worktrees/feat-1", false)
+        .await
+        .unwrap();
     agent::stop(&p, &session).await.unwrap();
     assert!(agent::list_sessions(&p).await.unwrap().is_empty());
 
@@ -583,4 +752,70 @@ async fn remote_tools_over_real_ssh() {
     echo_task.abort();
     let _ = std::fs::remove_dir_all(&sftp_root);
     let _ = std::fs::remove_file(&known);
+    // --- ProxyJump through ~/.ssh/config: jump SSH forwards TCP to final ---
+    let jump_socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jump_addr = jump_socket.local_addr().unwrap();
+    let final_addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut jump_state = FakeRemote {
+        sessions: Arc::new(Mutex::new(HashSet::new())),
+        sftp_root: sftp_root.clone(),
+        echo_addr: final_addr,
+    };
+    let jump_cfg = Arc::new(server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap()],
+        auth_rejection_time: Duration::from_millis(1),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        ..Default::default()
+    });
+    let jump_task = tokio::spawn(async move {
+        let _ = jump_state.run_on_socket(jump_cfg, &jump_socket).await;
+    });
+    let cfg_file =
+        std::env::temp_dir().join(format!("deckterm-sshcfg-e2e-{}.conf", std::process::id()));
+    std::fs::write(
+        &cfg_file,
+        format!(
+            "Host 127.0.0.1\n  ProxyJump ubuntu@127.0.0.1:{}\n",
+            jump_addr.port()
+        ),
+    )
+    .unwrap();
+    let known = std::env::temp_dir().join(format!("deckterm-kh-e2e-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&known);
+    let old_cfg = std::env::var("DECKTERM_SSH_CONFIG").ok();
+    let old_kh = std::env::var("DECKTERM_KNOWN_HOSTS").ok();
+    unsafe {
+        std::env::set_var("DECKTERM_SSH_CONFIG", &cfg_file);
+        std::env::set_var("DECKTERM_KNOWN_HOSTS", &known);
+    }
+    let jumped = ssh::exec(&p, "echo via-jump")
+        .await
+        .expect("exec via ProxyJump");
+    if let Some(v) = &old_cfg {
+        unsafe {
+            std::env::set_var("DECKTERM_SSH_CONFIG", v);
+        }
+    } else {
+        unsafe {
+            std::env::remove_var("DECKTERM_SSH_CONFIG");
+        }
+    }
+    if let Some(v) = &old_kh {
+        unsafe {
+            std::env::set_var("DECKTERM_KNOWN_HOSTS", v);
+        }
+    } else {
+        unsafe {
+            std::env::remove_var("DECKTERM_KNOWN_HOSTS");
+        }
+    }
+    let _ = std::fs::remove_file(&cfg_file);
+    let _ = std::fs::remove_file(&known);
+    assert!(
+        jumped.stdout.contains("via-jump"),
+        "ProxyJump output: {:?}",
+        jumped.stdout
+    );
+    assert_eq!(jumped.exit_code, Some(0));
+    jump_task.abort();
 }

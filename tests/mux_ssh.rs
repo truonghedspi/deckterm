@@ -70,10 +70,13 @@ fn free_port() -> u16 {
 
 #[tokio::test]
 async fn mux_daemon_serves_ssh_session() {
-    let known_hosts = std::env::temp_dir().join(format!(
-        "deckterm_test_known_hosts_{}",
-        std::process::id()
-    ));
+    // Unique mux auth token for this test process.
+    unsafe {
+        std::env::set_var("DECKTERM_MUX_TOKEN", "test-token-muxssh");
+    }
+
+    let known_hosts =
+        std::env::temp_dir().join(format!("deckterm_test_known_hosts_{}", std::process::id()));
     let _ = std::fs::remove_file(&known_hosts);
     // SAFETY: this test is the only reader/writer of DECKTERM_KNOWN_HOSTS.
     unsafe {
@@ -124,12 +127,7 @@ async fn mux_daemon_serves_ssh_session() {
     let (close_tx, close_rx) = mpsc::unbounded_channel();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel();
     tokio::spawn(mux::proxy_run(
-        id,
-        addr_str,
-        out_tx,
-        in_rx,
-        resize_rx,
-        close_rx,
+        id, addr_str, out_tx, in_rx, resize_rx, close_rx,
     ));
 
     let result = tokio::time::timeout(Duration::from_secs(15), async {

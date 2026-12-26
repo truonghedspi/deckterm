@@ -74,7 +74,12 @@ impl PaneLayout {
                 b: Box::new(PaneLayout::Leaf(new_id)),
             },
             PaneLayout::Leaf(id) => PaneLayout::Leaf(*id),
-            PaneLayout::Split { dir: d, ratio, a, b } => PaneLayout::Split {
+            PaneLayout::Split {
+                dir: d,
+                ratio,
+                a,
+                b,
+            } => PaneLayout::Split {
                 dir: *d,
                 ratio: *ratio,
                 a: Box::new(a.split_leaf(target, new_id, dir)),
@@ -509,7 +514,12 @@ mod tests {
     #[test]
     fn compute_vertical_split_with_divider() {
         let l = PaneLayout::leaf(1).split_leaf(1, 2, SplitDir::Vertical);
-        let area = RectF { x: 0.0, y: 0.0, w: 205.0, h: 100.0 };
+        let area = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 205.0,
+            h: 100.0,
+        };
         let mut leaves = Vec::new();
         let mut dividers = Vec::new();
         compute(&l, area, &mut leaves, &mut dividers);

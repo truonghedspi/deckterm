@@ -63,7 +63,8 @@ fn shell_quote(s: &str) -> String {
 
 /// Session name assigned to an agent (`agent-claude-<label>`).
 pub fn session_name(kind: AgentKind, label: &str) -> Result<String, String> {
-    let l = sanitize_label(label).ok_or_else(|| "invalid agent label (use [A-Za-z0-9._-])".to_string())?;
+    let l = sanitize_label(label)
+        .ok_or_else(|| "invalid agent label (use [A-Za-z0-9._-])".to_string())?;
     Ok(format!("agent-{}-{}", kind.key(), l))
 }
 
@@ -161,7 +162,8 @@ pub async fn stop(profile: &Profile, session: &str) -> Result<(), String> {
 
 /// Capture recent output of a tmux session.
 pub async fn capture(profile: &Profile, session: &str) -> Result<String, String> {
-    let name = tmux::sanitize_name(session).ok_or_else(|| "invalid tmux session name".to_string())?;
+    let name =
+        tmux::sanitize_name(session).ok_or_else(|| "invalid tmux session name".to_string())?;
     let cmd = format!("tmux capture-pane -p -t {} -S -40", shell_quote(&name));
     let out = ssh::exec(profile, &cmd)
         .await
@@ -218,6 +220,238 @@ pub async fn list_sessions(profile: &Profile) -> Result<Vec<tmux::TmuxSession>, 
         .collect())
 }
 
+/// Token/cost numbers detected in captured agent output (Claude Code `/cost`,
+/// Codex token summary, etc.). Fields are optional because agents only print
+/// them on demand or at exit; the manager shows them when present.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+impl AgentUsage {
+    pub fn is_empty(&self) -> bool {
+        self.total_tokens == 0
+            && self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cost_usd.is_none()
+    }
+    pub fn display(&self) -> String {
+        let mut parts = Vec::new();
+        if self.input_tokens > 0 || self.output_tokens > 0 {
+            parts.push(format!(
+                "{} in / {} out",
+                self.input_tokens, self.output_tokens
+            ));
+        }
+        if self.total_tokens > 0 {
+            parts.push(format!("{} tokens", self.total_tokens));
+        }
+        if let Some(c) = self.cost_usd {
+            parts.push(format!("${c:.4}"));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn numbers_in(line: &str) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || bytes[i] == b','
+                    || bytes[i] == b'.'
+                    || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let raw = line[start..i].replace([',', '_'], "");
+            if let Ok(v) = raw.parse::<f64>() {
+                out.push((start, v));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parse token/cost usage lines from captured output (last values win).
+pub fn parse_usage(capture: &str) -> AgentUsage {
+    let mut u = AgentUsage::default();
+    let mut pending_usage = false;
+    for line in capture.lines() {
+        let low = line.to_ascii_lowercase();
+        if pending_usage {
+            let nums = numbers_in(&low);
+            if let Some((_, v)) = nums.into_iter().next() {
+                u.total_tokens = u.total_tokens.max(v as u64);
+                pending_usage = false;
+                continue;
+            } else if !low.trim().is_empty() {
+                pending_usage = false;
+            }
+        }
+        if let Some(pos) = low.find('$') {
+            if let Some((_, v)) = numbers_in(&low[pos..]).into_iter().next() {
+                if v < 10_000.0 {
+                    u.cost_usd = Some(v);
+                }
+            }
+        }
+        if !low.contains("token") && !low.contains("usage") && !low.contains("cost") {
+            continue;
+        }
+        let nums = numbers_in(&low);
+        if nums.is_empty() {
+            if low.contains("tokens used") || low.contains("usage") {
+                pending_usage = true;
+            }
+            continue;
+        }
+        // Also handle the "1.2k" style used by some CLIs.
+        let vals: Vec<f64> = nums.into_iter().map(|(_, v)| v).collect();
+        if low.contains("input") && low.contains("output") {
+            u.input_tokens = u.input_tokens.max(vals[0] as u64);
+            if vals.len() > 1 {
+                u.output_tokens = u.output_tokens.max(vals[1] as u64);
+            }
+        } else if low.contains("input") {
+            u.input_tokens = u.input_tokens.max(vals[0] as u64);
+        } else if low.contains("output") || low.contains("completion") {
+            u.output_tokens = u.output_tokens.max(vals[0] as u64);
+        } else {
+            let max = vals.iter().cloned().fold(0.0_f64, f64::max) as u64;
+            u.total_tokens = u.total_tokens.max(max);
+        }
+    }
+    if u.total_tokens == 0 && (u.input_tokens > 0 || u.output_tokens > 0) {
+        u.total_tokens = u.input_tokens + u.output_tokens;
+    }
+    u
+}
+
+/// One entry from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub bare: bool,
+    pub detached: bool,
+    /// True for a session created by the agent manager (`agent-*`).
+    pub agent_branch_like: bool,
+}
+
+pub fn parse_worktrees(porcelain: &str) -> Vec<Worktree> {
+    let mut out = Vec::new();
+    let mut cur: Option<Worktree> = None;
+    for line in porcelain.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if let Some(w) = cur.take() {
+                out.push(w);
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(w) = cur.take() {
+                out.push(w);
+            }
+            cur = Some(Worktree {
+                path: path.to_string(),
+                branch: None,
+                head: None,
+                bare: false,
+                detached: false,
+                agent_branch_like: false,
+            });
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            if let Some(w) = cur.as_mut() {
+                w.head = Some(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            if let Some(w) = cur.as_mut() {
+                let b = rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string();
+                w.agent_branch_like = b.starts_with("agent-");
+                w.branch = Some(b);
+            }
+        } else if line == "bare" {
+            if let Some(w) = cur.as_mut() {
+                w.bare = true;
+            }
+        } else if line == "detached" {
+            if let Some(w) = cur.as_mut() {
+                w.detached = true;
+            }
+        }
+    }
+    if let Some(w) = cur.take() {
+        out.push(w);
+    }
+    out
+}
+
+/// List git worktrees for `repo` on the SSH host.
+pub async fn list_worktrees(profile: &Profile, repo: &str) -> Result<Vec<Worktree>, String> {
+    if repo.trim().is_empty() {
+        return Err("repository path is required".into());
+    }
+    let cmd = format!(
+        "git -C {} worktree list --porcelain",
+        shell_quote(repo.trim())
+    );
+    let out = ssh::exec(profile, &cmd)
+        .await
+        .map_err(|e| format!("SSH exec failed: {e:#}"))?;
+    if out.exit_code.unwrap_or(255) != 0 {
+        return Err(format!("git worktree list failed: {}", out.stdout.trim()));
+    }
+    Ok(parse_worktrees(&out.stdout))
+}
+
+/// Remove a worktree on the SSH host (`git worktree remove [--force]`).
+/// Refuses to remove the main worktree (the first listed path).
+pub async fn remove_worktree(
+    profile: &Profile,
+    repo: &str,
+    path: &str,
+    force: bool,
+) -> Result<(), String> {
+    let all = list_worktrees(profile, repo).await?;
+    let Some(main) = all.first() else {
+        return Err("no worktrees found".into());
+    };
+    let norm = |p: &str| p.trim_end_matches('/').to_string();
+    if norm(&main.path) == norm(path) {
+        return Err("refusing to remove the main worktree".into());
+    }
+    if !all.iter().any(|w| norm(&w.path) == norm(path)) {
+        return Err(format!("{path} is not a registered worktree of {repo}"));
+    }
+    let mut cmd = format!(
+        "git -C {} worktree remove {}",
+        shell_quote(repo.trim()),
+        shell_quote(path.trim())
+    );
+    if force {
+        cmd.push_str(" --force");
+    }
+    let out = ssh::exec(profile, &cmd)
+        .await
+        .map_err(|e| format!("SSH exec failed: {e:#}"))?;
+    if out.exit_code.unwrap_or(255) != 0 {
+        return Err(format!("git worktree remove failed: {}", out.stdout.trim()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,7 +462,10 @@ mod tests {
         assert!(sanitize_label("-bad").is_none());
         assert!(sanitize_label("a b").is_none());
         assert!(sanitize_label("a..b").is_none());
-        assert_eq!(session_name(AgentKind::Claude, "fix1").unwrap(), "agent-claude-fix1");
+        assert_eq!(
+            session_name(AgentKind::Claude, "fix1").unwrap(),
+            "agent-claude-fix1"
+        );
         assert_eq!(
             worktree_path("/srv/app", "feat-x").unwrap(),
             "/srv/app-worktrees/feat-x"
@@ -237,8 +474,8 @@ mod tests {
 
     #[test]
     fn start_command_creates_worktree_and_tmux_session() {
-        let cmd = start_command(AgentKind::Claude, "fix1", Some("/srv/app"), Some("feat-1"))
-            .unwrap();
+        let cmd =
+            start_command(AgentKind::Claude, "fix1", Some("/srv/app"), Some("feat-1")).unwrap();
         assert!(cmd.contains("git -C"), "cmd: {cmd}");
         assert!(cmd.contains("worktree add"), "cmd: {cmd}");
         assert!(cmd.contains("/srv/app-worktrees/feat-1"), "cmd: {cmd}");
@@ -264,5 +501,26 @@ mod tests {
         );
         assert!(pending_approval(&old).is_none());
         assert!(pending_approval("just building...\n").is_none());
+    }
+    #[test]
+    fn parses_agent_usage_and_worktree_listing() {
+        let cap = "build done\nTotal tokens: 1,250 input, 340 output\nTotal cost: $0.0142\n";
+        let u = parse_usage(cap);
+        assert_eq!(u.input_tokens, 1250);
+        assert_eq!(u.output_tokens, 340);
+        assert_eq!(u.total_tokens, 1590);
+        assert!((u.cost_usd.unwrap() - 0.0142).abs() < 1e-9);
+        let codex = parse_usage("tokens used\n12,345\n");
+        assert_eq!(codex.total_tokens, 12345);
+        assert!(parse_usage("nothing here").is_empty());
+
+        let porcelain = "worktree /srv/app\nHEAD aaaa\nbranch refs/heads/main\n\nworktree /srv/app-worktrees/feat-1\nHEAD bbbb\nbranch refs/heads/agent-claude-feat-1\n\nworktree /srv/app-detached\nHEAD cccc\ndetached\n";
+        let wts = parse_worktrees(porcelain);
+        assert_eq!(wts.len(), 3);
+        assert_eq!(wts[0].branch.as_deref(), Some("main"));
+        assert!(!wts[0].agent_branch_like);
+        assert_eq!(wts[1].path, "/srv/app-worktrees/feat-1");
+        assert!(wts[1].agent_branch_like);
+        assert!(wts[2].detached);
     }
 }

@@ -159,23 +159,35 @@ pub fn encode_mouse_sgr(ev: &MouseEvent) -> Option<Vec<u8>> {
         // to avoid sending events an app didn't request.
         MouseEventKind::Drag(_) | MouseEventKind::Moved => return None,
     };
-    let b = b
-        + if ev.modifiers.contains(KeyModifiers::SHIFT) { 4 } else { 0 }
-        + if ev.modifiers.contains(KeyModifiers::ALT) { 8 } else { 0 }
-        + if ev.modifiers.contains(KeyModifiers::CONTROL) { 16 } else { 0 };
+    let b =
+        b + if ev.modifiers.contains(KeyModifiers::SHIFT) {
+            4
+        } else {
+            0
+        } + if ev.modifiers.contains(KeyModifiers::ALT) {
+            8
+        } else {
+            0
+        } + if ev.modifiers.contains(KeyModifiers::CONTROL) {
+            16
+        } else {
+            0
+        };
 
     let x = ev.column.saturating_add(1);
     let y = ev.row.saturating_add(1);
-    let terminator = if matches!(ev.kind, MouseEventKind::Up(_)) { 'm' } else { 'M' };
+    let terminator = if matches!(ev.kind, MouseEventKind::Up(_)) {
+        'm'
+    } else {
+        'M'
+    };
     Some(format!("\x1b[<{b};{x};{y}{terminator}").into_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{
-        KeyEventKind, KeyEventState, MouseButton, MouseEventKind,
-    };
+    use crossterm::event::{KeyEventKind, KeyEventState, MouseButton, MouseEventKind};
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent {

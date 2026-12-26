@@ -24,6 +24,13 @@ pub enum TunnelKind {
         remote_host: String,
         remote_port: u16,
     },
+    /// `ssh -R bind_host:bind_port:local_host:local_port` — remote forwarding:
+    /// connections accepted on the SSH server at `bind_host:bind_port` are
+    /// forwarded back to `local_host:local_port` on this machine.
+    Remote {
+        target_host: String,
+        target_port: u16,
+    },
     /// `ssh -D listen` — SOCKS5 proxy on the local port.
     Dynamic,
 }
@@ -55,17 +62,30 @@ impl TunnelConfig {
         if self.listen_host.trim().is_empty() {
             return Err("listen host is required".into());
         }
-        if let TunnelKind::Local {
-            remote_host,
-            remote_port,
-        } = &self.kind
-        {
-            if remote_host.trim().is_empty() {
-                return Err("remote host is required".into());
+        match &self.kind {
+            TunnelKind::Local {
+                remote_host,
+                remote_port,
+            } => {
+                if remote_host.trim().is_empty() {
+                    return Err("remote host is required".into());
+                }
+                if *remote_port == 0 {
+                    return Err("remote port must be 1-65535".into());
+                }
             }
-            if *remote_port == 0 {
-                return Err("remote port must be 1-65535".into());
+            TunnelKind::Remote {
+                target_host,
+                target_port,
+            } => {
+                if target_host.trim().is_empty() {
+                    return Err("local target host is required".into());
+                }
+                if *target_port == 0 {
+                    return Err("local target port must be 1-65535".into());
+                }
             }
+            TunnelKind::Dynamic => {}
         }
         Ok(())
     }
@@ -79,6 +99,13 @@ impl TunnelConfig {
                 "{}:{} → {}:{} ({})",
                 self.listen_host, self.listen_port, remote_host, remote_port, self.profile
             ),
+            TunnelKind::Remote {
+                target_host,
+                target_port,
+            } => format!(
+                "remote {}:{} ↔ local {}:{} ({})",
+                self.listen_host, self.listen_port, target_host, target_port, self.profile
+            ),
             TunnelKind::Dynamic => format!(
                 "SOCKS5 {}:{} ({})",
                 self.listen_host, self.listen_port, self.profile
@@ -89,10 +116,7 @@ impl TunnelConfig {
 
 /// Start a tunnel on the current tokio runtime. Returns a stop sender; drop
 /// it or send `()` to close the listener and SSH connection.
-pub fn start(
-    cfg: TunnelConfig,
-    profile: Profile,
-) -> Result<oneshot::Sender<()>, String> {
+pub fn start(cfg: TunnelConfig, profile: Profile) -> Result<oneshot::Sender<()>, String> {
     cfg.validate()?;
     if profile.local {
         return Err("tunnels require an SSH profile".into());
@@ -113,6 +137,13 @@ pub fn start(
 }
 
 async fn run_tunnel(cfg: &TunnelConfig, profile: &Profile) -> Result<()> {
+    if let TunnelKind::Remote {
+        target_host,
+        target_port,
+    } = &cfg.kind
+    {
+        return run_remote_tunnel(cfg, profile, target_host, *target_port).await;
+    }
     let handle = Arc::new(
         ssh::connect_client(profile)
             .await
@@ -141,10 +172,9 @@ async fn run_tunnel(cfg: &TunnelConfig, profile: &Profile) -> Result<()> {
                 TunnelKind::Local {
                     remote_host,
                     remote_port,
-                } => {
-                    forward_local(tcp, &handle, &remote_host, remote_port.into(), &peer).await
-                }
+                } => forward_local(tcp, &handle, &remote_host, remote_port.into(), &peer).await,
                 TunnelKind::Dynamic => socks5_session(tcp, &handle, &peer).await,
+                TunnelKind::Remote { .. } => unreachable!("remote tunnels use run_remote_tunnel"),
             };
             if let Err(e) = result {
                 eprintln!("[deckterm] tunnel connection from {peer} ended: {e:#}");
@@ -171,6 +201,61 @@ async fn forward_local(
         .with_context(|| format!("opening direct-tcpip {remote_host}:{remote_port}"))?;
     let mut stream = channel.into_stream();
     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+    Ok(())
+}
+
+/// Remote forwarding (`ssh -R`): ask the SSH server to bind a port, then for
+/// every forwarded connection delivered over SSH connect to the local target
+/// and splice the two streams.
+async fn run_remote_tunnel(
+    cfg: &TunnelConfig,
+    profile: &Profile,
+    target_host: &str,
+    target_port: u16,
+) -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = Arc::new(
+        ssh::connect_client_with_forward(profile, tx)
+            .await
+            .context("opening SSH connection for reverse tunnel")?,
+    );
+    let bound = handle
+        .tcpip_forward(cfg.listen_host.clone(), cfg.listen_port as u32)
+        .await
+        .with_context(|| {
+            format!(
+                "requesting remote forward {}:{}",
+                cfg.listen_host, cfg.listen_port
+            )
+        })?;
+    let bound_port = if bound == 0 {
+        cfg.listen_port as u32
+    } else {
+        bound
+    };
+    eprintln!(
+        "[deckterm] tunnel '{}' remote forward listening on {}:{} -> {}:{}",
+        cfg.name, cfg.listen_host, bound_port, target_host, target_port
+    );
+    while let Some(channel) = rx.recv().await {
+        let target_host = target_host.to_string();
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            match TcpStream::connect((target_host.as_str(), target_port)).await {
+                Ok(mut tcp) => {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[deckterm] remote tunnel cannot reach local {target_host}:{target_port}: {e}"
+                    );
+                }
+            }
+        });
+    }
+    let _ = handle
+        .cancel_tcpip_forward(cfg.listen_host.clone(), bound_port)
+        .await;
     Ok(())
 }
 
@@ -249,20 +334,27 @@ async fn socks5_session(
         }
     };
     let channel = match handle
-        .channel_open_direct_tcpip(host.clone(), port as u32, peer.ip().to_string(), peer.port() as u32)
+        .channel_open_direct_tcpip(
+            host.clone(),
+            port as u32,
+            peer.ip().to_string(),
+            peer.port() as u32,
+        )
         .await
     {
         Ok(c) => c,
         Err(e) => {
-            let _ = tcp
-                .write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0])
-                .await; // host unreachable
+            let _ = tcp.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await; // host unreachable
             anyhow::bail!("opening {host}:{port} over SOCKS failed: {e}");
         }
     };
     tcp.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
     let mut stream = channel.into_stream();
-    let _ = tokio::time::timeout(Duration::from_secs(3600), tokio::io::copy_bidirectional(&mut tcp, &mut stream)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3600),
+        tokio::io::copy_bidirectional(&mut tcp, &mut stream),
+    )
+    .await;
     Ok(())
 }
 

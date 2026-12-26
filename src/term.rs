@@ -110,7 +110,9 @@ pub fn draw_screen(buf: &mut Buffer, area: Rect, screen: &Screen) {
 
             let sym = cell.contents();
             let sym = if sym.is_empty() { " " } else { sym };
-            buf[(area.x + x, area.y + y)].set_symbol(sym).set_style(style);
+            buf[(area.x + x, area.y + y)]
+                .set_symbol(sym)
+                .set_style(style);
         }
     }
 }

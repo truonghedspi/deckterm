@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -254,7 +254,11 @@ pub fn clean_for_speech(text: &str, mode: ReadingMode) -> String {
             }
         }
     };
-    let max_chars = if mode == ReadingMode::Summary { 360 } else { 1500 };
+    let max_chars = if mode == ReadingMode::Summary {
+        360
+    } else {
+        1500
+    };
     let mut joined = String::new();
     for line in &selected {
         if !joined.is_empty() {
@@ -864,7 +868,10 @@ All 24 tests passed.\n\
 Implementation completed successfully.\n";
         let speech = clean_for_speech(output, ReadingMode::Summary);
         assert!(speech.contains("All 24 tests passed"), "{speech}");
-        assert!(speech.contains("Implementation completed successfully"), "{speech}");
+        assert!(
+            speech.contains("Implementation completed successfully"),
+            "{speech}"
+        );
         assert!(!speech.contains("repository structure"), "{speech}");
         assert!(speech.chars().count() <= 361, "summary too long: {speech}");
     }
@@ -878,7 +885,8 @@ Implementation completed successfully.\n";
     fn new_screen_lines_are_said_once() {
         let mut seen = HashSet::new();
         prime_seen("Windows PowerShell\nPS C:\\Users\\Loren>", &mut seen);
-        let screen = "Windows PowerShell\nPS C:\\Users\\Loren>\nImplementation completed successfully.";
+        let screen =
+            "Windows PowerShell\nPS C:\\Users\\Loren>\nImplementation completed successfully.";
         let speech = speakable_new_output(screen, &mut seen, ReadingMode::Summary).unwrap();
         assert_eq!(speech, "Implementation completed successfully.");
         // Same screen again: nothing new.
@@ -901,7 +909,9 @@ Implementation completed successfully.\n";
         assert!(needs_confirmation("sudo rm important.txt"));
         assert!(!needs_confirmation("ls -la"));
         assert!(!needs_confirmation("git status"));
-        assert!(!needs_confirmation("Review the latest changes and run unit tests"));
+        assert!(!needs_confirmation(
+            "Review the latest changes and run unit tests"
+        ));
     }
 
     #[test]
@@ -910,7 +920,10 @@ Implementation completed successfully.\n";
         let msg = friendly_stt_error(raw);
         assert!(msg.contains("No microphone detected"), "got: {msg}");
         assert!(msg.contains("Windows Settings"), "got: {msg}");
-        assert_eq!(friendly_stt_error("Something else broke"), "Something else broke");
+        assert_eq!(
+            friendly_stt_error("Something else broke"),
+            "Something else broke"
+        );
         assert!(!friendly_stt_error("").is_empty());
     }
 
@@ -920,10 +933,7 @@ Implementation completed successfully.\n";
     #[test]
     #[cfg(windows)]
     fn wav_dictation_pipeline_e2e() {
-        let wav = std::env::temp_dir().join(format!(
-            "deckterm-stt-e2e-{}.wav",
-            std::process::id()
-        ));
+        let wav = std::env::temp_dir().join(format!("deckterm-stt-e2e-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&wav);
         synthesize_to_wav(
             "hello world this is a test of the speech recognition system",
@@ -939,7 +949,10 @@ Implementation completed successfully.\n";
         let mut ended = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         while !ended && std::time::Instant::now() < deadline {
-            match session.rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            match session
+                .rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+            {
                 Ok(SttEvent::Ready) => ready = true,
                 Ok(SttEvent::Transcript(t)) => transcripts.push(t),
                 Ok(SttEvent::Error(e)) => panic!("dictation failed: {e}"),
@@ -961,10 +974,8 @@ Implementation completed successfully.\n";
 
     #[test]
     fn sapi_renders_wav() {
-        let path = std::env::temp_dir().join(format!(
-            "deckterm-voice-test-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("deckterm-voice-test-{}.wav", std::process::id()));
         let _ = std::fs::remove_file(&path);
         synthesize_to_wav("TermFlow voice check.", &path, "", 0).unwrap();
         let meta = std::fs::metadata(&path).unwrap();

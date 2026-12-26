@@ -171,7 +171,10 @@ mod tests {
 
     #[test]
     fn validates_session_names_and_builds_commands() {
-        assert_eq!(sanitize_name("  my-app_1.2 ").as_deref(), Some("my-app_1.2"));
+        assert_eq!(
+            sanitize_name("  my-app_1.2 ").as_deref(),
+            Some("my-app_1.2")
+        );
         assert!(sanitize_name("bad name; rm -rf /").is_none());
         assert!(sanitize_name("").is_none());
         assert_eq!(

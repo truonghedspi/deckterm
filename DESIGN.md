@@ -188,46 +188,74 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   the E2E unit test synthesizes speech with SAPI TTS and asserts the dictation
   engine returns the words.
 
+## Additional features (latest iteration)
+
+- **SSH config + ProxyJump** (`src/ssh_config.rs`, `ssh.rs`): parses OpenSSH
+  `~/.ssh/config` (`Host`, `HostName`, `User`, `Port`, `IdentityFile`,
+  `ProxyJump`, wildcard defaults); palette action imports concrete hosts as
+  profiles; outgoing connections open a `direct-tcpip` channel through the
+  bastion and run the SSH handshake via `client::connect_stream`. Nested jumps
+  are bounded; `TunnelHandle` keeps the bastion alive and aborts the guard on
+  drop. E2E: `tests/remote_tools_e2e.rs` connects through a fake bastion to a
+  second SSH server.
+- **Remote forwarding** (`tunnel.rs`): `TunnelKind::Remote` requests
+  `tcpip_forward` and splices server-opened `forwarded-tcpip` channels to a
+  local target; `TunnelClient` delivers accepted channels through an mpsc
+  sender. Verified E2E.
+- **MCP transports** (`mcp.rs`): `stdio`, Streamable HTTP (`http`, JSON or SSE
+  responses, `Mcp-Session-Id`), and legacy HTTP+SSE (`sse`, endpoint event +
+  persistent event stream); tools and resources; HTTP/SSE E2E against a raw
+  TCP mock server.
+- **AI** (`ai.rs`, `rag.rs`, `gui.rs`): SSE streaming deltas, multi-round
+  OpenAI tool calling where every configured MCP server contributes tools
+  (`<server>_<tool>`), accumulated token usage, `<config>.ai.json` history,
+  offline project RAG snippets (TF/keyword chunks under the project root).
+- **Agents** (`agent.rs`, `gui.rs`): token/cost parser and worktree list/remove
+  manager; usage is shown per agent session and worktrees can be removed from
+  the dialog.
+- **Approvals/Monitoring**: Approval Center persists pending + history in
+  `<config>.approvals.json` and beeps on new requests; monitor keeps 60 samples
+  for a sparkline and beeps on newly crossed thresholds.
+- **SFTP**: recursive directory upload/download and rename UI/commands.
+- **Settings/Editor**: per-profile environment variables, MCP `transport`
+  (`stdio`/`http`/`sse`), `url`, and server env list.
+- **Mux**: shared-token authentication (`Auth` first message, constant-time
+  compare) backed by `DECKTERM_MUX_TOKEN` or generated token file; existing
+  replay behavior retained.
+- **Terminal/UX**: search jump + visible match highlight; tab drag reorder;
+  session log export; light theme for custom-painted surfaces; CJK wide-glyph
+  scaling; DEC keypad mode tracked (`ESC =`/`ESC >`).
+- **Cross-platform secrets**: Unix AES-256-GCM (`file:` prefix) using a mode
+  0600 per-user key file; Windows DPAPI unchanged.
+
 ## Known limitations / roadmap
 
-- **Windows-first:** local PTYs use ConPTY, voice uses SAPI / System.Speech,
-  and credential at-rest encryption uses DPAPI. Linux/macOS builds and
-  non-Windows keyring/voice paths are not wired or tested.
-- **Tunnels:** local (`-L`) and dynamic SOCKS5 (`-D`) forwarding are
-  implemented; remote `-R` (server-to-client) forwarding is not.
-- **AI/agents:** the AI client speaks OpenAI-compatible chat completions; MCP
-  supports stdio servers (no HTTP/SSE MCP transport). Agent adapters run the
-  configured `claude`/`codex` binaries in tmux and infer pending approvals from
-  captured output; token/cost accounting and protocol-level agent hooks are not
-  implemented.
-- **EC2/SSM:** inventory shells out to the AWS CLI and SSM sessions require the
-  AWS CLI + `session-manager-plugin`; no built-in SigV4 client or SSO flow.
-- **Light theme:** egui dialogs/menus/widgets switch to the light palette; the
-  custom-painted sidebar/terminal workspace surfaces keep their dark palette.
-- **Fonts/CJK:** double-width glyphs render and continuation cells are skipped,
-  but exact CJK cell-width alignment can still drift by small margins depending
-  on the fallback font; application-keypad mode is not tracked.
-- **Testing:** E2E covers SFTP, local+SOCKS tunnels, monitoring, agent
-  worktree/tmux/approval flow, remote tmux, SSH echo, mux replay and local
-  shells over real SSH/PTY connections. The Docker-based EC2 stand-in test
-  (`scripts/e2e-docker.sh`) is prepared but requires Docker (not installed on
-  this machine). Voice STT is tested with synthesized WAV speech; a physical
-  microphone path was not available.
-- **Docker EC2 stand-in:** `tests/tmux_e2e_docker.rs` is `#[ignore]` by
-  default and run by `scripts/e2e-docker.sh`.
-
-- Local PTY (Windows ConPTY) sessions (`--local` / `local = true`); round-trip
-  is covered by an integration test (`tests/local_session.rs`).
-- Double-width glyphs (CJK) render; the cell to their right is not drawn, so
-  spacing can be off by one in CJK-heavy output. Vietnamese/ASCII are exact.
-- The mux daemon currently spawns local ConPTY sessions on attach; reattaching
-  shows the live screen (scrollback is per-attachment).
-- The mux daemon's local shells (leader `c`/split while attached) always use
-  the platform default (cmd.exe); `--shell` configures direct sessions only.
-- SSH is verified end-to-end by `tests/ssh_echo.rs`: a local russh server
-  exercises key exchange, host-key TOFU, password auth, PTY + shell, and byte
-  echo — the same client path used against a real EC2 host.
-- Host certificates are accepted with a fingerprint (not pinned to a
-  `@cert-authority`); plain host keys are fully pinned.
-- Application-keypad mode is not tracked (crossterm does not report numeric
-  keypad distinctly on Windows).
+- **Windows-first:** local PTYs use ConPTY and voice uses SAPI/System.Speech;
+  Unix secret encryption compiles behind `cfg(not(windows))` but Unix/macOS
+  builds and voice backends are not exercised in this environment.
+- **Tunnels:** local `-L`, dynamic `-D`, and remote `-R` are implemented; no
+  X11 forwarding.
+- **AI/agents:** OpenAI-compatible only; agent protocol hooks / token streaming
+  from Claude/Codex are not integrated (approval detection and usage parsing
+  are output-based); no automatic remote agent-daemon provisioning.
+- **EC2/SSM:** built-in SigV4 inventory + cached SSO role credential exchange;
+  no interactive SSO device-login UI; SSM terminal sessions still require AWS
+  CLI + `session-manager-plugin` (no native SSM WebSocket protocol).
+- **SFTP:** no percentage progress bar or chmod/symlink creation; symlink
+  download follows regular files.
+- **Monitoring/approvals:** monitor history is in-memory; approval cue is a
+  beep rather than an OS toast; MCP OAuth/prompts and HTTP server pushes are
+  not implemented.
+- **Mux daemon:** scrollback is retained across attach/detach in memory, not
+  across daemon restart; daemon-owned local shells default unless
+  `--daemon --shell` is given; auth token is a shared secret (no TLS).
+- **Keypad:** DEC application-keypad mode is tracked, but egui maps numpad and
+  top-row digits to the same `Key`, so alternate keypad encodings are not sent.
+- **Fonts/CJK:** wide glyphs are scaled to two cells, but exact pixel alignment
+  still depends on fallback font metrics.
+- **Testing:** unit + integration suites cover the above including ProxyJump,
+  remote `-R`, HTTP/SSE MCP, AI tool calling, RAG, agent usage/worktrees,
+  recursive SFTP, mux auth, and GUI headless rendering. The Docker EC2 stand-in
+  (`tests/tmux_e2e_docker.rs`, `scripts/e2e-docker.sh`) is prepared but Docker
+  is unavailable on this machine; a physical microphone and live AWS account
+  were not available (WAV dictation and mock AWS endpoints are tested).

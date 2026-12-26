@@ -13,6 +13,11 @@ use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn mux_daemon_roundtrip() {
+    // Unique mux auth token for this test process.
+    unsafe {
+        std::env::set_var("DECKTERM_MUX_TOKEN", "test-token-mux");
+    }
+
     // Grab a likely-free port.
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -24,6 +29,56 @@ async fn mux_daemon_roundtrip() {
         let _ = mux::run_daemon(addr).await;
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Unauthenticated commands are rejected by the daemon.
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let line = serde_json::to_string(&mux::ClientMsg::List).unwrap();
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let reply = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .expect("daemon must answer unauthenticated client")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            reply.contains("auth required") || reply.is_empty(),
+            "unexpected unauth reply: {reply}"
+        );
+        assert!(
+            !reply.contains("\"t\":\"session\""),
+            "unauth leaked session: {reply}"
+        );
+    }
+    // Wrong token is rejected too.
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let line = serde_json::to_string(&mux::ClientMsg::Auth {
+            token: "wrong".into(),
+        })
+        .unwrap();
+        write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let reply = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .expect("daemon must answer bad auth")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            reply.contains("auth failed") || reply.is_empty(),
+            "unexpected auth reply: {reply}"
+        );
+    }
 
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (resize_tx, resize_rx) = mpsc::unbounded_channel();

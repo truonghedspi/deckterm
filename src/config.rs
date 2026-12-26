@@ -168,8 +168,7 @@ impl Config {
         for p in &mut self.profiles {
             p.password = secrets::encrypt_opt(p.password.as_deref())?;
         }
-        self.settings.ai.api_key =
-            secrets::encrypt_opt(self.settings.ai.api_key.as_deref())?;
+        self.settings.ai.api_key = secrets::encrypt_opt(self.settings.ai.api_key.as_deref())?;
         Ok(())
     }
 }
@@ -215,11 +214,11 @@ mod tests {
             assert!(raw.contains("dpapi:"));
         }
         let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.profiles[0].password.as_deref(), Some("p@ssw0rd!"));
         assert_eq!(
-            loaded.profiles[0].password.as_deref(),
-            Some("p@ssw0rd!")
+            loaded.profiles[0].env.get("FOO").map(String::as_str),
+            Some("bar")
         );
-        assert_eq!(loaded.profiles[0].env.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(
             loaded.settings.ai.api_key.as_deref(),
             Some("sk-test-secret")

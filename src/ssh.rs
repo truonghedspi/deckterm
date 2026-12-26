@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use russh::client;
 use russh::keys::PrivateKeyWithHashAlg;
 use russh::{ChannelMsg, Disconnect};
@@ -57,9 +57,7 @@ fn verify_host_key(
                 Ok(true) => HostKeyOutcome::Accepted,
                 Ok(false) => {
                     // First sighting: record it and accept.
-                    match russh::keys::known_hosts::learn_known_hosts_path(
-                        host, port, key, &path,
-                    ) {
+                    match russh::keys::known_hosts::learn_known_hosts_path(host, port, key, &path) {
                         Ok(()) => HostKeyOutcome::New {
                             fingerprint: fp.to_string(),
                         },
@@ -68,14 +66,10 @@ fn verify_host_key(
                         )),
                     }
                 }
-                Err(russh::keys::Error::KeyChanged { .. }) => {
-                    HostKeyOutcome::Refused(format!(
-                        "HOST KEY CHANGED for {host}:{port} (SHA256:{fp}) — possible MITM; refusing"
-                    ))
-                }
-                Err(e) => HostKeyOutcome::Refused(format!(
-                    "host key check failed ({e}); refusing"
+                Err(russh::keys::Error::KeyChanged { .. }) => HostKeyOutcome::Refused(format!(
+                    "HOST KEY CHANGED for {host}:{port} (SHA256:{fp}) — possible MITM; refusing"
                 )),
+                Err(e) => HostKeyOutcome::Refused(format!("host key check failed ({e}); refusing")),
             }
         }
     }
@@ -142,10 +136,7 @@ fn known_host_field_matches(field: &str, host: &str, port: u16) -> bool {
             if host_pattern_matches(pat, &bracketed) {
                 return true;
             }
-            pat.trim_start_matches('[')
-                .split(']')
-                .next()
-                .unwrap_or(pat)
+            pat.trim_start_matches('[').split(']').next().unwrap_or(pat)
         } else {
             pat
         };
@@ -167,8 +158,12 @@ fn cert_authorities_in(
         };
         let mut parts = rest.split_whitespace();
         let Some(hosts) = parts.next() else { continue };
-        let Some(_key_type) = parts.next() else { continue };
-        let Some(key_b64) = parts.next() else { continue };
+        let Some(_key_type) = parts.next() else {
+            continue;
+        };
+        let Some(key_b64) = parts.next() else {
+            continue;
+        };
         if !known_host_field_matches(hosts, host, port) {
             continue;
         }
@@ -201,7 +196,9 @@ fn validate_host_certificate(
         return Err("certificate is not valid for this hostname".into());
     }
     if cas.is_empty() {
-        return Err(format!("no @cert-authority pinned for {host} in known_hosts"));
+        return Err(format!(
+            "no @cert-authority pinned for {host} in known_hosts"
+        ));
     }
     cert.validate(cas.iter())
         .map_err(|_| "certificate signature/validity/CA check failed".to_string())
@@ -222,6 +219,8 @@ fn verify_host_certificate(
 pub struct TunnelClient {
     host: String,
     port: u16,
+    /// Reverse-forward (`-R`) channels opened by the server are delivered here.
+    forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
 }
 
 impl client::Handler for TunnelClient {
@@ -235,6 +234,23 @@ impl client::Handler for TunnelClient {
             verify_host_key(&self.host, self.port, key),
             HostKeyOutcome::Refused(_)
         ))
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _connected_address: &str,
+        _connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        if let Some(tx) = &self.forwarded_tx {
+            let _ = tx.send(channel);
+        }
+        Ok(())
     }
 }
 
@@ -257,7 +273,11 @@ async fn authenticate<H: client::Handler>(
             .await?
     };
     if !auth.success() {
-        bail!("authentication failed for {}@{}", profile.user, profile.host);
+        bail!(
+            "authentication failed for {}@{}",
+            profile.user,
+            profile.host
+        );
     }
     Ok(())
 }
@@ -299,10 +319,58 @@ pub async fn exec(profile: &Profile, command: &str) -> Result<ExecOutput> {
 }
 
 /// Handle to an authenticated one-shot SSH connection (SFTP, tunnels, exec).
-pub type TunnelHandle = client::Handle<TunnelClient>;
+/// Keeps any ProxyJump bastion connection alive while this handle exists and
+/// aborts that guard task on drop.
+pub struct TunnelHandle {
+    inner: client::Handle<TunnelClient>,
+    jump_guard: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::ops::Deref for TunnelHandle {
+    type Target = client::Handle<TunnelClient>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for TunnelHandle {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+impl Drop for TunnelHandle {
+    fn drop(&mut self) {
+        if let Some(g) = self.jump_guard.take() {
+            g.abort();
+        }
+    }
+}
 
 /// Connect and authenticate; used by remote file transfer and port tunnels.
 pub async fn connect_client(profile: &Profile) -> Result<TunnelHandle> {
+    connect_client_inner(profile, None).await
+}
+
+/// Like [`connect_client`], but remote `-R` channels accepted via
+/// `tcpip_forward` are delivered through `forwarded_tx`.
+pub async fn connect_client_with_forward(
+    profile: &Profile,
+    forwarded_tx: mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>,
+) -> Result<TunnelHandle> {
+    connect_client_inner(profile, Some(forwarded_tx)).await
+}
+
+async fn connect_client_inner(
+    profile: &Profile,
+    forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
+) -> Result<TunnelHandle> {
+    connect_client_depth(profile, forwarded_tx, 0).await
+}
+
+async fn connect_client_depth(
+    profile: &Profile,
+    forwarded_tx: Option<mpsc::UnboundedSender<russh::Channel<russh::client::Msg>>>,
+    depth: usize,
+) -> Result<TunnelHandle> {
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         ..Default::default()
@@ -310,12 +378,78 @@ pub async fn connect_client(profile: &Profile) -> Result<TunnelHandle> {
     let handler = TunnelClient {
         host: profile.host.clone(),
         port: profile.port,
+        forwarded_tx,
     };
-    let mut session = client::connect(config, (profile.host.as_str(), profile.port), handler)
-        .await
-        .with_context(|| format!("connecting to {}:{}", profile.host, profile.port))?;
+    let (mut session, jump_guard) = match proxy_jump_stream(profile, depth).await? {
+        Some((stream, guard)) => (
+            client::connect_stream(config, stream, handler)
+                .await
+                .with_context(|| {
+                    format!(
+                        "connecting to {}:{} via ProxyJump",
+                        profile.host, profile.port
+                    )
+                })?,
+            Some(guard),
+        ),
+        None => (
+            client::connect(config, (profile.host.as_str(), profile.port), handler)
+                .await
+                .with_context(|| format!("connecting to {}:{}", profile.host, profile.port))?,
+            None,
+        ),
+    };
     authenticate(&mut session, profile).await?;
-    Ok(session)
+    Ok(TunnelHandle {
+        inner: session,
+        jump_guard,
+    })
+}
+
+/// Open a TCP channel through the configured ProxyJump bastion, returning an
+/// SSH stream carrying the final connection. A background task keeps the
+/// bastion connection alive while the stream exists.
+async fn proxy_jump_stream(
+    profile: &Profile,
+    depth: usize,
+) -> Result<
+    Option<(
+        russh::ChannelStream<russh::client::Msg>,
+        tokio::task::JoinHandle<()>,
+    )>,
+> {
+    if depth >= 4 {
+        bail!("ProxyJump chain too deep (max 4 hops)");
+    }
+    let Some(jump) = crate::ssh_config::proxy_jump_for(profile) else {
+        return Ok(None);
+    };
+    if jump.host == profile.host && jump.port == profile.port {
+        bail!("ProxyJump cycle: {} points to itself", profile.host);
+    }
+    let jump_conn = Arc::new(Box::pin(connect_client_depth(&jump, None, depth + 1)).await?);
+    let channel = jump_conn
+        .channel_open_direct_tcpip(
+            profile.host.clone(),
+            profile.port as u32,
+            "127.0.0.1".to_string(),
+            0,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "opening {}:{} through ProxyJump {}@{}",
+                profile.host, profile.port, jump.user, jump.host
+            )
+        })?;
+    // Keep the bastion handle alive; the stream closes when the final
+    // connection ends and the process/tunnel teardown drops everything.
+    let guard = jump_conn.clone();
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+    });
+    Ok(Some((channel.into_stream(), task)))
 }
 
 /// known_hosts location. `DECKTERM_KNOWN_HOSTS` overrides it (used by tests
@@ -383,13 +517,25 @@ async fn run_inner(
         id,
         out_tx: out_tx.clone(),
     };
-    let mut session = client::connect(
-        config,
-        (profile.host.as_str(), profile.port),
-        handler,
-    )
-    .await
-    .with_context(|| format!("connecting to {}:{}", profile.host, profile.port))?;
+    let (_jump_guard, mut session) = match proxy_jump_stream(&profile, 0).await? {
+        Some((stream, guard)) => (
+            Some(guard),
+            client::connect_stream(config, stream, handler)
+                .await
+                .with_context(|| {
+                    format!(
+                        "connecting to {}:{} via ProxyJump",
+                        profile.host, profile.port
+                    )
+                })?,
+        ),
+        None => (
+            None,
+            client::connect(config, (profile.host.as_str(), profile.port), handler)
+                .await
+                .with_context(|| format!("connecting to {}:{}", profile.host, profile.port))?,
+        ),
+    };
 
     let _ = out_tx.send((id, SessionMsg::Status("authenticating".into())));
     authenticate(&mut session, &profile).await?;
@@ -466,18 +612,34 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::keys::ssh_key::certificate::{Builder, CertType};
     use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn known_hosts_patterns_and_wildcards() {
         assert!(known_host_field_matches("host.example", "host.example", 22));
-        assert!(known_host_field_matches("*.example,other", "web.example", 22));
+        assert!(known_host_field_matches(
+            "*.example,other",
+            "web.example",
+            22
+        ));
         assert!(known_host_field_matches("host.exampl?", "host.example", 22));
-        assert!(!known_host_field_matches("*.prod.example", "host.example", 22));
-        assert!(known_host_field_matches("[host.example]:2222", "host.example", 2222));
-        assert!(!known_host_field_matches("host.example", "other.example", 22));
+        assert!(!known_host_field_matches(
+            "*.prod.example",
+            "host.example",
+            22
+        ));
+        assert!(known_host_field_matches(
+            "[host.example]:2222",
+            "host.example",
+            2222
+        ));
+        assert!(!known_host_field_matches(
+            "host.example",
+            "other.example",
+            22
+        ));
     }
 
     #[test]
@@ -502,11 +664,16 @@ mod tests {
         b.valid_principal("host.example").unwrap();
         let cert = b.sign(&ca).unwrap();
 
-        let ca_line = format!("ssh-ed25519 {}", ca.public_key().to_openssh().unwrap().split_whitespace().nth(1).unwrap());
-        let known = format!(
-            "@cert-authority *.example {}\n",
-            ca_line
+        let ca_line = format!(
+            "ssh-ed25519 {}",
+            ca.public_key()
+                .to_openssh()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
         );
+        let known = format!("@cert-authority *.example {}\n", ca_line);
         let cas = cert_authorities_in(&known, "host.example", 22);
         assert_eq!(cas.len(), 1);
         assert!(validate_host_certificate("host.example", &cert, &cas).is_ok());
@@ -515,8 +682,11 @@ mod tests {
         // CA not pinned is rejected.
         assert!(validate_host_certificate("host.example", &cert, &[]).is_err());
         // A different CA fingerprint is rejected.
-        let other_ca = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
-        let other_fp = other_ca.public_key().fingerprint(russh::keys::HashAlg::Sha256);
+        let other_ca =
+            PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let other_fp = other_ca
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256);
         assert!(validate_host_certificate("host.example", &cert, &[other_fp]).is_err());
         // A user certificate is not accepted as a host certificate.
         let mut ub = Builder::new_with_random_nonce(

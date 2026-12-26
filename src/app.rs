@@ -18,7 +18,7 @@ use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::config::{Config, Profile};
 use crate::key::{self, TermModes};
-use crate::layout::{layout_rects, remove_leaf, replace_leaf, split_leaf, swap_leaf, Layout};
+use crate::layout::{Layout, layout_rects, remove_leaf, replace_leaf, split_leaf, swap_leaf};
 use crate::ssh;
 use crate::term;
 use crate::view;
@@ -326,7 +326,9 @@ impl App {
             sessions.push(Self::make_session(spec, &out_tx, mux_addr.as_deref()));
         }
         let next_id = sessions.iter().map(|s| s.id).max().map_or(0, |m| m + 1);
-        let layout = sessions.first().map_or(Layout::leaf(0), |s| Layout::leaf(s.id));
+        let layout = sessions
+            .first()
+            .map_or(Layout::leaf(0), |s| Layout::leaf(s.id));
         let focus = sessions.first().map_or(0, |s| s.id);
 
         Self {
@@ -506,7 +508,10 @@ impl App {
     }
 
     fn focus_idx(&self) -> usize {
-        self.sessions.iter().position(|s| s.id == self.focus).unwrap_or(0)
+        self.sessions
+            .iter()
+            .position(|s| s.id == self.focus)
+            .unwrap_or(0)
     }
 
     fn session_by_id(&self, id: usize) -> Option<&Session> {
@@ -754,11 +759,7 @@ impl App {
             };
             let n = s.matches.len();
             let current = if s.current == usize::MAX {
-                if step >= 0 {
-                    0
-                } else {
-                    n - 1
-                }
+                if step >= 0 { 0 } else { n - 1 }
             } else {
                 (s.current as isize + step).rem_euclid(n as isize) as usize
             };
@@ -774,7 +775,8 @@ impl App {
         let h = rows.get() as usize;
         let total = session.parser.screen().scrollback_len();
         let above = h / 3;
-        let off = (total as isize - line as isize + above as isize).clamp(0, total as isize) as usize;
+        let off =
+            (total as isize - line as isize + above as isize).clamp(0, total as isize) as usize;
         session.scroll = off;
     }
 
@@ -1074,11 +1076,7 @@ impl App {
             return;
         };
         // Already open and running: just focus it.
-        if let Some(s) = self
-            .sessions
-            .iter()
-            .find(|s| s.name == p.name && !s.closed)
-        {
+        if let Some(s) = self.sessions.iter().find(|s| s.name == p.name && !s.closed) {
             let id = s.id;
             self.switch_focus(id);
             return;
@@ -1245,12 +1243,7 @@ impl App {
         let area = f.area();
         let pane_h = area.height.saturating_sub(1);
         let sbw = self.sidebar_width(area);
-        let term_area = Rect::new(
-            area.x + sbw,
-            area.y,
-            area.width.saturating_sub(sbw),
-            pane_h,
-        );
+        let term_area = Rect::new(area.x + sbw, area.y, area.width.saturating_sub(sbw), pane_h);
         if self.last_area != Some(term_area) {
             self.apply_resize(term_area);
             self.last_area = Some(term_area);
@@ -1315,7 +1308,9 @@ impl App {
                         cx,
                         cy,
                         &msg,
-                        Style::new().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+                        Style::new()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::BOLD),
                     );
                 }
             }
@@ -1462,12 +1457,8 @@ impl App {
         f.render_widget(block, area);
 
         if let Some(err) = &v.error {
-            f.buffer_mut().set_string(
-                inner.x,
-                inner.y,
-                err,
-                Style::new().fg(Color::Red).bg(v.bg),
-            );
+            f.buffer_mut()
+                .set_string(inner.x, inner.y, err, Style::new().fg(Color::Red).bg(v.bg));
             return;
         }
 
@@ -1649,10 +1640,7 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let open = self
-                    .sessions
-                    .iter()
-                    .any(|s| s.name == p.name && !s.closed);
+                let open = self.sessions.iter().any(|s| s.name == p.name && !s.closed);
                 (i, p.name.clone(), open)
             })
             .collect();
@@ -1878,8 +1866,8 @@ mod tests {
 
     #[tokio::test]
     async fn sidebar_lists_profiles_and_opens_clicked_session() {
-        use ratatui::backend::TestBackend;
         use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
 
         let cfg = tmp_cfg("sidebar");
         let _ = std::fs::remove_file(&cfg);
@@ -1909,8 +1897,8 @@ mod tests {
 
     #[tokio::test]
     async fn editor_creates_profile_and_persists_config() {
-        use ratatui::backend::TestBackend;
         use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
 
         let cfg = tmp_cfg("editor");
         let _ = std::fs::remove_file(&cfg);

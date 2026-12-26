@@ -69,11 +69,20 @@ impl Default for AiConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
+    #[serde(default = "default_mcp_transport")]
+    pub transport: String,
+    /// URL for `http` (Streamable HTTP) or `sse` transports.
+    #[serde(default)]
+    pub url: String,
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: Vec<EnvVar>,
+}
+
+fn default_mcp_transport() -> String {
+    "stdio".into()
 }
 
 fn default_monitor_interval() -> u64 {
@@ -182,6 +191,8 @@ mod tests {
         });
         s.mcp_servers.push(McpServerConfig {
             name: "echo".into(),
+            transport: "http".into(),
+            url: "http://127.0.0.1:9000/mcp".into(),
             command: "node".into(),
             args: vec!["server.js".into()],
             env: Vec::new(),

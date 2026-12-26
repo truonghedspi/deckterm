@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 use tokio::sync::mpsc;
 
-use crate::app::{SessionKind, SessionMsg, SessionSpec};
 use crate::agent::{self, AgentKind};
 use crate::ai::{self, ChatMessage};
+use crate::app::{SessionKind, SessionMsg, SessionSpec};
 use crate::config::{Config, Profile, UiState, Workspace};
 use crate::ec2;
 use crate::history::{self, CommandHistory, LineTracker};
 use crate::mcp::{self, McpTool};
 use crate::monitor::{self, Metrics};
+use crate::rag;
 use crate::search;
 use crate::settings::{AppSettings, AppTheme, CommandTemplate, EnvVar, McpServerConfig};
 use crate::shell_integration::{OscScanner, ShellState};
@@ -31,25 +32,132 @@ use crate::voice::{self, ReadingMode, SttEvent, SttSession, TtsService};
 use crate::workspace::{self, PaneLayout, SavedLayout, SplitDir};
 use crate::{mux, pty, ssh, term};
 
-const SCROLLBACK: usize = 10_000;
-/// Terminal foreground / background (#101722 per the design system).
-const FG: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
-const BG: Color32 = Color32::from_rgb(0x10, 0x17, 0x22);
+/// Best-effort desktop cue (short system beep) without stealing focus.
+fn system_beep(freq_hz: u32, ms: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("[console]::beep({freq_hz},{ms})"),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (freq_hz, ms);
+    }
+}
 
-// TermFlow design system palette (dark-first).
-const ACCENT: Color32 = Color32::from_rgb(0x39, 0x78, 0xdf);
-const APP_BG: Color32 = Color32::from_rgb(0x0d, 0x11, 0x17);
-const PANEL_BG: Color32 = Color32::from_rgb(0x13, 0x1a, 0x24);
-const CARD_BG: Color32 = Color32::from_rgb(0x15, 0x1e, 0x2b);
-const BORDER: Color32 = Color32::from_rgb(0x1f, 0x29, 0x37);
-const ROW_HOVER: Color32 = Color32::from_rgb(0x1a, 0x24, 0x32);
-const ROW_ACTIVE: Color32 = Color32::from_rgb(0x1c, 0x2c, 0x45);
-const TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
-const TEXT_DIM: Color32 = Color32::from_rgb(0x8b, 0x98, 0xaa);
-const TEXT_FAINT: Color32 = Color32::from_rgb(0x5b, 0x67, 0x78);
-const GREEN: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
-const ORANGE: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
-const RED: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+const SCROLLBACK: usize = 10_000;
+thread_local! {
+    /// Current theme flag for custom-painted surfaces (per UI/test thread).
+    static LIGHT_THEME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_light_theme() -> bool {
+    LIGHT_THEME.with(|c| c.get())
+}
+
+fn pick(dark: Color32, light: Color32) -> Color32 {
+    if is_light_theme() { light } else { dark }
+}
+
+/// Terminal foreground / background.
+fn fg_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0xe6, 0xed, 0xf3),
+        Color32::from_rgb(0x1c, 0x24, 0x30),
+    )
+}
+fn bg_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0x10, 0x17, 0x22),
+        Color32::from_rgb(0xfb, 0xfc, 0xfe),
+    )
+}
+fn accent_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0x39, 0x78, 0xdf),
+        Color32::from_rgb(0x25, 0x63, 0xc9),
+    )
+}
+fn app_bg() -> Color32 {
+    pick(
+        Color32::from_rgb(0x0d, 0x11, 0x17),
+        Color32::from_rgb(0xf3, 0xf5, 0xf9),
+    )
+}
+fn panel_bg() -> Color32 {
+    pick(
+        Color32::from_rgb(0x13, 0x1a, 0x24),
+        Color32::from_rgb(0xff, 0xff, 0xff),
+    )
+}
+fn card_bg() -> Color32 {
+    pick(
+        Color32::from_rgb(0x15, 0x1e, 0x2b),
+        Color32::from_rgb(0xee, 0xf2, 0xf8),
+    )
+}
+fn border_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0x1f, 0x29, 0x37),
+        Color32::from_rgb(0xc9, 0xd3, 0xe0),
+    )
+}
+fn row_hover() -> Color32 {
+    pick(
+        Color32::from_rgb(0x1a, 0x24, 0x32),
+        Color32::from_rgb(0xe8, 0xee, 0xf7),
+    )
+}
+fn row_active() -> Color32 {
+    pick(
+        Color32::from_rgb(0x1c, 0x2c, 0x45),
+        Color32::from_rgb(0xd8, 0xe5, 0xf6),
+    )
+}
+fn text_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0xe6, 0xed, 0xf3),
+        Color32::from_rgb(0x1c, 0x24, 0x30),
+    )
+}
+fn text_dim() -> Color32 {
+    pick(
+        Color32::from_rgb(0x8b, 0x98, 0xaa),
+        Color32::from_rgb(0x55, 0x61, 0x70),
+    )
+}
+fn text_faint() -> Color32 {
+    pick(
+        Color32::from_rgb(0x5b, 0x67, 0x78),
+        Color32::from_rgb(0x7a, 0x87, 0x96),
+    )
+}
+fn green_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0x34, 0xd3, 0x99),
+        Color32::from_rgb(0x15, 0x80, 0x3d),
+    )
+}
+fn orange_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0xfb, 0xbf, 0x24),
+        Color32::from_rgb(0xb4, 0x53, 0x09),
+    )
+}
+fn red_color() -> Color32 {
+    pick(
+        Color32::from_rgb(0xf8, 0x71, 0x71),
+        Color32::from_rgb(0xb9, 0x1c, 0x1c),
+    )
+}
 
 /// Windows Terminal (Campbell) ANSI 16 palette.
 const ANSI16: [(u8, u8, u8); 16] = [
@@ -78,11 +186,7 @@ fn idx_to_color(i: u8) -> Color32 {
     } else if i < 232 {
         let n = (i - 16) as usize;
         let steps = [0u8, 95, 135, 175, 215, 255];
-        Color32::from_rgb(
-            steps[n / 36],
-            steps[(n / 6) % 6],
-            steps[n % 6],
-        )
+        Color32::from_rgb(steps[n / 36], steps[(n / 6) % 6], steps[n % 6])
     } else {
         let v = 8 + 10 * (i - 232);
         Color32::from_rgb(v, v, v)
@@ -98,8 +202,8 @@ fn resolve_color(c: vt100::Color, default: Color32) -> Color32 {
 }
 
 fn cell_colors(cell: &vt100::Cell) -> (Color32, Color32) {
-    let mut fg = resolve_color(cell.fgcolor(), FG);
-    let mut bg = resolve_color(cell.bgcolor(), BG);
+    let mut fg = resolve_color(cell.fgcolor(), fg_color());
+    let mut bg = resolve_color(cell.bgcolor(), bg_color());
     if cell.inverse() {
         std::mem::swap(&mut fg, &mut bg);
     }
@@ -134,6 +238,10 @@ struct GuiSession {
     shell_state: ShellState,
     /// Terminal font size for this pane (Ctrl+= / Ctrl+- override default).
     font_size: f32,
+    /// DECPAM/DECKPNM application keypad mode (ESC = / ESC > scan).
+    keypad_app: bool,
+    /// Last byte was ESC while scanning for keypad mode (chunk boundary).
+    keypad_pending_esc: bool,
 }
 
 /// Voice mode UI + engines: local TTS queue, dictation session, response
@@ -290,6 +398,7 @@ struct EditorState {
     /// bash / wsl / custom.
     shell_preset: String,
     local: bool,
+    env: Vec<EnvVar>,
     error: Option<String>,
 }
 
@@ -307,6 +416,7 @@ impl EditorState {
             shell: String::new(),
             shell_preset: "cmd".into(),
             local: false,
+            env: Vec::new(),
             error: None,
         }
     }
@@ -328,6 +438,14 @@ impl EditorState {
             shell: p.shell.clone().unwrap_or_default(),
             shell_preset: shell_preset_key(p.shell.as_deref().unwrap_or("")).into(),
             local: p.local,
+            env: p
+                .env
+                .iter()
+                .map(|(k, v)| EnvVar {
+                    name: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
             error: None,
         }
     }
@@ -383,7 +501,12 @@ impl EditorState {
             command: opt(&self.command),
             shell,
             local: self.local,
-            env: Default::default(),
+            env: self
+                .env
+                .iter()
+                .filter(|e| AppSettings::valid_env_name(&e.name))
+                .map(|e| (e.name.trim().to_string(), e.value.clone()))
+                .collect(),
         })
     }
 }
@@ -397,6 +520,9 @@ enum FileCmd {
     Mkdir(String),
     Upload(String, String),
     Download(String, String),
+    UploadDir(String, String),
+    DownloadDir(String, String),
+    Rename(String, String),
 }
 
 #[derive(Clone, Copy)]
@@ -439,17 +565,20 @@ enum UiAction {
     FontSmaller,
     RunTemplate(usize),
     OpenTunnel(usize),
+    ImportSshConfig,
+    ExportSessionLog,
+    ReorderTab { id: usize, delta: isize },
 }
 
 fn status_color(status: &str, error: bool) -> Color32 {
     if error {
-        RED
+        red_color()
     } else if status == "running" {
-        GREEN
+        green_color()
     } else if status == "closed" {
         Color32::from_rgb(0x8b, 0x98, 0xaa)
     } else {
-        ORANGE
+        orange_color()
     }
 }
 
@@ -457,13 +586,13 @@ fn status_color(status: &str, error: bool) -> Color32 {
 /// state is never conveyed by color alone).
 fn status_badge(status: &str, closed: bool) -> (String, Color32) {
     if closed || status == "closed" {
-        ("Exited".to_string(), TEXT_DIM)
+        ("Exited".to_string(), text_dim())
     } else if status.starts_with("error") {
-        ("Error".to_string(), RED)
+        ("Error".to_string(), red_color())
     } else if status == "running" {
-        ("Running".to_string(), GREEN)
+        ("Running".to_string(), green_color())
     } else {
-        ("Starting".to_string(), ORANGE)
+        ("Starting".to_string(), orange_color())
     }
 }
 
@@ -493,12 +622,32 @@ struct PaletteItem {
 
 /// A pending confirmation from voice/agent output, listed in the Approval
 /// Center until approved or denied.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ApprovalRequest {
     id: usize,
     source: String,
     description: String,
     command: Option<String>,
+}
+
+/// One resolved approval (kept in the Approval Center history + persisted).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ApprovalDecision {
+    id: usize,
+    source: String,
+    description: String,
+    approved: bool,
+    at: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ApprovalStore {
+    #[serde(default)]
+    next_id: usize,
+    #[serde(default)]
+    pending: Vec<ApprovalRequest>,
+    #[serde(default)]
+    history: Vec<ApprovalDecision>,
 }
 
 /// Result payload from a background SFTP operation.
@@ -514,10 +663,34 @@ enum McpActionResult {
     Output(String),
 }
 
+/// Fetch agent sessions, captures and (when a repo is set) git worktrees.
+async fn load_agent_state(profile: &Profile, repo: &str) -> Result<AgentLoad, String> {
+    let sessions = agent::list_sessions(profile).await?;
+    let mut captures = HashMap::new();
+    for s in &sessions {
+        if let Ok(text) = agent::capture(profile, &s.name).await {
+            captures.insert(s.name.clone(), text);
+        }
+    }
+    let worktrees = if repo.trim().is_empty() {
+        Vec::new()
+    } else {
+        agent::list_worktrees(profile, repo)
+            .await
+            .unwrap_or_default()
+    };
+    Ok(AgentLoad {
+        sessions,
+        captures,
+        worktrees,
+    })
+}
+
 /// Background result for the Agents dialog (sessions + captured output).
 struct AgentLoad {
     sessions: Vec<tmux::TmuxSession>,
     captures: HashMap<String, String>,
+    worktrees: Vec<agent::Worktree>,
 }
 
 /// Working copy of a port-forwarding rule in the tunnel editor.
@@ -528,6 +701,7 @@ struct TunnelEditor {
     listen_host: String,
     listen_port: String,
     kind_local: bool,
+    kind_remote: bool,
     remote_host: String,
     remote_port: String,
     error: Option<String>,
@@ -554,12 +728,15 @@ struct ToolsUi {
     files_editor: Option<(String, String)>,
     files_local_path: String,
     files_new_path: String,
+    files_rename_to: String,
     tunnels_open: bool,
     tunnel_editor: Option<TunnelEditor>,
     tunnels_error: Option<String>,
     monitor_open: bool,
     monitor_profile: Option<usize>,
     monitor_metrics: Option<Metrics>,
+    monitor_history: Vec<Metrics>,
+    monitor_last_alerts: Vec<String>,
     monitor_loading: bool,
     monitor_error: Option<String>,
     monitor_last: Option<Instant>,
@@ -579,19 +756,25 @@ struct ToolsUi {
     agent_branch: String,
     agent_sessions: Vec<tmux::TmuxSession>,
     agent_captures: HashMap<String, String>,
+    agent_worktrees: Vec<agent::Worktree>,
     agent_loading: bool,
     agent_error: Option<String>,
     agent_rx: Option<std::sync::mpsc::Receiver<Result<AgentLoad, String>>>,
     approvals_open: bool,
     approvals: Vec<ApprovalRequest>,
+    approvals_history: Vec<ApprovalDecision>,
     next_approval_id: usize,
     ai_open: bool,
     ai_prompt: String,
     ai_include_context: bool,
+    ai_include_project: bool,
+    ai_project_root: String,
     ai_answer: Option<String>,
     ai_loading: bool,
     ai_error: Option<String>,
-    ai_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    ai_rx: Option<std::sync::mpsc::Receiver<Result<ai::AiReply, String>>>,
+    ai_delta_rx: Option<std::sync::mpsc::Receiver<String>>,
+    ai_usage: Option<ai::Usage>,
     ai_history: Vec<ChatMessage>,
     mcp_open: bool,
     mcp_server_idx: Option<usize>,
@@ -625,12 +808,15 @@ impl Default for ToolsUi {
             files_editor: None,
             files_local_path: String::new(),
             files_new_path: String::new(),
+            files_rename_to: String::new(),
             tunnels_open: false,
             tunnel_editor: None,
             tunnels_error: None,
             monitor_open: false,
             monitor_profile: None,
             monitor_metrics: None,
+            monitor_history: Vec::new(),
+            monitor_last_alerts: Vec::new(),
             monitor_loading: false,
             monitor_error: None,
             monitor_last: None,
@@ -650,19 +836,27 @@ impl Default for ToolsUi {
             agent_branch: String::new(),
             agent_sessions: Vec::new(),
             agent_captures: HashMap::new(),
+            agent_worktrees: Vec::new(),
             agent_loading: false,
             agent_error: None,
             agent_rx: None,
             approvals_open: false,
             approvals: Vec::new(),
+            approvals_history: Vec::new(),
             next_approval_id: 1,
             ai_open: false,
             ai_prompt: String::new(),
             ai_include_context: true,
+            ai_include_project: true,
+            ai_project_root: std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             ai_answer: None,
             ai_loading: false,
             ai_error: None,
             ai_rx: None,
+            ai_delta_rx: None,
+            ai_usage: None,
             ai_history: Vec::new(),
             mcp_open: false,
             mcp_server_idx: None,
@@ -722,12 +916,7 @@ fn shell_label(p: &Profile) -> String {
     if !p.local {
         return format!("SSH · {}@{}", p.user, p.host);
     }
-    let Some(sh) = p
-        .shell
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(sh) = p.shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return "Command Prompt".into();
     };
     let low = sh.to_lowercase();
@@ -814,6 +1003,7 @@ fn install_fonts(ctx: &egui::Context) {
 /// Apply the selected TermFlow theme (dark default, or light) + compact spacing.
 fn configure_style(ctx: &egui::Context, theme: AppTheme) {
     let light = theme == AppTheme::Light;
+    LIGHT_THEME.with(|c| c.set(light));
     ctx.set_theme(if light {
         egui::ThemePreference::Light
     } else {
@@ -837,17 +1027,17 @@ fn configure_style(ctx: &egui::Context, theme: AppTheme) {
         visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0xc8, 0xd8, 0xef);
         visuals.override_text_color = Some(Color32::from_rgb(0x1c, 0x24, 0x30));
     } else {
-        visuals.panel_fill = APP_BG;
-        visuals.window_fill = CARD_BG;
-        visuals.extreme_bg_color = APP_BG;
-        visuals.faint_bg_color = ROW_HOVER;
-        visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.panel_fill = app_bg();
+        visuals.window_fill = card_bg();
+        visuals.extreme_bg_color = app_bg();
+        visuals.faint_bg_color = row_hover();
+        visuals.window_stroke = Stroke::new(1.0_f32, border_color());
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border_color());
         visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x1a, 0x24, 0x32);
         visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x22, 0x2d, 0x3e);
         visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x2a, 0x37, 0x4b);
     }
-    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.bg_fill = accent_color();
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xf0, 0xf6, 0xff));
     visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
     visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
@@ -956,6 +1146,8 @@ pub struct GuiApp {
     font_sizes: HashMap<String, f32>,
     /// Tools dialogs and background state.
     tools: ToolsUi,
+    /// Transient status-bar notice (import result, log export path).
+    notice: Option<(String, Instant)>,
 }
 
 impl GuiApp {
@@ -1011,8 +1203,18 @@ impl GuiApp {
             tunnel_stops: HashMap::new(),
             font_sizes,
             tools: ToolsUi::default(),
+            notice: None,
         };
         app.voice.open = ui_state.voice_open.unwrap_or(true);
+        app.tools.ai_history = ai::load_history(&app.cfg_path.with_extension("ai.json"));
+        let approvals_path = app.cfg_path.with_extension("approvals.json");
+        if let Ok(text) = std::fs::read_to_string(&approvals_path) {
+            if let Ok(store) = serde_json::from_str::<ApprovalStore>(&text) {
+                app.tools.next_approval_id = store.next_id.max(1);
+                app.tools.approvals = store.pending;
+                app.tools.approvals_history = store.history;
+            }
+        }
         for spec in specs {
             let SessionSpec { id, name, kind } = spec;
             let profile_idx = match &kind {
@@ -1124,7 +1326,10 @@ impl GuiApp {
                 .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()));
         if is_local {
             // Keep generated local names unique after a restore.
-            if let Some(n) = name.strip_prefix("local").and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(n) = name
+                .strip_prefix("local")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
                 self.next_id = self.next_id.max(n + 1);
             }
             let profile = self.local_profile(name.to_string());
@@ -1317,6 +1522,8 @@ impl GuiApp {
             osc: OscScanner::new(),
             shell_state: ShellState::default(),
             font_size,
+            keypad_app: false,
+            keypad_pending_esc: false,
         });
         id
     }
@@ -1423,8 +1630,11 @@ impl GuiApp {
 
     fn persist_profiles(&mut self) -> Result<(), String> {
         let layout = self.layout.as_ref().map(|l| {
-            let names: HashMap<usize, String> =
-                self.sessions.iter().map(|s| (s.id, s.name.clone())).collect();
+            let names: HashMap<usize, String> = self
+                .sessions
+                .iter()
+                .map(|s| (s.id, s.name.clone()))
+                .collect();
             l.to_saved(&names)
         });
         let tabs: Vec<String> = self.sessions.iter().map(|s| s.name.clone()).collect();
@@ -1661,12 +1871,13 @@ impl GuiApp {
     }
 
     fn commit_editor(&mut self) -> Result<usize, String> {
-        let ed = self.editor.as_ref().ok_or_else(|| "no editor".to_string())?;
-        let mut prof = ed.to_profile()?;
+        let ed = self
+            .editor
+            .as_ref()
+            .ok_or_else(|| "no editor".to_string())?;
+        let prof = ed.to_profile()?;
         let idx = match ed.idx {
             Some(i) if i < self.profiles.len() => {
-                // Editor does not edit env vars; keep any configured on the profile.
-                prof.env = self.profiles[i].env.clone();
                 self.profiles[i] = prof;
                 i
             }
@@ -1719,6 +1930,19 @@ impl GuiApp {
             };
             match msg {
                 SessionMsg::Output(bytes) => {
+                    // Track DEC application keypad mode (ESC = / ESC >).
+                    for &b in &bytes {
+                        if s.keypad_pending_esc {
+                            if b == b'=' {
+                                s.keypad_app = true;
+                            } else if b == b'>' {
+                                s.keypad_app = false;
+                            }
+                            s.keypad_pending_esc = false;
+                        } else if b == 0x1b {
+                            s.keypad_pending_esc = true;
+                        }
+                    }
                     let events = s.osc.feed(&bytes);
                     for ev in &events {
                         s.shell_state.apply(ev);
@@ -1819,9 +2043,8 @@ impl GuiApp {
         if sc.open_palette {
             self.palette = Some(PaletteState::open());
         }
-        let open_search = ctx.input(|i| {
-            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F)
-        });
+        let open_search =
+            ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F));
         if open_search {
             self.open_search_dialog();
         }
@@ -1829,9 +2052,7 @@ impl GuiApp {
         {
             self.open_settings_dialog();
         }
-        if ctx.input(|i| {
-            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::A)
-        }) {
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::A)) {
             self.open_ai_dialog();
         }
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Y)) {
@@ -1894,11 +2115,7 @@ impl GuiApp {
             }
         }
         if sc.next || sc.prev {
-            if let Some(pos) = self
-                .sessions
-                .iter()
-                .position(|s| Some(s.id) == self.active)
-            {
+            if let Some(pos) = self.sessions.iter().position(|s| Some(s.id) == self.active) {
                 let n = self.sessions.len();
                 let target = if sc.next {
                     (pos + 1) % n
@@ -1935,7 +2152,10 @@ impl GuiApp {
             (
                 "Sessions & workspaces",
                 &[
-                    ("Ctrl+Shift+N / Ctrl+Shift+T", "New local shell session (tab)"),
+                    (
+                        "Ctrl+Shift+N / Ctrl+Shift+T",
+                        "New local shell session (tab)",
+                    ),
                     ("Ctrl+Shift+W", "Close focused session"),
                     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous session"),
                     ("Ctrl+1 … Ctrl+9", "Jump to session position"),
@@ -1951,7 +2171,10 @@ impl GuiApp {
                     ("Ctrl+Shift+D", "Split focused pane side-by-side"),
                     ("Ctrl+Shift+E", "Split focused pane stacked"),
                     ("Alt+Enter", "Zoom / unzoom focused pane"),
-                    ("Click pane / V H Z ×", "Focus pane / pane toolbar (split, zoom, close)"),
+                    (
+                        "Click pane / V H Z ×",
+                        "Focus pane / pane toolbar (split, zoom, close)",
+                    ),
                     ("Drag divider", "Resize panes (layout saved automatically)"),
                 ],
             ),
@@ -1975,8 +2198,14 @@ impl GuiApp {
                 "Voice & help",
                 &[
                     ("F9 (hold)", "Push-to-talk dictation → active terminal"),
-                    ("Ctrl+Shift+U", "Toggle Voice panel (auto-read, reading mode)"),
-                    ("Click [sessions] / tabs", "Open the sessions panel / focus a tab"),
+                    (
+                        "Ctrl+Shift+U",
+                        "Toggle Voice panel (auto-read, reading mode)",
+                    ),
+                    (
+                        "Click [sessions] / tabs",
+                        "Open the sessions panel / focus a tab",
+                    ),
                     ("F1", "Toggle this shortcuts panel"),
                     ("Esc", "Close this panel or any dialog"),
                 ],
@@ -1989,7 +2218,10 @@ impl GuiApp {
                     ("Ctrl+Shift+A", "AI assistant (explain error, ask)"),
                     ("Ctrl+Shift+Y", "Approval Center"),
                     ("Ctrl+= / Ctrl+-", "Per-pane terminal font size"),
-                    ("Tools ▾ menu", "SFTP files, tunnels, monitoring, agents, EC2/SSM, MCP"),
+                    (
+                        "Tools ▾ menu",
+                        "SFTP files, tunnels, monitoring, agents, EC2/SSM, MCP",
+                    ),
                 ],
             ),
         ];
@@ -2004,7 +2236,7 @@ impl GuiApp {
                         "Work faster — drag in the terminal to select text (copied automatically on release).",
                     )
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(text_dim()),
                 );
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
@@ -2016,7 +2248,7 @@ impl GuiApp {
                                 RichText::new(title)
                                     .size(11.5)
                                     .strong()
-                                    .color(ACCENT),
+                                    .color(accent_color()),
                             );
                             egui::Grid::new(title)
                                 .num_columns(2)
@@ -2027,12 +2259,12 @@ impl GuiApp {
                                             RichText::new(*keys)
                                                 .size(11.5)
                                                 .monospace()
-                                                .color(TEXT),
+                                                .color(text_color()),
                                         );
                                         ui.label(
                                             RichText::new(*desc)
                                                 .size(11.5)
-                                                .color(TEXT_DIM),
+                                                .color(text_dim()),
                                         );
                                         ui.end_row();
                                     }
@@ -2046,7 +2278,7 @@ impl GuiApp {
                     if ui
                         .add(
                             egui::Button::new(RichText::new("Close").strong())
-                                .fill(ACCENT)
+                                .fill(accent_color())
                                 .rounding(6.0),
                         )
                         .clicked()
@@ -2056,7 +2288,7 @@ impl GuiApp {
                     ui.label(
                         RichText::new("Toggle with F1 · Esc closes")
                             .size(10.5)
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                 });
             });
@@ -2149,11 +2381,8 @@ impl GuiApp {
         let Some(id) = self.active else {
             return;
         };
-        let Some((app_cursor, bracketed_paste)) = self
-            .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| {
+        let Some((app_cursor, bracketed_paste)) =
+            self.sessions.iter().find(|s| s.id == id).map(|s| {
                 (
                     s.parser.screen().application_cursor(),
                     s.parser.screen().bracketed_paste(),
@@ -2307,6 +2536,58 @@ impl GuiApp {
             .map(|(i, p)| (i, p.clone()))
     }
 
+    fn approvals_path(&self) -> PathBuf {
+        self.cfg_path.with_extension("approvals.json")
+    }
+
+    fn save_approvals(&self) {
+        let store = ApprovalStore {
+            next_id: self.tools.next_approval_id,
+            pending: self.tools.approvals.clone(),
+            history: self
+                .tools
+                .approvals_history
+                .iter()
+                .rev()
+                .take(100)
+                .cloned()
+                .rev()
+                .collect(),
+        };
+        if let Ok(text) = serde_json::to_string_pretty(&store) {
+            let _ = std::fs::write(self.approvals_path(), text);
+        }
+    }
+
+    fn notify_approval(&self, source: &str) {
+        let _ = source;
+        system_beep(880, 140);
+    }
+
+    fn resolve_approval(&mut self, id: usize, approve: bool) {
+        let req = self.tools.approvals.iter().find(|r| r.id == id).cloned();
+        self.tools.approvals.retain(|r| r.id != id);
+        if let Some(r) = req {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            self.tools.approvals_history.push(ApprovalDecision {
+                id: r.id,
+                source: r.source.clone(),
+                description: r.description.clone(),
+                approved: approve,
+                at,
+            });
+            if approve {
+                if let Some(cmd) = r.command {
+                    self.send_to_active(&cmd);
+                }
+            }
+        }
+        self.save_approvals();
+    }
+
     fn push_approval(&mut self, source: &str, description: String, command: Option<String>) {
         let desc = description.trim().to_string();
         if desc.is_empty() {
@@ -2328,6 +2609,8 @@ impl GuiApp {
             description: desc,
             command,
         });
+        self.save_approvals();
+        self.notify_approval(source);
     }
 
     fn start_file_list(&mut self) {
@@ -2428,17 +2711,24 @@ impl GuiApp {
             self.tools.agent_error = Some("No SSH profile configured.".into());
             return;
         };
+        let repo = self.tools.agent_repo.trim().to_string();
+        self.tools.agent_loading = true;
+        self.tools.agent_error = None;
+        let fut = async move { load_agent_state(&profile, &repo).await };
+        self.tools.agent_rx = Some(self.spawn_tool(fut));
+    }
+
+    fn remove_agent_worktree(&mut self, path: String) {
+        let Some((_, profile)) = self.remote_profile(self.tools.agent_profile) else {
+            self.tools.agent_error = Some("No SSH profile configured.".into());
+            return;
+        };
+        let repo = self.tools.agent_repo.trim().to_string();
         self.tools.agent_loading = true;
         self.tools.agent_error = None;
         let fut = async move {
-            let sessions = agent::list_sessions(&profile).await?;
-            let mut captures = HashMap::new();
-            for s in &sessions {
-                if let Ok(text) = agent::capture(&profile, &s.name).await {
-                    captures.insert(s.name.clone(), text);
-                }
-            }
-            Ok(AgentLoad { sessions, captures })
+            agent::remove_worktree(&profile, &repo, &path, false).await?;
+            load_agent_state(&profile, &repo).await
         };
         self.tools.agent_rx = Some(self.spawn_tool(fut));
     }
@@ -2451,6 +2741,7 @@ impl GuiApp {
         let kind = self.tools.agent_kind;
         let label = self.tools.agent_label.trim().to_string();
         let repo = self.tools.agent_repo.trim().to_string();
+        let repo_for_load = repo.clone();
         let branch = self.tools.agent_branch.trim().to_string();
         self.tools.agent_loading = true;
         self.tools.agent_error = None;
@@ -2459,18 +2750,19 @@ impl GuiApp {
                 &profile,
                 kind,
                 &label,
-                if repo.is_empty() { None } else { Some(repo.as_str()) },
-                if branch.is_empty() { None } else { Some(branch.as_str()) },
+                if repo.is_empty() {
+                    None
+                } else {
+                    Some(repo.as_str())
+                },
+                if branch.is_empty() {
+                    None
+                } else {
+                    Some(branch.as_str())
+                },
             )
             .await?;
-            let sessions = agent::list_sessions(&profile).await?;
-            let mut captures = HashMap::new();
-            for s in &sessions {
-                if let Ok(text) = agent::capture(&profile, &s.name).await {
-                    captures.insert(s.name.clone(), text);
-                }
-            }
-            Ok(AgentLoad { sessions, captures })
+            load_agent_state(&profile, &repo_for_load).await
         };
         self.tools.agent_rx = Some(self.spawn_tool(fut));
     }
@@ -2480,18 +2772,12 @@ impl GuiApp {
             self.tools.agent_error = Some("No SSH profile configured.".into());
             return;
         };
+        let repo_for_load = self.tools.agent_repo.trim().to_string();
         self.tools.agent_loading = true;
         self.tools.agent_error = None;
         let fut = async move {
             agent::stop(&profile, &session).await?;
-            let sessions = agent::list_sessions(&profile).await?;
-            let mut captures = HashMap::new();
-            for s in &sessions {
-                if let Ok(text) = agent::capture(&profile, &s.name).await {
-                    captures.insert(s.name.clone(), text);
-                }
-            }
-            Ok(AgentLoad { sessions, captures })
+            load_agent_state(&profile, &repo_for_load).await
         };
         self.tools.agent_rx = Some(self.spawn_tool(fut));
     }
@@ -2502,8 +2788,12 @@ impl GuiApp {
         self.tools.ec2_loading = true;
         self.tools.ec2_error = None;
         self.tools.ec2_rx = Some(self.spawn_blocking_tool(move || {
-            ec2::describe_instances(
-                if region.is_empty() { None } else { Some(region.as_str()) },
+            ec2::describe_instances_auto(
+                if region.is_empty() {
+                    None
+                } else {
+                    Some(region.as_str())
+                },
                 if aws_profile.is_empty() {
                     None
                 } else {
@@ -2542,20 +2832,107 @@ impl GuiApp {
                 }
             }
         }
+        if self.tools.ai_include_project && !self.tools.ai_project_root.trim().is_empty() {
+            let root = std::path::PathBuf::from(self.tools.ai_project_root.trim());
+            let hits = rag::search_project(&root, &prompt, 4);
+            let context = rag::format_context(&hits);
+            if !context.is_empty() {
+                let capped: String = context.chars().take(9000).collect();
+                user.push_str("\n\n");
+                user.push_str(&capped);
+            }
+        }
         let user_msg = ChatMessage::user(user);
         let system = ChatMessage::system(
-            "You are a concise terminal assistant inside deckterm. Explain errors, suggest fixes, and give copy-pasteable commands.",
+            "You are a concise terminal assistant inside deckterm. Explain errors, suggest fixes, and give copy-pasteable commands. Use MCP tools when they help answer the question.",
         );
         let mut messages = vec![system];
-        for m in self.tools.ai_history.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+        for m in self
+            .tools
+            .ai_history
+            .iter()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             messages.push(m.clone());
         }
         messages.push(user_msg);
+        // Persist the visible user turn (without attached context blobs).
+        self.tools.ai_history.push(ChatMessage::user(prompt));
+        let history_path = self.cfg_path.with_extension("ai.json");
+        let _ = ai::save_history(&history_path, &self.tools.ai_history);
         let ai_cfg = self.settings.ai.clone();
+        let mcp_servers = self.settings.mcp_servers.clone();
+        let (delta_tx, delta_rx) = std::sync::mpsc::channel::<String>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Connect configured MCP servers and expose their tools to the model.
+            let mut clients: Vec<(String, mcp::McpClient)> = Vec::new();
+            let mut defs: Vec<serde_json::Value> = Vec::new();
+            let mut mapping: Vec<(String, usize, String)> = Vec::new();
+            for server in &mcp_servers {
+                let label = if server.name.trim().is_empty() {
+                    "mcp".to_string()
+                } else {
+                    server.name.trim().to_string()
+                };
+                let Ok(mut client) = mcp::McpClient::connect(server) else {
+                    continue;
+                };
+                let Ok(tools) = client.list_tools() else {
+                    continue;
+                };
+                let idx = clients.len();
+                for t in tools {
+                    let clean = |s: &str| -> String {
+                        s.chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect()
+                    };
+                    let api_name = format!("{}_{}", clean(&label), clean(&t.name));
+                    let schema = if t.input_schema.is_object() {
+                        t.input_schema.clone()
+                    } else {
+                        serde_json::json!({"type": "object", "properties": {}})
+                    };
+                    defs.push(ai::function_tool(&api_name, &t.description, schema));
+                    mapping.push((api_name, idx, t.name));
+                }
+                clients.push((label, client));
+            }
+            let mut execute = |name: &str,
+                               args: serde_json::Value|
+             -> Result<serde_json::Value, String> {
+                let Some((_, client_idx, orig)) = mapping.iter().find(|(api, _, _)| api == name)
+                else {
+                    return Err(format!("unknown tool {name}"));
+                };
+                let result = clients[*client_idx].1.call_tool(orig, args)?;
+                Ok(serde_json::Value::String(mcp::render_tool_result(&result)))
+            };
+            let mut on_delta = |d: &str| {
+                let _ = delta_tx.send(d.to_string());
+            };
+            let result =
+                ai::chat_with_tools(&ai_cfg, &messages, &defs, &mut execute, &mut on_delta);
+            let _ = tx.send(result);
+        });
         self.tools.ai_loading = true;
         self.tools.ai_error = None;
+        self.tools.ai_usage = None;
+        self.tools.ai_answer = Some(String::new());
+        self.tools.ai_delta_rx = Some(delta_rx);
+        self.tools.ai_rx = Some(rx);
         self.tools.ai_prompt.clear();
-        self.tools.ai_rx = Some(self.spawn_blocking_tool(move || ai::chat(&ai_cfg, &messages)));
     }
 
     fn mcp_load_tools(&mut self) {
@@ -2643,6 +3020,19 @@ impl GuiApp {
         if let Some(rx) = self.tools.monitor_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(m)) => {
+                    let alerts = m.alerts(&self.settings);
+                    if alerts
+                        .iter()
+                        .any(|a| !self.tools.monitor_last_alerts.contains(a))
+                    {
+                        system_beep(660, 160);
+                    }
+                    self.tools.monitor_last_alerts = alerts;
+                    self.tools.monitor_history.push(m.clone());
+                    if self.tools.monitor_history.len() > 60 {
+                        let excess = self.tools.monitor_history.len() - 60;
+                        self.tools.monitor_history.drain(..excess);
+                    }
                     self.tools.monitor_metrics = Some(m);
                     self.tools.monitor_loading = false;
                 }
@@ -2682,15 +3072,12 @@ impl GuiApp {
                 Ok(Ok(load)) => {
                     for (session, text) in &load.captures {
                         if let Some(prompt) = agent::pending_approval(text) {
-                            self.push_approval(
-                                &format!("Agent {session}"),
-                                prompt,
-                                None,
-                            );
+                            self.push_approval(&format!("Agent {session}"), prompt, None);
                         }
                     }
                     self.tools.agent_sessions = load.sessions;
                     self.tools.agent_captures = load.captures;
+                    self.tools.agent_worktrees = load.worktrees;
                     self.tools.agent_loading = false;
                     self.tools.agent_error = None;
                 }
@@ -2706,12 +3093,35 @@ impl GuiApp {
                 }
             }
         }
+        if let Some(drx) = self.tools.ai_delta_rx.take() {
+            loop {
+                match drx.try_recv() {
+                    Ok(delta) => {
+                        if let Some(ans) = self.tools.ai_answer.as_mut() {
+                            ans.push_str(&delta);
+                        } else {
+                            self.tools.ai_answer = Some(delta);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.tools.ai_delta_rx = Some(drx);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
         if let Some(rx) = self.tools.ai_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(answer)) => {
-                    self.tools.ai_history.push(ChatMessage::assistant(answer.clone()));
-                    self.tools.ai_answer = Some(answer);
+                Ok(Ok(reply)) => {
+                    self.tools
+                        .ai_history
+                        .push(ChatMessage::assistant(reply.content.clone()));
+                    self.tools.ai_answer = Some(reply.content);
+                    self.tools.ai_usage = Some(reply.usage);
                     self.tools.ai_loading = false;
+                    let path = self.cfg_path.with_extension("ai.json");
+                    let _ = ai::save_history(&path, &self.tools.ai_history);
                 }
                 Ok(Err(e)) => {
                     self.tools.ai_error = Some(e);
@@ -2791,8 +3201,9 @@ impl GuiApp {
                     let data = transfer::read(&profile, &path)
                         .await
                         .map_err(|e| format!("{e:#}"))?;
-                    let text = String::from_utf8(data)
-                        .map_err(|_| "file is not valid UTF-8 (binary); use Download".to_string())?;
+                    let text = String::from_utf8(data).map_err(|_| {
+                        "file is not valid UTF-8 (binary); use Download".to_string()
+                    })?;
                     Ok(FileResult::Content { path, text })
                 }
                 FileCmd::SaveAndClose(path, text) => {
@@ -2828,6 +3239,28 @@ impl GuiApp {
                         .map_err(|e| format!("{e:#}"))?;
                     Ok(FileResult::Done(format!("Downloaded {n} bytes → {local}")))
                 }
+                FileCmd::UploadDir(local, remote) => {
+                    let n = transfer::upload_dir(&profile, std::path::Path::new(&local), &remote)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!(
+                        "Uploaded directory ({n} bytes) → {remote}"
+                    )))
+                }
+                FileCmd::DownloadDir(remote, local) => {
+                    let n = transfer::download_dir(&profile, &remote, std::path::Path::new(&local))
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!(
+                        "Downloaded directory ({n} bytes) → {local}"
+                    )))
+                }
+                FileCmd::Rename(old, new) => {
+                    transfer::rename(&profile, &old, &new)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(FileResult::Done(format!("Renamed → {new}")))
+                }
             }
         };
         self.tools.files_rx = Some(self.spawn_tool(fut));
@@ -2852,6 +3285,18 @@ impl GuiApp {
         self.focus_session(id);
     }
 
+    /// Move a session tab by `delta` positions (drag reorder / Alt+Shift+arrows).
+    fn reorder_tab(&mut self, id: usize, delta: isize) {
+        let Some(from) = self.sessions.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let to = (from as isize + delta).clamp(0, self.sessions.len() as isize - 1) as usize;
+        if to != from {
+            let item = self.sessions.remove(from);
+            self.sessions.insert(to, item);
+            self.persist_quiet();
+        }
+    }
 
     fn apply_actions(&mut self, actions: Vec<UiAction>) {
         for a in actions {
@@ -2903,11 +3348,8 @@ impl GuiApp {
                 }
                 UiAction::EditWorkspace(idx) => {
                     if let Some(ws) = self.workspaces.get(idx).cloned() {
-                        self.workspace_editor = Some(WorkspaceEditor::from_workspace(
-                            idx,
-                            &ws,
-                            &self.profiles,
-                        ));
+                        self.workspace_editor =
+                            Some(WorkspaceEditor::from_workspace(idx, &ws, &self.profiles));
                     }
                 }
                 UiAction::DeleteWorkspace(idx) => {
@@ -2937,15 +3379,91 @@ impl GuiApp {
                         self.send_to_active(&t.command);
                     }
                 }
+                UiAction::ImportSshConfig => {
+                    match crate::ssh_config::import_default(&self.profiles) {
+                        Ok(new_profiles) if new_profiles.is_empty() => {
+                            self.notice =
+                                Some(("SSH config: no new hosts found".into(), Instant::now()));
+                        }
+                        Ok(new_profiles) => {
+                            let names: Vec<String> =
+                                new_profiles.iter().map(|p| p.name.clone()).collect();
+                            let n = new_profiles.len();
+                            self.profiles.extend(new_profiles);
+                            match self.persist_profiles() {
+                                Ok(()) => {
+                                    self.notice = Some((
+                                        format!("Imported {n} SSH host(s): {}", names.join(", ")),
+                                        Instant::now(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.notice = Some((
+                                        format!("SSH import save failed: {e}"),
+                                        Instant::now(),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.notice = Some((format!("SSH config import: {e}"), Instant::now()));
+                        }
+                    }
+                }
+                UiAction::ExportSessionLog => {
+                    let Some(id) = self.active else { continue };
+                    let Some(sess) = self.sessions.iter().find(|s| s.id == id) else {
+                        continue;
+                    };
+                    let text = search::clean_output_text(&sess.output_text);
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let safe: String = sess
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let dir = std::env::var("DECKTERM_EXPORT_DIR")
+                        .ok()
+                        .filter(|d| !d.trim().is_empty())
+                        .map(std::path::PathBuf::from)
+                        .or_else(dirs::download_dir)
+                        .or_else(dirs::home_dir)
+                        .unwrap_or_else(|| {
+                            self.cfg_path
+                                .parent()
+                                .unwrap_or(std::path::Path::new("."))
+                                .to_path_buf()
+                        });
+                    let path = dir.join(format!("deckterm-{safe}-{stamp}.log"));
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(()) => {
+                            self.notice = Some((
+                                format!("Session log exported: {}", path.display()),
+                                Instant::now(),
+                            ));
+                            self.voice.last_spoken = Some(path.to_string_lossy().into_owned());
+                        }
+                        Err(e) => {
+                            self.notice = Some((format!("Export log failed: {e}"), Instant::now()));
+                        }
+                    }
+                }
+                UiAction::ReorderTab { id, delta } => self.reorder_tab(id, delta),
                 UiAction::OpenTunnel(idx) => {
                     if let Some(t) = self.tunnels.get(idx).cloned() {
                         if self.tunnel_stops.remove(&t.name).is_some() {
                             self.persist_quiet();
-                        } else if let Some(p) = self
-                            .profiles
-                            .iter()
-                            .find(|p| p.name == t.profile)
-                            .cloned()
+                        } else if let Some(p) =
+                            self.profiles.iter().find(|p| p.name == t.profile).cloned()
                         {
                             let started = {
                                 let _guard = self.rt.enter();
@@ -3065,9 +3583,7 @@ impl GuiApp {
             match ev {
                 SttEvent::Ready => self.voice.stt_error = None,
                 SttEvent::Transcript(text) => {
-                    if !self.voice.transcript.is_empty()
-                        && !self.voice.transcript.ends_with(' ')
-                    {
+                    if !self.voice.transcript.is_empty() && !self.voice.transcript.ends_with(' ') {
                         self.voice.transcript.push(' ');
                     }
                     self.voice.transcript.push_str(&text);
@@ -3148,9 +3664,7 @@ impl GuiApp {
                             s.voice_primed = true;
                         }
                         None
-                    } else if !s.closed
-                        && s.last_output.elapsed() >= Duration::from_millis(700)
-                    {
+                    } else if !s.closed && s.last_output.elapsed() >= Duration::from_millis(700) {
                         voice::speakable_new_output(&screen, &mut s.spoken_seen, mode)
                     } else {
                         None
@@ -3165,7 +3679,9 @@ impl GuiApp {
                 if !muted {
                     let priority = voice::is_priority_speech(&text);
                     let voice_name = self.voice.selected_voice.clone();
-                    self.voice.tts.speak(text.clone(), priority, &voice_name, self.voice.rate);
+                    self.voice
+                        .tts
+                        .speak(text.clone(), priority, &voice_name, self.voice.rate);
                     self.voice.last_spoken = Some(text);
                 }
             }
@@ -3191,18 +3707,32 @@ impl GuiApp {
             "Ctrl+Shift+N".into(),
             UiAction::NewTab,
         );
-        push("New saved session…".into(), String::new(), UiAction::NewProfile);
         push(
-            format!("{} sidebar", if self.sidebar_open { "Hide" } else { "Show" }),
+            "New saved session…".into(),
+            String::new(),
+            UiAction::NewProfile,
+        );
+        push(
+            format!(
+                "{} sidebar",
+                if self.sidebar_open { "Hide" } else { "Show" }
+            ),
             "Ctrl+B".into(),
             UiAction::ToggleSidebar,
         );
         push(
-            format!("{} voice panel", if self.voice.open { "Hide" } else { "Show" }),
+            format!(
+                "{} voice panel",
+                if self.voice.open { "Hide" } else { "Show" }
+            ),
             "Ctrl+Shift+U".into(),
             UiAction::ToggleVoice,
         );
-        push("Stop speaking".into(), String::new(), UiAction::StopSpeaking);
+        push(
+            "Stop speaking".into(),
+            String::new(),
+            UiAction::StopSpeaking,
+        );
         push(
             "Increase terminal font size".into(),
             "Ctrl+=".into(),
@@ -3213,18 +3743,48 @@ impl GuiApp {
             "Ctrl+-".into(),
             UiAction::FontSmaller,
         );
+        push(
+            "Import SSH config hosts…".into(),
+            "~/.ssh/config".into(),
+            UiAction::ImportSshConfig,
+        );
+        push(
+            "Export active session log".into(),
+            "".into(),
+            UiAction::ExportSessionLog,
+        );
         push("Settings…".into(), "Ctrl+,".into(), UiAction::OpenSettings);
-        push("Search terminal output…".into(), "Ctrl+Shift+F".into(), UiAction::OpenSearch);
-        push("Remote files (SFTP)…".into(), String::new(), UiAction::OpenFiles);
-        push("Port forwarding (tunnels)…".into(), String::new(), UiAction::OpenTunnels);
-        push("Remote monitoring…".into(), String::new(), UiAction::OpenMonitor);
+        push(
+            "Search terminal output…".into(),
+            "Ctrl+Shift+F".into(),
+            UiAction::OpenSearch,
+        );
+        push(
+            "Remote files (SFTP)…".into(),
+            String::new(),
+            UiAction::OpenFiles,
+        );
+        push(
+            "Port forwarding (tunnels)…".into(),
+            String::new(),
+            UiAction::OpenTunnels,
+        );
+        push(
+            "Remote monitoring…".into(),
+            String::new(),
+            UiAction::OpenMonitor,
+        );
         push("Agent manager…".into(), String::new(), UiAction::OpenAgents);
         push(
             format!("Approval Center ({})", self.tools.approvals.len()),
             "Ctrl+Shift+Y".into(),
             UiAction::OpenApprovals,
         );
-        push("AI assistant…".into(), "Ctrl+Shift+A".into(), UiAction::OpenAi);
+        push(
+            "AI assistant…".into(),
+            "Ctrl+Shift+A".into(),
+            UiAction::OpenAi,
+        );
         push("MCP tools…".into(), String::new(), UiAction::OpenMcp);
         push("EC2 / SSM…".into(), String::new(), UiAction::OpenEc2);
         for (idx, t) in self.settings.templates.iter().enumerate() {
@@ -3287,7 +3847,11 @@ impl GuiApp {
                 format!("Ctrl+{}", idx + 1),
                 UiAction::FocusTab(s.id),
             );
-            push(format!("Close {}", s.name), String::new(), UiAction::CloseTab(s.id));
+            push(
+                format!("Close {}", s.name),
+                String::new(),
+                UiAction::CloseTab(s.id),
+            );
         }
         for (idx, p) in self.profiles.iter().enumerate() {
             push(
@@ -3335,7 +3899,7 @@ impl GuiApp {
             .max_width(380.0)
             .frame(
                 egui::Frame::none()
-                    .fill(PANEL_BG)
+                    .fill(panel_bg())
                     .inner_margin(egui::Margin::symmetric(12.0, 12.0)),
             )
             .show_animated(ctx, sidebar_open, |ui| {
@@ -3346,21 +3910,19 @@ impl GuiApp {
                             RichText::new("deckterm")
                                 .size(17.0)
                                 .strong()
-                                .color(TEXT),
+                                .color(text_color()),
                         );
                         ui.label(
                             RichText::new("v0.1 · terminal workspace")
                                 .size(10.5)
-                                .color(TEXT_FAINT),
+                                .color(text_faint()),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Collapse")
-                                        .size(10.5)
-                                        .color(TEXT_DIM),
+                                    RichText::new("Collapse").size(10.5).color(text_dim()),
                                 )
                                 .frame(false),
                             )
@@ -3384,11 +3946,9 @@ impl GuiApp {
                     );
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("Ctrl K").size(10.5).color(TEXT_DIM),
-                            )
-                            .fill(CARD_BG)
-                            .rounding(6.0),
+                            egui::Button::new(RichText::new("Ctrl K").size(10.5).color(text_dim()))
+                                .fill(card_bg())
+                                .rounding(6.0),
                         )
                         .on_hover_text("Command palette (Ctrl+K)")
                         .clicked()
@@ -3403,7 +3963,7 @@ impl GuiApp {
                     .add_sized(
                         [ui.available_width(), 30.0],
                         egui::Button::new(RichText::new("+ New session").strong())
-                            .fill(ACCENT)
+                            .fill(accent_color())
                             .rounding(8.0),
                     )
                     .on_hover_text("Create a saved session")
@@ -3419,9 +3979,9 @@ impl GuiApp {
                         .add_sized(
                             [w, 26.0],
                             egui::Button::new(
-                                RichText::new("History").size(11.5).color(TEXT),
+                                RichText::new("History").size(11.5).color(text_color()),
                             )
-                            .fill(CARD_BG)
+                            .fill(card_bg())
                             .rounding(6.0),
                         )
                         .on_hover_text("Command history (Ctrl+Shift+H)")
@@ -3433,9 +3993,9 @@ impl GuiApp {
                         .add_sized(
                             [w, 26.0],
                             egui::Button::new(
-                                RichText::new("Remote tmux").size(11.5).color(TEXT),
+                                RichText::new("Remote tmux").size(11.5).color(text_color()),
                             )
-                            .fill(CARD_BG)
+                            .fill(card_bg())
                             .rounding(6.0),
                         )
                         .on_hover_text("List/attach/kill tmux sessions on an SSH host")
@@ -3452,15 +4012,13 @@ impl GuiApp {
                         RichText::new("WORKSPACES")
                             .size(10.5)
                             .strong()
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("+ Workspace")
-                                        .size(10.5)
-                                        .color(TEXT_DIM),
+                                    RichText::new("+ Workspace").size(10.5).color(text_dim()),
                                 )
                                 .frame(false),
                             )
@@ -3479,7 +4037,7 @@ impl GuiApp {
                     ui.label(
                         RichText::new("Group sessions into a project workspace.")
                             .size(10.5)
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                 }
                 ui.add_space(10.0);
@@ -3490,13 +4048,13 @@ impl GuiApp {
                         RichText::new("SESSIONS")
                             .size(10.5)
                             .strong()
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{active_count} Active"))
                                 .size(10.5)
-                                .color(TEXT_FAINT),
+                                .color(text_faint()),
                         );
                     });
                 });
@@ -3516,10 +4074,10 @@ impl GuiApp {
                     .show(ui, |ui| {
                         if profiles.is_empty() {
                             ui.add_space(12.0);
-                            ui.label(RichText::new("No saved sessions yet.").color(TEXT_DIM));
+                            ui.label(RichText::new("No saved sessions yet.").color(text_dim()));
                             ui.label(
                                 RichText::new("Click “+ New session” to create one.")
-                                    .color(TEXT_FAINT)
+                                    .color(text_faint())
                                     .size(12.0),
                             );
                         }
@@ -3538,7 +4096,7 @@ impl GuiApp {
                         }
                         if !profiles.is_empty() && shown == 0 {
                             ui.add_space(12.0);
-                            ui.label(RichText::new("No matches.").color(TEXT_DIM));
+                            ui.label(RichText::new("No matches.").color(text_dim()));
                         }
                     });
 
@@ -3549,13 +4107,13 @@ impl GuiApp {
                         RichText::new("LOCAL MACHINE · WINDOWS")
                             .size(10.0)
                             .strong()
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("Click to open · Edit · × delete")
                             .size(10.5)
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                 });
             });
@@ -3580,10 +4138,12 @@ impl GuiApp {
         let sidebar_open = self.sidebar_open;
         let voice_open = self.voice.open;
         let voice_busy = self.voice.listening || self.voice.tts.is_speaking();
+        let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
+        let mut drag_stop: Option<(usize, Pos2)> = None;
         egui::TopBottomPanel::top("tabs_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(APP_BG)
+                    .fill(app_bg())
                     .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
             )
             .show(ctx, |ui| {
@@ -3604,12 +4164,12 @@ impl GuiApp {
                         RichText::new("Local machine")
                             .size(15.0)
                             .strong()
-                            .color(TEXT),
+                            .color(text_color()),
                     );
                     ui.label(
                         RichText::new(format!("· {open_count} active"))
                             .size(12.0)
-                            .color(TEXT_DIM),
+                            .color(text_dim()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -3617,7 +4177,7 @@ impl GuiApp {
                                 egui::Button::new(
                                     RichText::new("Search  Ctrl K")
                                         .size(11.5)
-                                        .color(TEXT_DIM),
+                                        .color(text_dim()),
                                 )
                                 .frame(false),
                             )
@@ -3651,7 +4211,7 @@ impl GuiApp {
                                 egui::Button::new(
                                     RichText::new("Shortcuts  F1")
                                         .size(11.5)
-                                        .color(TEXT_DIM),
+                                        .color(text_dim()),
                                 )
                                 .frame(false),
                             )
@@ -3669,11 +4229,11 @@ impl GuiApp {
                             .add(
                                 egui::Button::new(
                                     RichText::new(voice_label).size(11.5).color(
-                                        if voice_open { Color32::WHITE } else { TEXT_DIM },
+                                        if voice_open { Color32::WHITE } else { text_dim() },
                                     ),
                                 )
                                 .fill(if voice_open {
-                                    ACCENT
+                                    accent_color()
                                 } else {
                                     Color32::TRANSPARENT
                                 })
@@ -3694,26 +4254,44 @@ impl GuiApp {
                     ui.horizontal(|ui| {
                         for (id, name, selected, closed, error, running) in &tabs {
                             let (dot, color) = if *closed {
-                                ("×", TEXT_DIM)
+                                ("×", text_dim())
                             } else if *error {
-                                ("●", RED)
+                                ("●", red_color())
                             } else if *running {
-                                ("●", if *selected { Color32::WHITE } else { GREEN })
+                                ("●", if *selected { Color32::WHITE } else { green_color() })
                             } else {
-                                ("●", ORANGE)
+                                ("●", orange_color())
                             };
-                            let label = RichText::new(format!("{dot} {name}")).color(color);
-                            let fill = if *selected { ACCENT } else { CARD_BG };
-                            if ui
-                                .add(
-                                    egui::Button::new(label)
-                                        .fill(fill)
-                                        .rounding(14.0),
-                                )
-                                .clicked()
-                            {
+                            let fill = if *selected { accent_color() } else { card_bg() };
+                            // Custom-drawn pill with click + drag sense so tabs
+                            // can be reordered by dragging them.
+                            let galley = ui.painter().layout_no_wrap(
+                                format!("{dot} {name}"),
+                                FontId::proportional(13.0),
+                                color,
+                            );
+                            let size = galley.size() + Vec2::new(22.0, 9.0);
+                            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                            let fill = if resp.hovered() && !*selected {
+                                row_active()
+                            } else {
+                                fill
+                            };
+                            ui.painter().rect_filled(rect, 14.0, fill);
+                            ui.painter().galley(rect.min + Vec2::new(11.0, 4.5), galley, color);
+                            if resp.clicked() {
                                 actions.push(UiAction::FocusTab(*id));
                             }
+                            if resp.drag_stopped() {
+                                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                    drag_stop = Some((*id, pos));
+                                }
+                            }
+                            if resp.dragged() {
+                                let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
+                                ui.painter().circle_filled(pos, 3.0, accent_color());
+                            }
+                            tab_rects.push((*id, rect));
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -3732,7 +4310,7 @@ impl GuiApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("+ New").size(11.5).color(TEXT_DIM),
+                                    RichText::new("+ New").size(11.5).color(text_dim()),
                                 )
                                 .frame(false),
                             )
@@ -3744,6 +4322,26 @@ impl GuiApp {
                     });
                 });
             });
+        if let Some((id, pos)) = drag_stop {
+            let from = tabs.iter().position(|(tid, ..)| *tid == id);
+            let target = tab_rects
+                .iter()
+                .enumerate()
+                .min_by(|(_, (_, a)), (_, (_, b))| {
+                    let da = (a.center().x - pos.x).abs();
+                    let db = (b.center().x - pos.x).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i);
+            if let (Some(from), Some(to)) = (from, target) {
+                if from != to {
+                    actions.push(UiAction::ReorderTab {
+                        id,
+                        delta: to as isize - from as isize,
+                    });
+                }
+            }
+        }
     }
 
     fn show_status(&mut self, ctx: &egui::Context) {
@@ -3759,100 +4357,86 @@ impl GuiApp {
             .unwrap_or_else(|| "Local".into());
         let (cols, rows) = (self.last_cols, self.last_rows);
         let voice_state: Option<(String, Color32)> = if self.voice.listening {
-            Some(("● Listening".into(), ACCENT))
+            Some(("● Listening".into(), accent_color()))
         } else if self.voice.tts.is_speaking() {
-            Some(("● Speaking".into(), GREEN))
+            Some(("● Speaking".into(), green_color()))
         } else if self.voice.muted {
-            Some(("● Voice muted".into(), ORANGE))
+            Some(("● Voice muted".into(), orange_color()))
         } else {
             None
         };
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(PANEL_BG)
+                    .fill(panel_bg())
                     .inner_margin(egui::Margin::symmetric(12.0, 5.0)),
             )
             .show(ctx, |ui| {
                 let compact = ui.available_width() < 560.0;
-                ui.horizontal(|ui| {
-                    match info {
-                        Some((name, status, scroll, error)) => {
-                            let color = status_color(&status, error);
-                            let (badge, _) = status_badge(&status, false);
-                            let dot_pos = ui.cursor().left_center() + Vec2::new(4.0, 0.0);
-                            ui.painter().circle_filled(dot_pos, 3.5, color);
-                            ui.add_space(12.0);
+                ui.horizontal(|ui| match info {
+                    Some((name, status, scroll, error)) => {
+                        let color = status_color(&status, error);
+                        let (badge, _) = status_badge(&status, false);
+                        let dot_pos = ui.cursor().left_center() + Vec2::new(4.0, 0.0);
+                        ui.painter().circle_filled(dot_pos, 3.5, color);
+                        ui.add_space(12.0);
+                        if !compact {
+                            ui.label(
+                                RichText::new(format!("Local · {detail} · Windows"))
+                                    .size(11.5)
+                                    .color(text_dim()),
+                            );
+                            ui.label(RichText::new("·").size(11.5).color(text_faint()));
+                        }
+                        ui.label(RichText::new(name).strong().size(11.5).color(text_color()));
+                        ui.label(RichText::new(format!("· {badge}")).size(11.5).color(color));
+                        if scroll > 0 && !compact {
+                            ui.label(
+                                RichText::new(format!("· scrollback +{scroll} (type to return)"))
+                                    .size(11.5)
+                                    .color(orange_color()),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("UTF-8 · {cols}×{rows}"))
+                                    .size(11.0)
+                                    .color(text_faint()),
+                            );
+                            if let Some((label, color)) = &voice_state {
+                                ui.label(RichText::new(label).size(11.0).color(*color));
+                            }
                             if !compact {
+                                let ready = self
+                                    .notice
+                                    .as_ref()
+                                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(8))
+                                    .map(|(msg, _)| msg.as_str())
+                                    .unwrap_or("Ready");
                                 ui.label(
-                                    RichText::new(format!("Local · {detail} · Windows"))
-                                        .size(11.5)
-                                        .color(TEXT_DIM),
-                                );
-                                ui.label(RichText::new("·").size(11.5).color(TEXT_FAINT));
-                            }
-                            ui.label(RichText::new(name).strong().size(11.5).color(TEXT));
-                            ui.label(
-                                RichText::new(format!("· {badge}"))
-                                    .size(11.5)
-                                    .color(color),
-                            );
-                            if scroll > 0 && !compact {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "· scrollback +{scroll} (type to return)"
-                                    ))
-                                    .size(11.5)
-                                    .color(ORANGE),
+                                    RichText::new(format!("Sessions: {open_count} · {ready}"))
+                                        .size(11.0)
+                                        .color(text_dim()),
                                 );
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!("UTF-8 · {cols}×{rows}"))
-                                            .size(11.0)
-                                            .color(TEXT_FAINT),
-                                    );
-                                    if let Some((label, color)) = &voice_state {
-                                        ui.label(
-                                            RichText::new(label).size(11.0).color(*color),
-                                        );
-                                    }
-                                    if !compact {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Sessions: {open_count} · Ready"
-                                            ))
-                                            .size(11.0)
-                                            .color(TEXT_DIM),
-                                        );
-                                    }
-                                },
-                            );
-                        }
-                        None => {
+                        });
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("No active session")
+                                .size(11.5)
+                                .color(text_dim()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new("No active session")
-                                    .size(11.5)
-                                    .color(TEXT_DIM),
+                                RichText::new(format!("UTF-8 · {cols}×{rows}"))
+                                    .size(11.0)
+                                    .color(text_faint()),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!("UTF-8 · {cols}×{rows}"))
-                                            .size(11.0)
-                                            .color(TEXT_FAINT),
-                                    );
-                                    if let Some((label, color)) = &voice_state {
-                                        ui.label(
-                                            RichText::new(label).size(11.0).color(*color),
-                                        );
-                                    }
-                                },
-                            );
-                        }
+                            if let Some((label, color)) = &voice_state {
+                                ui.label(RichText::new(label).size(11.0).color(*color));
+                            }
+                        });
                     }
                 });
             });
@@ -3872,7 +4456,7 @@ impl GuiApp {
 
     fn show_terminal(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG))
+            .frame(egui::Frame::none().fill(bg_color()))
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
                 let Some(layout) = self.layout.clone() else {
@@ -3882,7 +4466,7 @@ impl GuiApp {
                             RichText::new("No session open")
                                 .size(22.0)
                                 .strong()
-                                .color(TEXT),
+                                .color(text_color()),
                         );
                         ui.add_space(4.0);
                         ui.label(
@@ -3890,14 +4474,14 @@ impl GuiApp {
                                 "Pick a saved session from the sidebar, or open the command palette with Ctrl+K.",
                             )
                             .size(13.0)
-                            .color(TEXT_DIM),
+                            .color(text_dim()),
                         );
                         ui.add_space(18.0);
                         if ui
                             .add_sized(
                                 [210.0, 34.0],
                                 egui::Button::new(RichText::new("Open local shell").strong())
-                                    .fill(ACCENT)
+                                    .fill(accent_color())
                                     .rounding(8.0),
                             )
                             .clicked()
@@ -3967,7 +4551,7 @@ impl GuiApp {
                     ui.painter().rect_filled(
                         drect,
                         0.0,
-                        if hovered { ACCENT } else { BORDER },
+                        if hovered { accent_color() } else { border_color() },
                     );
                     if hovered {
                         ui.ctx().set_cursor_icon(match div.dir {
@@ -4033,28 +4617,30 @@ impl GuiApp {
             )
         };
         let painter_all = ui.painter_at(full);
-        painter_all.rect_filled(full, 0.0, BG);
+        painter_all.rect_filled(full, 0.0, bg_color());
         let header_h = if full.height() > 80.0 { 34.0 } else { 0.0 };
         let rect = if header_h > 0.0 {
             let header = Rect::from_min_size(full.min, Vec2::new(full.width(), header_h));
-            painter_all.rect_filled(header, 0.0, CARD_BG);
+            painter_all.rect_filled(header, 0.0, card_bg());
             painter_all.line_segment(
                 [
                     Pos2::new(header.left(), header.bottom() - 0.5),
                     Pos2::new(header.right(), header.bottom() - 0.5),
                 ],
-                Stroke::new(1.0_f32, BORDER),
+                Stroke::new(1.0_f32, border_color()),
             );
             let title = format!("{:02} · {name}", idx + 1);
             let galley = painter_all.layout_job(egui::text::LayoutJob::simple_singleline(
                 title,
                 FontId::proportional(13.0),
-                TEXT,
+                text_color(),
             ));
-            let title_pos =
-                Pos2::new(header.left() + 12.0, header.center().y - galley.size().y * 0.5);
+            let title_pos = Pos2::new(
+                header.left() + 12.0,
+                header.center().y - galley.size().y * 0.5,
+            );
             let title_w = galley.size().x;
-            painter_all.galley(title_pos, galley, TEXT);
+            painter_all.galley(title_pos, galley, text_color());
             let (badge_text, badge_color) = status_badge(&stat, closed);
             let badge_rect = Rect::from_min_size(
                 Pos2::new(title_pos.x + title_w + 10.0, header.center().y - 9.0),
@@ -4086,16 +4672,8 @@ impl GuiApp {
             let mut bx = header.right() - 8.0 - btn_w;
             let by = header.center().y - btn_h * 0.5;
             let defs: [(&str, &str, UiAction); 4] = [
-                (
-                    "×",
-                    "Close session (Ctrl+Shift+W)",
-                    UiAction::CloseTab(id),
-                ),
-                (
-                    "Z",
-                    "Toggle pane zoom (Alt+Enter)",
-                    UiAction::ZoomPane(id),
-                ),
+                ("×", "Close session (Ctrl+Shift+W)", UiAction::CloseTab(id)),
+                ("Z", "Toggle pane zoom (Alt+Enter)", UiAction::ZoomPane(id)),
                 (
                     "H",
                     "Split stacked (Ctrl+Shift+E)",
@@ -4120,7 +4698,7 @@ impl GuiApp {
                     .on_hover_text(tip);
                 let hov = resp.hovered();
                 if hov {
-                    painter_all.rect(r, 4.0, ROW_HOVER, Stroke::new(1.0_f32, BORDER));
+                    painter_all.rect(r, 4.0, row_hover(), Stroke::new(1.0_f32, border_color()));
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 painter_all.text(
@@ -4128,7 +4706,7 @@ impl GuiApp {
                     Align2::CENTER_CENTER,
                     label,
                     FontId::proportional(11.0),
-                    if hov { Color32::WHITE } else { TEXT_DIM },
+                    if hov { Color32::WHITE } else { text_dim() },
                 );
                 if resp.clicked() {
                     actions.push(act);
@@ -4147,7 +4725,7 @@ impl GuiApp {
                     Align2::RIGHT_CENTER,
                     info,
                     FontId::proportional(11.0),
-                    TEXT_DIM,
+                    text_dim(),
                 );
             }
             Rect::from_min_max(
@@ -4164,10 +4742,7 @@ impl GuiApp {
         // Clicking a pane focuses it and returns keyboard focus from any text
         // input (sidebar filter, voice transcript, …).
         let clicked_here = ui.input(|i| {
-            i.pointer.primary_pressed()
-                && i.pointer
-                    .hover_pos()
-                    .is_some_and(|p| rect.contains(p))
+            i.pointer.primary_pressed() && i.pointer.hover_pos().is_some_and(|p| rect.contains(p))
         });
         if clicked_here {
             if !focused {
@@ -4197,12 +4772,13 @@ impl GuiApp {
                 rows,
             },
         );
-        let hovered = ui.input(|i| {
-            i.pointer
-                .hover_pos()
-                .is_some_and(|p| rect.contains(p))
-        });
+        let hovered = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
         let wheel = ui.input(|i| i.raw_scroll_delta.y);
+        let search_query = if self.tools.search_open {
+            self.tools.search_query.clone()
+        } else {
+            String::new()
+        };
 
         let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else {
             return;
@@ -4233,7 +4809,27 @@ impl GuiApp {
         }
         s.parser.screen_mut().set_scrollback(s.scroll);
 
-        draw_screen(&painter, rect, s.parser.screen(), &font, cell_w, cell_h, s.scroll == 0);
+        draw_screen(
+            &painter,
+            rect,
+            s.parser.screen(),
+            &font,
+            cell_w,
+            cell_h,
+            s.scroll == 0,
+        );
+        if !search_query.trim().is_empty() {
+            paint_search_highlights(
+                &painter,
+                rect,
+                s.parser.screen(),
+                cols as usize,
+                rows as usize,
+                cell_w,
+                cell_h,
+                &search_query,
+            );
+        }
         if let Some(sel) = self.selection {
             if sel.session == id {
                 paint_selection(&painter, rect, cell_w, cell_h, sel);
@@ -4241,11 +4837,7 @@ impl GuiApp {
         }
 
         if s.closed {
-            painter.rect_filled(
-                rect,
-                0.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 150),
-            );
+            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -4263,7 +4855,11 @@ impl GuiApp {
                 Color32::from_rgb(240, 110, 110),
             );
         }
-        let border_col = if focused { ACCENT } else { BORDER };
+        let border_col = if focused {
+            accent_color()
+        } else {
+            border_color()
+        };
         painter.rect_stroke(full.shrink(0.5), 0.0, Stroke::new(1.0_f32, border_col));
     }
 
@@ -4366,6 +4962,34 @@ impl GuiApp {
                                     ui.end_row();
                                 }
                             }
+                            ui.label("Environment");
+                            ui.vertical(|ui| {
+                                let mut remove_env = None;
+                                for (ei, e) in ed.env.iter_mut().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut e.name)
+                                                .hint_text("NAME")
+                                                .desired_width(110.0),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut e.value)
+                                                .hint_text("value")
+                                                .desired_width(170.0),
+                                        );
+                                        if ui.small_button("×").clicked() {
+                                            remove_env = Some(ei);
+                                        }
+                                    });
+                                }
+                                if let Some(ei) = remove_env {
+                                    ed.env.remove(ei);
+                                }
+                                if ui.small_button("+ Env var").clicked() {
+                                    ed.env.push(EnvVar::default());
+                                }
+                            });
+                            ui.end_row();
                         });
                     if let Some(e) = &ed.error {
                         ui.colored_label(Color32::from_rgb(255, 100, 100), format!("Error: {e}"));
@@ -4377,7 +5001,7 @@ impl GuiApp {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("Save").strong())
-                                    .fill(ACCENT)
+                                    .fill(accent_color())
                                     .rounding(6.0),
                             )
                             .clicked()
@@ -4442,9 +5066,7 @@ impl GuiApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Delete")
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new("Delete").strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
                             .rounding(6.0),
@@ -4489,17 +5111,17 @@ impl GuiApp {
             .max_width(440.0)
             .frame(
                 egui::Frame::none()
-                    .fill(PANEL_BG)
+                    .fill(panel_bg())
                     .inner_margin(egui::Margin::symmetric(12.0, 12.0)),
             )
             .show_animated(ctx, open, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Voice").size(17.0).strong().color(TEXT));
+                    ui.label(RichText::new("Voice").size(17.0).strong().color(text_color()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Close").size(10.5).color(TEXT_DIM),
+                                    RichText::new("Close").size(10.5).color(text_dim()),
                                 )
                                 .frame(false),
                             )
@@ -4513,24 +5135,24 @@ impl GuiApp {
                 ui.label(
                     RichText::new("TermFlow Voice · local SAPI / System.Speech")
                         .size(10.5)
-                        .color(TEXT_FAINT),
+                        .color(text_faint()),
                 );
                 ui.add_space(6.0);
 
                 let (status, color) = if self.voice.listening {
-                    ("● Listening…", ACCENT)
+                    ("● Listening…", accent_color())
                 } else if self.voice.tts.is_speaking() {
-                    ("● Speaking…", GREEN)
+                    ("● Speaking…", green_color())
                 } else if self.voice.muted {
-                    ("● Paused (muted)", ORANGE)
+                    ("● Paused (muted)", orange_color())
                 } else {
-                    ("● Ready", GREEN)
+                    ("● Ready", green_color())
                 };
                 ui.label(RichText::new(status).size(12.0).color(color));
                 ui.label(
                     RichText::new(format!("Target: {target}"))
                         .size(11.0)
-                        .color(TEXT_DIM),
+                        .color(text_dim()),
                 );
                 ui.add_space(8.0);
 
@@ -4551,13 +5173,13 @@ impl GuiApp {
                     ui.label(
                         RichText::new("Speak now — recognized text appears below.")
                             .size(10.5)
-                            .color(TEXT_DIM),
+                            .color(text_dim()),
                     );
                 } else if ui
                     .add_sized(
                         [ui.available_width(), 32.0],
                         egui::Button::new(RichText::new("Start listening  (hold F9)").strong())
-                            .fill(ACCENT)
+                            .fill(accent_color())
                             .rounding(8.0),
                     )
                     .on_hover_text("Windows dictation via System.Speech")
@@ -4576,7 +5198,7 @@ impl GuiApp {
                                 egui::Label::new(
                                     RichText::new(format!("Speech input: {err}"))
                                         .size(11.0)
-                                        .color(RED),
+                                        .color(red_color()),
                                 )
                                 .wrap(),
                             );
@@ -4589,7 +5211,7 @@ impl GuiApp {
                     RichText::new("VOICE TRANSCRIPT")
                         .size(10.5)
                         .strong()
-                        .color(TEXT_FAINT),
+                        .color(text_faint()),
                 );
                 ui.add(
                     egui::TextEdit::multiline(&mut self.voice.transcript)
@@ -4601,7 +5223,7 @@ impl GuiApp {
                     if ui
                         .add(
                             egui::Button::new(RichText::new("Send to terminal").strong())
-                                .fill(ACCENT)
+                                .fill(accent_color())
                                 .rounding(6.0),
                         )
                         .clicked()
@@ -4622,11 +5244,11 @@ impl GuiApp {
                     RichText::new("SPEECH OUTPUT")
                         .size(10.5)
                         .strong()
-                        .color(TEXT_FAINT),
+                        .color(text_faint()),
                 );
                 ui.checkbox(&mut self.voice.auto_read, "Auto-read responses (active session)");
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Reading mode").size(11.5).color(TEXT_DIM));
+                    ui.label(RichText::new("Reading mode").size(11.5).color(text_dim()));
                     for m in ReadingMode::all() {
                         if ui
                             .selectable_label(self.voice.mode == m, m.label())
@@ -4637,7 +5259,7 @@ impl GuiApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Voice").size(11.5).color(TEXT_DIM));
+                    ui.label(RichText::new("Voice").size(11.5).color(text_dim()));
                     let selected = if self.voice.selected_voice.is_empty() {
                         "System default".to_string()
                     } else {
@@ -4667,7 +5289,7 @@ impl GuiApp {
                         });
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Speed").size(11.5).color(TEXT_DIM));
+                    ui.label(RichText::new("Speed").size(11.5).color(text_dim()));
                     ui.add(egui::Slider::new(&mut self.voice.rate, -5..=5));
                 });
                 ui.horizontal(|ui| {
@@ -4685,20 +5307,20 @@ impl GuiApp {
                 ui.label(
                     RichText::new(format!("Speech queue: {pending} pending"))
                         .size(11.0)
-                        .color(TEXT_DIM),
+                        .color(text_dim()),
                 );
                 if let Some(cur) = self.voice.tts.current() {
                     ui.label(
                         RichText::new(format!("Speaking: {}", truncate_chars(&cur, 90)))
                             .size(11.0)
-                            .color(GREEN),
+                            .color(green_color()),
                     );
                 }
                 if let Some(last) = &self.voice.last_spoken {
                     ui.label(
                         RichText::new(format!("Last read: {}", truncate_chars(last, 110)))
                             .size(10.5)
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                 }
                 ui.add_space(6.0);
@@ -4707,7 +5329,7 @@ impl GuiApp {
                         "F9 hold = push to talk · code/diffs/logs are skipped · approval requests jump the queue",
                     )
                     .size(10.0)
-                    .color(TEXT_FAINT),
+                    .color(text_faint()),
                 );
             });
         if start_req {
@@ -4752,24 +5374,22 @@ impl GuiApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new("Voice input looks like a destructive command:")
-                        .color(ORANGE),
+                        .color(orange_color()),
                 );
                 ui.add_space(4.0);
-                ui.label(RichText::new(&text).monospace().color(TEXT));
+                ui.label(RichText::new(&text).monospace().color(text_color()));
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Confirm before sending it to the active terminal.")
                         .size(11.5)
-                        .color(TEXT_DIM),
+                        .color(text_dim()),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Run command")
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new("Run command").strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(0x9b, 0x2c, 0x2c))
                             .rounding(6.0),
@@ -4851,8 +5471,8 @@ impl GuiApp {
                 .anchor(Align2::CENTER_TOP, [0.0, 72.0])
                 .show(ctx, |ui| {
                     egui::Frame::none()
-                        .fill(CARD_BG)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .fill(card_bg())
+                        .stroke(Stroke::new(1.0_f32, border_color()))
                         .rounding(10.0)
                         .inner_margin(egui::Margin::same(12.0))
                         .show(ui, |ui| {
@@ -4862,12 +5482,12 @@ impl GuiApp {
                                     RichText::new("Command History")
                                         .size(15.0)
                                         .strong()
-                                        .color(TEXT),
+                                        .color(text_color()),
                                 );
                                 ui.label(
                                     RichText::new(format!("{} entries", rows.len()))
                                         .size(11.0)
-                                        .color(TEXT_FAINT),
+                                        .color(text_faint()),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -4877,7 +5497,7 @@ impl GuiApp {
                                                 egui::Button::new(
                                                     RichText::new("Clear")
                                                         .size(11.0)
-                                                        .color(TEXT_DIM),
+                                                        .color(text_dim()),
                                                 )
                                                 .frame(false),
                                             )
@@ -4896,7 +5516,7 @@ impl GuiApp {
                                     "Favorites are kept on clear · click or Enter runs in the active terminal",
                                 )
                                 .size(10.5)
-                                .color(TEXT_FAINT),
+                                .color(text_faint()),
                             );
                             ui.add_space(6.0);
                             let resp = ui.add(
@@ -4924,7 +5544,7 @@ impl GuiApp {
                                                 "No matching commands."
                                             })
                                             .size(12.0)
-                                            .color(TEXT_DIM),
+                                            .color(text_dim()),
                                         );
                                     }
                                     for (i, row) in rows.iter().enumerate() {
@@ -5003,7 +5623,7 @@ impl GuiApp {
                         RichText::new("SESSIONS (opened together as a split layout)")
                             .size(10.5)
                             .strong()
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                     if ed.selected.len() != profiles.len() {
                         ed.selected.resize(profiles.len(), false);
@@ -5013,11 +5633,9 @@ impl GuiApp {
                         .show(ui, |ui| {
                             if profiles.is_empty() {
                                 ui.label(
-                                    RichText::new(
-                                        "No saved sessions yet — create one first.",
-                                    )
-                                    .size(11.5)
-                                    .color(TEXT_DIM),
+                                    RichText::new("No saved sessions yet — create one first.")
+                                        .size(11.5)
+                                        .color(text_dim()),
                                 );
                             }
                             for (i, p) in profiles.iter().enumerate() {
@@ -5028,7 +5646,7 @@ impl GuiApp {
                             }
                         });
                     if let Some(e) = &ed.error {
-                        ui.colored_label(RED, format!("Error: {e}"));
+                        ui.colored_label(red_color(), format!("Error: {e}"));
                     }
                     ui.add_space(4.0);
                     ui.separator();
@@ -5037,7 +5655,7 @@ impl GuiApp {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("Save").strong())
-                                    .fill(ACCENT)
+                                    .fill(accent_color())
                                     .rounding(6.0),
                             )
                             .clicked()
@@ -5060,14 +5678,11 @@ impl GuiApp {
                         {
                             action = Some(EditorAction::Delete);
                         }
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button("Cancel").clicked() {
-                                    action = Some(EditorAction::Cancel);
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                action = Some(EditorAction::Cancel);
+                            }
+                        });
                     });
                 });
         }
@@ -5121,7 +5736,13 @@ impl GuiApp {
             .iter()
             .enumerate()
             .filter(|(_, p)| !p.local)
-            .map(|(i, p)| (i, p.name.clone(), format!("{}@{}:{}", p.user, p.host, p.port)))
+            .map(|(i, p)| {
+                (
+                    i,
+                    p.name.clone(),
+                    format!("{}@{}:{}", p.user, p.host, p.port),
+                )
+            })
             .collect();
         let mut close = false;
         let mut select_profile: Option<usize> = None;
@@ -5142,7 +5763,7 @@ impl GuiApp {
                             "Manage tmux sessions on an SSH host (EC2). Attach opens an SSH tab running `tmux new-session -A -s <name>`.",
                         )
                         .size(10.5)
-                        .color(TEXT_FAINT),
+                        .color(text_faint()),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -5186,7 +5807,7 @@ impl GuiApp {
                         if ui
                             .add(
                                 egui::Button::new(RichText::new("Create").strong())
-                                    .fill(ACCENT)
+                                    .fill(accent_color())
                                     .rounding(6.0),
                             )
                             .clicked()
@@ -5195,18 +5816,18 @@ impl GuiApp {
                         }
                         if tui.loading {
                             ui.spinner();
-                            ui.label(RichText::new("working…").size(11.0).color(TEXT_DIM));
+                            ui.label(RichText::new("working…").size(11.0).color(text_dim()));
                         }
                     });
                     if let Some(err) = &tui.error {
                         ui.add_space(4.0);
-                        ui.colored_label(RED, format!("tmux: {err}"));
+                        ui.colored_label(red_color(), format!("tmux: {err}"));
                     }
                     ui.add_space(6.0);
                     ui.separator();
                     if tui.sessions.is_empty() && !tui.loading && tui.error.is_none() {
                         ui.label(
-                            RichText::new("No tmux sessions reported.").size(12.0).color(TEXT_DIM),
+                            RichText::new("No tmux sessions reported.").size(12.0).color(text_dim()),
                         );
                     }
                     egui::ScrollArea::vertical()
@@ -5216,12 +5837,12 @@ impl GuiApp {
                                 ui.horizontal(|ui| {
                                     let attached = if s.attached { " · attached" } else { "" };
                                     ui.label(
-                                        RichText::new(&s.name).monospace().size(12.5).color(TEXT),
+                                        RichText::new(&s.name).monospace().size(12.5).color(text_color()),
                                     );
                                     ui.label(
                                         RichText::new(format!("{} window(s){attached}", s.windows))
                                             .size(10.5)
-                                            .color(TEXT_DIM),
+                                            .color(text_dim()),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -5231,7 +5852,7 @@ impl GuiApp {
                                                     egui::Button::new(
                                                         RichText::new("Kill")
                                                             .size(11.0)
-                                                            .color(RED),
+                                                            .color(red_color()),
                                                     )
                                                     .frame(false),
                                                 )
@@ -5247,7 +5868,7 @@ impl GuiApp {
                                                             .strong()
                                                             .size(11.0),
                                                     )
-                                                    .fill(ACCENT)
+                                                    .fill(accent_color())
                                                     .rounding(6.0),
                                                 )
                                                 .on_hover_text(
@@ -5270,7 +5891,7 @@ impl GuiApp {
                                 "tmux keeps running on the server when deckterm closes.",
                             )
                             .size(10.0)
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Close").clicked() {
@@ -5379,144 +6000,270 @@ impl GuiApp {
             .default_width(560.0)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                    ui.label(RichText::new("Appearance").strong().color(ACCENT));
-                    ui.horizontal(|ui| {
-                        ui.label("Theme");
-                        ui.selectable_value(&mut draft.theme, AppTheme::Dark, "Dark");
-                        ui.selectable_value(&mut draft.theme, AppTheme::Light, "Light");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Terminal font size (default)");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut draft.font_size,
-                                9.0..=28.0,
+                egui::ScrollArea::vertical()
+                    .max_height(520.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Appearance").strong().color(accent_color()));
+                        ui.horizontal(|ui| {
+                            ui.label("Theme");
+                            ui.selectable_value(&mut draft.theme, AppTheme::Dark, "Dark");
+                            ui.selectable_value(&mut draft.theme, AppTheme::Light, "Light");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Terminal font size (default)");
+                            ui.add(
+                                egui::Slider::new(&mut draft.font_size, 9.0..=28.0).step_by(1.0),
+                            );
+                            ui.label(format!("{:.0}px", draft.font_size));
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Per-pane override: Ctrl+= / Ctrl+- adjusts the focused pane.",
                             )
-                            .step_by(1.0),
+                            .size(11.0)
+                            .color(text_dim()),
                         );
-                        ui.label(format!("{:.0}px", draft.font_size));
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Per-pane override: Ctrl+= / Ctrl+- adjusts the focused pane.",
-                        )
-                        .size(11.0)
-                        .color(TEXT_DIM),
-                    );
-                    ui.separator();
-                    ui.label(RichText::new("Monitoring thresholds").strong().color(ACCENT));
-                    ui.horizontal(|ui| {
-                        ui.label("Interval (s)");
-                        ui.add(egui::DragValue::new(&mut draft.monitor_interval_secs).range(1..=300));
-                        ui.label("CPU %");
-                        ui.add(egui::DragValue::new(&mut draft.cpu_alert_percent).range(1.0..=100.0));
-                        ui.label("RAM %");
-                        ui.add(egui::DragValue::new(&mut draft.mem_alert_percent).range(1.0..=100.0));
-                        ui.label("Disk %");
-                        ui.add(egui::DragValue::new(&mut draft.disk_alert_percent).range(1.0..=100.0));
-                    });
-                    ui.separator();
-                    ui.label(RichText::new("Environment variables (all local sessions)").strong().color(ACCENT));
-                    let mut remove_env = None;
-                    for (i, e) in draft.env.iter_mut().enumerate() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Monitoring thresholds")
+                                .strong()
+                                .color(accent_color()),
+                        );
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut e.name).hint_text("NAME").desired_width(150.0));
-                            ui.label("=");
-                            ui.add(egui::TextEdit::singleline(&mut e.value).hint_text("value").desired_width(240.0));
-                            if ui.small_button("×").clicked() {
-                                remove_env = Some(i);
-                            }
+                            ui.label("Interval (s)");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.monitor_interval_secs)
+                                    .range(1..=300),
+                            );
+                            ui.label("CPU %");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.cpu_alert_percent)
+                                    .range(1.0..=100.0),
+                            );
+                            ui.label("RAM %");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.mem_alert_percent)
+                                    .range(1.0..=100.0),
+                            );
+                            ui.label("Disk %");
+                            ui.add(
+                                egui::DragValue::new(&mut draft.disk_alert_percent)
+                                    .range(1.0..=100.0),
+                            );
                         });
-                    }
-                    if let Some(i) = remove_env {
-                        draft.env.remove(i);
-                    }
-                    if ui.small_button("+ Add env var").clicked() {
-                        draft.env.push(EnvVar::default());
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("Command templates").strong().color(ACCENT));
-                    let mut remove_tpl = None;
-                    for (i, t) in draft.templates.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut t.name).hint_text("Name").desired_width(140.0));
-                            ui.add(egui::TextEdit::singleline(&mut t.command).hint_text("command sent to terminal").desired_width(300.0));
-                            if ui.small_button("×").clicked() {
-                                remove_tpl = Some(i);
-                            }
-                        });
-                    }
-                    if let Some(i) = remove_tpl {
-                        draft.templates.remove(i);
-                    }
-                    if ui.small_button("+ Add template").clicked() {
-                        draft.templates.push(CommandTemplate::default());
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("AI assistant (OpenAI-compatible)").strong().color(ACCENT));
-                    ui.horizontal(|ui| {
-                        ui.label("Endpoint");
-                        ui.add(egui::TextEdit::singleline(&mut draft.ai.endpoint).desired_width(380.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Model");
-                        ui.add(egui::TextEdit::singleline(&mut draft.ai.model).desired_width(160.0));
-                        ui.label("API key env");
-                        ui.add(egui::TextEdit::singleline(&mut draft.ai.api_key_env).desired_width(160.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("API key (stored encrypted; optional)");
-                        let mut key = draft.ai.api_key.clone().unwrap_or_default();
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut key)
-                                    .hint_text("sk-… (or leave empty and use env var)")
-                                    .password(true)
-                                    .desired_width(300.0),
-                            )
-                            .changed()
-                        {
-                            draft.ai.api_key = if key.trim().is_empty() { None } else { Some(key) };
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Environment variables (all local sessions)")
+                                .strong()
+                                .color(accent_color()),
+                        );
+                        let mut remove_env = None;
+                        for (i, e) in draft.env.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut e.name)
+                                        .hint_text("NAME")
+                                        .desired_width(150.0),
+                                );
+                                ui.label("=");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut e.value)
+                                        .hint_text("value")
+                                        .desired_width(240.0),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    remove_env = Some(i);
+                                }
+                            });
                         }
-                    });
-                    ui.separator();
-                    ui.label(RichText::new("MCP servers (stdio)").strong().color(ACCENT));
-                    let mut remove_mcp = None;
-                    for (i, s) in draft.mcp_servers.iter_mut().enumerate() {
+                        if let Some(i) = remove_env {
+                            draft.env.remove(i);
+                        }
+                        if ui.small_button("+ Add env var").clicked() {
+                            draft.env.push(EnvVar::default());
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Command templates")
+                                .strong()
+                                .color(accent_color()),
+                        );
+                        let mut remove_tpl = None;
+                        for (i, t) in draft.templates.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut t.name)
+                                        .hint_text("Name")
+                                        .desired_width(140.0),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut t.command)
+                                        .hint_text("command sent to terminal")
+                                        .desired_width(300.0),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    remove_tpl = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = remove_tpl {
+                            draft.templates.remove(i);
+                        }
+                        if ui.small_button("+ Add template").clicked() {
+                            draft.templates.push(CommandTemplate::default());
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new("AI assistant (OpenAI-compatible)")
+                                .strong()
+                                .color(accent_color()),
+                        );
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut s.name).hint_text("Name").desired_width(90.0));
-                            ui.add(egui::TextEdit::singleline(&mut s.command).hint_text("command").desired_width(110.0));
-                            let mut args = s.args.join(" ");
+                            ui.label("Endpoint");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.ai.endpoint)
+                                    .desired_width(380.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Model");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.ai.model)
+                                    .desired_width(160.0),
+                            );
+                            ui.label("API key env");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.ai.api_key_env)
+                                    .desired_width(160.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("API key (stored encrypted; optional)");
+                            let mut key = draft.ai.api_key.clone().unwrap_or_default();
                             if ui
                                 .add(
-                                    egui::TextEdit::singleline(&mut args)
-                                        .hint_text("arguments")
-                                        .desired_width(220.0),
+                                    egui::TextEdit::singleline(&mut key)
+                                        .hint_text("sk-… (or leave empty and use env var)")
+                                        .password(true)
+                                        .desired_width(300.0),
                                 )
                                 .changed()
                             {
-                                s.args = args.split_whitespace().map(str::to_string).collect();
-                            }
-                            if ui.small_button("×").clicked() {
-                                remove_mcp = Some(i);
+                                draft.ai.api_key = if key.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(key)
+                                };
                             }
                         });
-                    }
-                    if let Some(i) = remove_mcp {
-                        draft.mcp_servers.remove(i);
-                    }
-                    if ui.small_button("+ Add MCP server").clicked() {
-                        draft.mcp_servers.push(McpServerConfig::default());
-                    }
-                });
+                        ui.separator();
+                        ui.label(
+                            RichText::new("MCP servers (stdio / HTTP / SSE)")
+                                .strong()
+                                .color(accent_color()),
+                        );
+                        let mut remove_mcp = None;
+                        for (i, s) in draft.mcp_servers.iter_mut().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut s.name)
+                                            .hint_text("Name")
+                                            .desired_width(90.0),
+                                    );
+                                    let current = if s.transport.is_empty() {
+                                        "stdio"
+                                    } else {
+                                        s.transport.as_str()
+                                    };
+                                    egui::ComboBox::from_id_salt(("mcp_transport", i))
+                                        .selected_text(current)
+                                        .width(80.0)
+                                        .show_ui(ui, |ui| {
+                                            for t in ["stdio", "http", "sse"] {
+                                                ui.selectable_value(
+                                                    &mut s.transport,
+                                                    t.to_string(),
+                                                    t,
+                                                );
+                                            }
+                                        });
+                                    if s.transport == "http" || s.transport == "sse" {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut s.url)
+                                                .hint_text("http(s)://host/mcp or /sse")
+                                                .desired_width(290.0),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut s.command)
+                                                .hint_text("command")
+                                                .desired_width(110.0),
+                                        );
+                                        let mut args = s.args.join(" ");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut args)
+                                                    .hint_text("arguments")
+                                                    .desired_width(180.0),
+                                            )
+                                            .changed()
+                                        {
+                                            s.args = args
+                                                .split_whitespace()
+                                                .map(str::to_string)
+                                                .collect();
+                                        }
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        remove_mcp = Some(i);
+                                    }
+                                });
+                                if s.transport == "stdio" || s.transport.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("env").size(10.0).color(text_faint()),
+                                        );
+                                        let mut rem = None;
+                                        for (ei, e) in s.env.iter_mut().enumerate() {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut e.name)
+                                                    .hint_text("NAME")
+                                                    .desired_width(75.0),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut e.value)
+                                                    .hint_text("value")
+                                                    .desired_width(95.0),
+                                            );
+                                            if ui.small_button("×").clicked() {
+                                                rem = Some(ei);
+                                            }
+                                        }
+                                        if let Some(ei) = rem {
+                                            s.env.remove(ei);
+                                        }
+                                        if ui.small_button("+env").clicked() {
+                                            s.env.push(EnvVar::default());
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        if let Some(i) = remove_mcp {
+                            draft.mcp_servers.remove(i);
+                        }
+                        if ui.small_button("+ Add MCP server").clicked() {
+                            draft.mcp_servers.push(McpServerConfig::default());
+                        }
+                    });
                 if let Some(e) = &self.tools.settings_error {
-                    ui.colored_label(RED, e);
+                    ui.colored_label(red_color(), e);
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new(RichText::new("Save").strong()).fill(ACCENT))
+                        .add(egui::Button::new(RichText::new("Save").strong()).fill(accent_color()))
                         .clicked()
                     {
                         save = true;
@@ -5525,7 +6272,7 @@ impl GuiApp {
                         cancel = true;
                     }
                     if let Some(e) = &validate_error {
-                        ui.colored_label(RED, e);
+                        ui.colored_label(red_color(), e);
                     }
                 });
                 if save {
@@ -5578,6 +6325,7 @@ impl GuiApp {
         let mut open = true;
         let mut close_clicked = false;
         let mut copy: Option<String> = None;
+        let mut jump_line: Option<usize> = None;
         let query = self.tools.search_query.clone();
         let hits = search::search_lines(&active_text, &query, 300);
         let selected = self.tools.search_selected;
@@ -5601,26 +6349,34 @@ impl GuiApp {
                     ui.label(
                         RichText::new(format!("{} matches", hits.len()))
                             .size(11.5)
-                            .color(TEXT_DIM),
+                            .color(text_dim()),
                     );
                 });
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                    for (i, h) in hits.iter().enumerate() {
-                        let label = format!("{:>5}  {}", h.line, h.text);
-                        let sel = i == selected;
-                        if ui
-                            .selectable_label(sel, RichText::new(label).monospace().size(11.5))
-                            .clicked()
-                        {
-                            self.tools.search_selected = i;
-                            copy = Some(h.text.clone());
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(h) = hits.get(selected) {
+                        jump_line = Some(h.line);
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        for (i, h) in hits.iter().enumerate() {
+                            let label = format!("{:>5}  {}", h.line, h.text);
+                            let sel = i == selected;
+                            if ui
+                                .selectable_label(sel, RichText::new(label).monospace().size(11.5))
+                                .clicked()
+                            {
+                                self.tools.search_selected = i;
+                                copy = Some(h.text.clone());
+                                jump_line = Some(h.line);
+                            }
                         }
-                    }
-                    if hits.is_empty() && !query.trim().is_empty() {
-                        ui.label(RichText::new("No matches").color(TEXT_DIM));
-                    }
-                });
+                        if hits.is_empty() && !query.trim().is_empty() {
+                            ui.label(RichText::new("No matches").color(text_dim()));
+                        }
+                    });
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Copy selected line").clicked() {
@@ -5634,7 +6390,7 @@ impl GuiApp {
                     ui.label(
                         RichText::new("Ctrl+Shift+F toggles · Esc closes")
                             .size(10.5)
-                            .color(TEXT_FAINT),
+                            .color(text_faint()),
                     );
                 });
             });
@@ -5644,9 +6400,29 @@ impl GuiApp {
         if let Some(text) = copy {
             ctx.copy_text(text);
         }
+        if let Some(line) = jump_line {
+            self.jump_to_output_line(line);
+        }
         if !open {
             self.tools.search_open = false;
         }
+    }
+
+    /// Scroll the active terminal so the given 1-based retained-output line
+    /// is visible in the viewport.
+    fn jump_to_output_line(&mut self, line: usize) {
+        let Some(id) = self.active else { return };
+        let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        let total = s.output_text.lines().count().max(1);
+        let rows = s.parser.screen().size().0.get() as usize;
+        let age = total.saturating_sub(line);
+        let want = age.saturating_sub(rows.saturating_sub(1));
+        let max = s.parser.screen().scrollback_len();
+        let scroll = want.min(max);
+        s.scroll = scroll;
+        s.parser.screen_mut().set_scrollback(scroll);
     }
 
     fn show_files_dialog(&mut self, ctx: &egui::Context) {
@@ -5683,11 +6459,7 @@ impl GuiApp {
                             .selected_text(current)
                             .show_ui(ui, |ui| {
                                 for (i, name) in &profiles {
-                                    ui.selectable_value(
-                                        &mut tools.files_profile,
-                                        Some(*i),
-                                        name,
-                                    );
+                                    ui.selectable_value(&mut tools.files_profile, Some(*i), name);
                                 }
                             });
                         if ui.button("Connect / Refresh").clicked() {
@@ -5697,16 +6469,16 @@ impl GuiApp {
                     ui.horizontal(|ui| {
                         ui.label("Path");
                         ui.add(
-                            egui::TextEdit::singleline(&mut tools.files_path)
-                                .desired_width(300.0),
+                            egui::TextEdit::singleline(&mut tools.files_path).desired_width(300.0),
                         );
                         if ui.button("Go").clicked() {
                             cmd = Some(FileCmd::List(tools.files_path.clone()));
                         }
                         if ui.button("Up").clicked() {
-                            let up = transfer::normalize_path(
-                                &format!("{}/..", tools.files_path.trim_end_matches('/')),
-                            );
+                            let up = transfer::normalize_path(&format!(
+                                "{}/..",
+                                tools.files_path.trim_end_matches('/')
+                            ));
                             tools.files_path = up.clone();
                             cmd = Some(FileCmd::List(up));
                         }
@@ -5718,10 +6490,10 @@ impl GuiApp {
                         });
                     }
                     if let Some(e) = &tools.files_error {
-                        ui.colored_label(RED, e);
+                        ui.colored_label(red_color(), e);
                     }
                     if let Some(m) = &tools.files_message {
-                        ui.label(RichText::new(m).color(GREEN));
+                        ui.label(RichText::new(m).color(green_color()));
                     }
                     ui.separator();
                     egui::ScrollArea::both().max_height(240.0).show(ui, |ui| {
@@ -5732,8 +6504,8 @@ impl GuiApp {
                             } else {
                                 format!("  {} B", entry.size)
                             };
-                            let selected = tools.files_selected.as_deref()
-                                == Some(entry.path.as_str());
+                            let selected =
+                                tools.files_selected.as_deref() == Some(entry.path.as_str());
                             let label = format!("{icon} {}{size}", entry.name);
                             if ui.selectable_label(selected, label).clicked() {
                                 tools.files_selected = Some(entry.path.clone());
@@ -5746,7 +6518,7 @@ impl GuiApp {
                             }
                         }
                         if tools.files_entries.is_empty() && !tools.files_loading {
-                            ui.label(RichText::new("(empty or not connected)").color(TEXT_DIM));
+                            ui.label(RichText::new("(empty or not connected)").color(text_dim()));
                         }
                     });
                     ui.separator();
@@ -5762,11 +6534,20 @@ impl GuiApp {
                             }
                         }
                         if ui.button("Download to local").clicked() {
-                            if let (Some(remote), false) = (&selected, tools.files_local_path.trim().is_empty()) {
-                                cmd = Some(FileCmd::Download(
-                                    remote.clone(),
-                                    tools.files_local_path.trim().to_string(),
-                                ));
+                            if let (Some(remote), false) =
+                                (&selected, tools.files_local_path.trim().is_empty())
+                            {
+                                let is_dir = tools
+                                    .files_entries
+                                    .iter()
+                                    .find(|e| &e.path == remote)
+                                    .is_some_and(|e| e.is_dir);
+                                let local = tools.files_local_path.trim().to_string();
+                                cmd = Some(if is_dir {
+                                    FileCmd::DownloadDir(remote.clone(), local)
+                                } else {
+                                    FileCmd::Download(remote.clone(), local)
+                                });
                             }
                         }
                         if ui.button("Delete selected").clicked() {
@@ -5797,7 +6578,12 @@ impl GuiApp {
                                     .to_string();
                                 let dir = tools.files_path.trim_end_matches('/');
                                 let remote = format!("{dir}/{name}");
-                                cmd = Some(FileCmd::Upload(local, remote));
+                                let is_dir = std::path::Path::new(&local).is_dir();
+                                cmd = Some(if is_dir {
+                                    FileCmd::UploadDir(local, remote)
+                                } else {
+                                    FileCmd::Upload(local, remote)
+                                });
                             }
                         }
                     });
@@ -5820,6 +6606,33 @@ impl GuiApp {
                             }
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Rename selected to");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tools.files_rename_to)
+                                .hint_text("new-name")
+                                .desired_width(200.0),
+                        );
+                        if ui.button("Rename").clicked() {
+                            if let Some(old) = &selected {
+                                let new_name = tools
+                                    .files_rename_to
+                                    .trim()
+                                    .trim_start_matches('/')
+                                    .to_string();
+                                if !new_name.is_empty() {
+                                    let dir = old.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                                    let new = if dir.is_empty() {
+                                        format!("/{new_name}")
+                                    } else {
+                                        format!("{dir}/{new_name}")
+                                    };
+                                    tools.files_rename_to.clear();
+                                    cmd = Some(FileCmd::Rename(old.clone(), new));
+                                }
+                            }
+                        }
+                    });
                 });
         }
         if let Some((path, mut text)) = editor_state.take() {
@@ -5832,17 +6645,22 @@ impl GuiApp {
                 .resizable(true)
                 .default_width(620.0)
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text)
-                                .code_editor()
-                                .desired_rows(18)
-                                .desired_width(590.0),
-                        );
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .code_editor()
+                                    .desired_rows(18)
+                                    .desired_width(590.0),
+                            );
+                        });
                     ui.horizontal(|ui| {
                         if ui
-                            .add(egui::Button::new(RichText::new("Save").strong()).fill(ACCENT))
+                            .add(
+                                egui::Button::new(RichText::new("Save").strong())
+                                    .fill(accent_color()),
+                            )
                             .clicked()
                         {
                             save = true;
@@ -5895,44 +6713,49 @@ impl GuiApp {
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new(
-                            "Local (-L) and dynamic SOCKS5 (-D) tunnels run over SSH.",
-                        )
-                        .size(11.0)
-                        .color(TEXT_DIM),
+                        RichText::new("Local (-L) and dynamic SOCKS5 (-D) tunnels run over SSH.")
+                            .size(11.0)
+                            .color(text_dim()),
                     );
                     if let Some(e) = &tools.tunnels_error {
-                        ui.colored_label(RED, e);
+                        ui.colored_label(red_color(), e);
                     }
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        for (i, t) in tunnels.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let dot = if running.get(i).copied().unwrap_or(false) {
-                                    RichText::new("● running").color(GREEN)
-                                } else {
-                                    RichText::new("○ stopped").color(TEXT_DIM)
-                                };
-                                ui.label(dot.size(11.0));
-                                ui.label(RichText::new(&t.name).strong());
-                                ui.label(RichText::new(t.summary()).size(11.0).color(TEXT_DIM));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if running.get(i).copied().unwrap_or(false) {
-                                        if ui.button("Stop").clicked() {
-                                            actions.push(UiAction::OpenTunnel(i));
-                                        }
-                                    } else if ui.button("Start").clicked() {
-                                        actions.push(UiAction::OpenTunnel(i));
-                                    }
-                                    if ui.button("Edit").clicked() {
-                                        edit_idx = Some(Some(i));
-                                    }
-                                    if ui.button("Delete").clicked() {
-                                        delete_idx = Some(i);
-                                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for (i, t) in tunnels.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let dot = if running.get(i).copied().unwrap_or(false) {
+                                        RichText::new("● running").color(green_color())
+                                    } else {
+                                        RichText::new("○ stopped").color(text_dim())
+                                    };
+                                    ui.label(dot.size(11.0));
+                                    ui.label(RichText::new(&t.name).strong());
+                                    ui.label(
+                                        RichText::new(t.summary()).size(11.0).color(text_dim()),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if running.get(i).copied().unwrap_or(false) {
+                                                if ui.button("Stop").clicked() {
+                                                    actions.push(UiAction::OpenTunnel(i));
+                                                }
+                                            } else if ui.button("Start").clicked() {
+                                                actions.push(UiAction::OpenTunnel(i));
+                                            }
+                                            if ui.button("Edit").clicked() {
+                                                edit_idx = Some(Some(i));
+                                            }
+                                            if ui.button("Delete").clicked() {
+                                                delete_idx = Some(i);
+                                            }
+                                        },
+                                    );
                                 });
-                            });
-                        }
-                    });
+                            }
+                        });
                     ui.separator();
                     if ui.button("+ New tunnel").clicked() {
                         edit_idx = Some(None);
@@ -5950,12 +6773,16 @@ impl GuiApp {
             let mut ed = match sel {
                 Some(i) => {
                     let t = &self.tunnels[i];
-                    let (kind_local, remote_host, remote_port) = match &t.kind {
+                    let (kind_local, kind_remote, remote_host, remote_port) = match &t.kind {
                         TunnelKind::Local {
                             remote_host,
                             remote_port,
-                        } => (true, remote_host.clone(), remote_port.to_string()),
-                        TunnelKind::Dynamic => (false, String::new(), String::new()),
+                        } => (true, false, remote_host.clone(), remote_port.to_string()),
+                        TunnelKind::Remote {
+                            target_host,
+                            target_port,
+                        } => (false, true, target_host.clone(), target_port.to_string()),
+                        TunnelKind::Dynamic => (false, false, String::new(), String::new()),
                     };
                     TunnelEditor {
                         idx: Some(i),
@@ -5964,6 +6791,7 @@ impl GuiApp {
                         listen_host: t.listen_host.clone(),
                         listen_port: t.listen_port.to_string(),
                         kind_local,
+                        kind_remote,
                         remote_host,
                         remote_port,
                         error: None,
@@ -5981,6 +6809,7 @@ impl GuiApp {
                     listen_host: "127.0.0.1".into(),
                     listen_port: "1080".into(),
                     kind_local: true,
+                    kind_remote: false,
                     remote_host: "127.0.0.1".into(),
                     remote_port: "8080".into(),
                     error: None,
@@ -6030,20 +6859,34 @@ impl GuiApp {
                         ui.end_row();
                         ui.label("Listen host");
                         ui.add(
-                            egui::TextEdit::singleline(&mut ed.listen_host)
-                                .desired_width(180.0),
+                            egui::TextEdit::singleline(&mut ed.listen_host).desired_width(180.0),
                         );
                         ui.end_row();
                         ui.label("Listen port");
                         ui.add(
-                            egui::TextEdit::singleline(&mut ed.listen_port)
-                                .desired_width(100.0),
+                            egui::TextEdit::singleline(&mut ed.listen_port).desired_width(100.0),
                         );
                         ui.end_row();
                         ui.label("Type");
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut ed.kind_local, true, "Local (-L)");
-                            ui.radio_value(&mut ed.kind_local, false, "SOCKS5 (-D)");
+                            if ui
+                                .radio_value(&mut ed.kind_local, true, "Local (-L)")
+                                .clicked()
+                            {
+                                ed.kind_remote = false;
+                            }
+                            if ui
+                                .radio_value(&mut ed.kind_remote, true, "Remote (-R)")
+                                .clicked()
+                            {
+                                ed.kind_local = false;
+                            }
+                            if ui
+                                .radio_value(&mut ed.kind_local, false, "SOCKS5 (-D)")
+                                .clicked()
+                            {
+                                ed.kind_remote = false;
+                            }
                         });
                         ui.end_row();
                         if ed.kind_local {
@@ -6059,14 +6902,27 @@ impl GuiApp {
                                     .desired_width(100.0),
                             );
                             ui.end_row();
+                        } else if ed.kind_remote {
+                            ui.label("Local target host");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.remote_host)
+                                    .desired_width(200.0),
+                            );
+                            ui.end_row();
+                            ui.label("Local target port");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.remote_port)
+                                    .desired_width(100.0),
+                            );
+                            ui.end_row();
                         }
                     });
                 if let Some(e) = &ed.error {
-                    ui.colored_label(RED, e);
+                    ui.colored_label(red_color(), e);
                 }
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new(RichText::new("Save").strong()).fill(ACCENT))
+                        .add(egui::Button::new(RichText::new("Save").strong()).fill(accent_color()))
                         .clicked()
                     {
                         save = true;
@@ -6089,6 +6945,11 @@ impl GuiApp {
                         TunnelKind::Local {
                             remote_host: ed.remote_host.trim().to_string(),
                             remote_port: parse(&ed.remote_port, "remote port")?,
+                        }
+                    } else if ed.kind_remote {
+                        TunnelKind::Remote {
+                            target_host: ed.remote_host.trim().to_string(),
+                            target_port: parse(&ed.remote_port, "local target port")?,
                         }
                     } else {
                         TunnelKind::Dynamic
@@ -6175,12 +7036,58 @@ impl GuiApp {
                     }
                 });
                 if let Some(e) = &tools.monitor_error {
-                    ui.colored_label(RED, e);
+                    ui.colored_label(red_color(), e);
                 }
                 if let Some(m) = &metrics {
                     let alerts = m.alerts(&self.settings);
                     for a in alerts {
-                        ui.colored_label(ORANGE, format!("⚠ {a}"));
+                        ui.colored_label(orange_color(), format!("⚠ {a}"));
+                    }
+                    // Sparkline of recent CPU / memory / disk samples.
+                    if tools.monitor_history.len() >= 2 {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(520.0, 64.0), egui::Sense::hover());
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, 4.0, card_bg());
+                        painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, border_color()));
+                        let n = tools.monitor_history.len();
+                        let series = [
+                            (accent_color(), 0usize),
+                            (green_color(), 1usize),
+                            (orange_color(), 2usize),
+                        ];
+                        for (color, kind) in series {
+                            let pts: Vec<Pos2> = tools
+                                .monitor_history
+                                .iter()
+                                .enumerate()
+                                .map(|(i, h)| {
+                                    let v = match kind {
+                                        0 => h.cpu_percent,
+                                        1 => h.mem_used_percent,
+                                        _ => h.disk_used_percent,
+                                    }
+                                    .clamp(0.0, 100.0)
+                                        as f32;
+                                    let x = rect.left()
+                                        + 4.0
+                                        + (i as f32 / (n - 1).max(1) as f32) * (rect.width() - 8.0);
+                                    let y =
+                                        rect.bottom() - 4.0 - (v / 100.0) * (rect.height() - 8.0);
+                                    Pos2::new(x, y)
+                                })
+                                .collect();
+                            for w in pts.windows(2) {
+                                painter.line_segment([w[0], w[1]], Stroke::new(1.5_f32, color));
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "CPU (blue) · Memory (green) · Disk (orange) — last {n} samples"
+                            ))
+                            .size(10.0)
+                            .color(text_faint()),
+                        );
                     }
                     ui.separator();
                     egui::Grid::new("monitor_metrics")
@@ -6207,7 +7114,10 @@ impl GuiApp {
                             ));
                             ui.end_row();
                             ui.label("Load average");
-                            ui.label(format!("{:.2} {:.2} {:.2}", m.load[0], m.load[1], m.load[2]));
+                            ui.label(format!(
+                                "{:.2} {:.2} {:.2}",
+                                m.load[0], m.load[1], m.load[2]
+                            ));
                             ui.end_row();
                         });
                     ui.separator();
@@ -6230,7 +7140,7 @@ impl GuiApp {
                             }
                         });
                 } else if !tools.monitor_loading {
-                    ui.label(RichText::new("No metrics yet — press Refresh.").color(TEXT_DIM));
+                    ui.label(RichText::new("No metrics yet — press Refresh.").color(text_dim()));
                 }
                 let _ = &mut metrics;
             });
@@ -6284,23 +7194,23 @@ impl GuiApp {
                             "Uses AWS CLI credentials (env / ~/.aws / SSO). SSM opening requires session-manager-plugin.",
                         )
                         .size(10.5)
-                        .color(TEXT_DIM),
+                        .color(text_dim()),
                     );
                     if let Some(e) = &tools.ec2_error {
-                        ui.colored_label(RED, e);
+                        ui.colored_label(red_color(), e);
                     }
                     egui::ScrollArea::both().max_height(320.0).show(ui, |ui| {
                         for inst in &tools.ec2_instances {
                             ui.horizontal(|ui| {
                                 let dot = if inst.state == "running" {
-                                    RichText::new("●").color(GREEN)
+                                    RichText::new("●").color(green_color())
                                 } else {
-                                    RichText::new("○").color(TEXT_DIM)
+                                    RichText::new("○").color(text_dim())
                                 };
                                 ui.label(dot);
                                 ui.label(RichText::new(&inst.name).strong());
                                 ui.label(RichText::new(&inst.id).monospace().size(11.0));
-                                ui.label(RichText::new(&inst.state).size(11.0).color(TEXT_DIM));
+                                ui.label(RichText::new(&inst.state).size(11.0).color(text_dim()));
                                 ui.label(
                                     RichText::new(format!(
                                         "{} · {}",
@@ -6311,7 +7221,7 @@ impl GuiApp {
                                             .unwrap_or("-")
                                     ))
                                     .size(11.0)
-                                    .color(TEXT_DIM),
+                                    .color(text_dim()),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.button("SSM").clicked() {
@@ -6324,7 +7234,7 @@ impl GuiApp {
                             });
                         }
                         if tools.ec2_instances.is_empty() && !tools.ec2_loading {
-                            ui.label(RichText::new("No instances loaded — press Refresh.").color(TEXT_DIM));
+                            ui.label(RichText::new("No instances loaded — press Refresh.").color(text_dim()));
                         }
                     });
                 });
@@ -6347,8 +7257,16 @@ impl GuiApp {
             if let Some(inst) = instances.iter().find(|i| i.id == id) {
                 let p = ec2::ssm_profile(
                     inst,
-                    if region.is_empty() { None } else { Some(&region) },
-                    if aws_prof.is_empty() { None } else { Some(&aws_prof) },
+                    if region.is_empty() {
+                        None
+                    } else {
+                        Some(&region)
+                    },
+                    if aws_prof.is_empty() {
+                        None
+                    } else {
+                        Some(&aws_prof)
+                    },
                 );
                 self.open_adhoc_profile(p);
             }
@@ -6374,8 +7292,10 @@ impl GuiApp {
         let mut start = false;
         let mut stop: Option<String> = None;
         let mut attach: Option<String> = None;
+        let mut remove_wt: Option<String> = None;
         let sessions = self.tools.agent_sessions.clone();
         let captures = self.tools.agent_captures.clone();
+        let worktrees = self.tools.agent_worktrees.clone();
         {
             let tools = &mut self.tools;
             egui::Window::new("Agent manager (Claude Code / Codex)")
@@ -6429,7 +7349,7 @@ impl GuiApp {
                                 .desired_width(110.0),
                         );
                         if ui
-                            .add(egui::Button::new(RichText::new("Start agent").strong()).fill(ACCENT))
+                            .add(egui::Button::new(RichText::new("Start agent").strong()).fill(accent_color()))
                             .clicked()
                         {
                             start = true;
@@ -6440,10 +7360,10 @@ impl GuiApp {
                             "With Repo set, each agent gets its own git worktree at <repo>-worktrees/<branch>. Pending approval prompts are added to the Approval Center.",
                         )
                         .size(10.5)
-                        .color(TEXT_DIM),
+                        .color(text_dim()),
                     );
                     if let Some(e) = &tools.agent_error {
-                        ui.colored_label(RED, e);
+                        ui.colored_label(red_color(), e);
                     }
                     ui.separator();
                     egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
@@ -6452,9 +7372,9 @@ impl GuiApp {
                             let pending = agent::pending_approval(cap);
                             ui.horizontal(|ui| {
                                 let (label, color) = if pending.is_some() {
-                                    ("⏳ approval", ORANGE)
+                                    ("⏳ approval", orange_color())
                                 } else {
-                                    ("● running", GREEN)
+                                    ("● running", green_color())
                                 };
                                 ui.label(RichText::new(label).color(color).size(11.0));
                                 ui.label(RichText::new(&s.name).monospace());
@@ -6471,13 +7391,38 @@ impl GuiApp {
                                 ui.label(
                                     RichText::new(format!("   {p}"))
                                         .size(10.5)
-                                        .color(ORANGE)
+                                        .color(orange_color())
                                         .monospace(),
+                                );
+                            }
+                            let usage = agent::parse_usage(cap);
+                            if !usage.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("   usage: {}", usage.display()))
+                                        .size(10.0)
+                                        .color(text_faint()),
                                 );
                             }
                         }
                         if sessions.is_empty() && !tools.agent_loading {
-                            ui.label(RichText::new("No agent-* tmux sessions on this host.").color(TEXT_DIM));
+                            ui.label(RichText::new("No agent-* tmux sessions on this host.").color(text_dim()));
+                        }
+                        if !worktrees.is_empty() {
+                            ui.separator();
+                            ui.label(RichText::new(format!("Git worktrees ({})", worktrees.len())).strong().color(text_dim()));
+                            for (wi, wt) in worktrees.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let branch = wt.branch.as_deref().unwrap_or("(detached)");
+                                    ui.label(RichText::new(format!("{} · {}", branch, wt.path)).monospace().size(10.5).color(text_color()));
+                                    if wi > 0 {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.button("Remove worktree").clicked() {
+                                                remove_wt = Some(wt.path.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                         }
                     });
                 });
@@ -6496,6 +7441,9 @@ impl GuiApp {
                 self.tmux_ui.profile_idx = Some(pi);
                 self.tmux_attach(&s);
             }
+        }
+        if let Some(p) = remove_wt {
+            self.remove_agent_worktree(p);
         }
         if !open {
             self.tools.agents_open = false;
@@ -6517,49 +7465,76 @@ impl GuiApp {
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 if requests.is_empty() {
-                    ui.label(RichText::new("No pending approvals.").color(TEXT_DIM));
+                    ui.label(RichText::new("No pending approvals.").color(text_dim()));
                 }
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    for r in &requests {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&r.source).strong().color(ACCENT));
-                                ui.label(RichText::new(format!("#{}", r.id)).size(10.5).color(TEXT_FAINT));
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for r in &requests {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&r.source).strong().color(accent_color()),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("#{}", r.id))
+                                            .size(10.5)
+                                            .color(text_faint()),
+                                    );
+                                });
+                                ui.label(RichText::new(&r.description).monospace().size(11.5));
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("Approve").strong())
+                                                .fill(green_color()),
+                                        )
+                                        .clicked()
+                                    {
+                                        decision = Some((r.id, true));
+                                    }
+                                    if ui
+                                        .add(egui::Button::new("Deny").fill(red_color()))
+                                        .clicked()
+                                    {
+                                        decision = Some((r.id, false));
+                                    }
+                                });
                             });
-                            ui.label(RichText::new(&r.description).monospace().size(11.5));
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(egui::Button::new(RichText::new("Approve").strong()).fill(GREEN))
-                                    .clicked()
-                                {
-                                    decision = Some((r.id, true));
-                                }
-                                if ui
-                                    .add(egui::Button::new("Deny").fill(RED))
-                                    .clicked()
-                                {
-                                    decision = Some((r.id, false));
-                                }
-                            });
+                        }
+                    });
+                let history = self.tools.approvals_history.clone();
+                if !history.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Recent decisions").strong().color(text_dim()));
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for d in history.iter().rev().take(20) {
+                                let (label, color) = if d.approved {
+                                    ("Approved", green_color())
+                                } else {
+                                    ("Denied", red_color())
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).color(color).size(10.5));
+                                    ui.label(
+                                        RichText::new(format!("#{} · {}", d.id, d.source))
+                                            .size(10.5)
+                                            .color(text_dim()),
+                                    );
+                                    ui.label(
+                                        RichText::new(d.description.replace('\n', " "))
+                                            .monospace()
+                                            .size(10.0),
+                                    );
+                                });
+                            }
                         });
-                    }
-                });
+                }
             });
         if let Some((id, approve)) = decision {
-            let req = self
-                .tools
-                .approvals
-                .iter()
-                .find(|r| r.id == id)
-                .cloned();
-            self.tools.approvals.retain(|r| r.id != id);
-            if approve {
-                if let Some(r) = req {
-                    if let Some(cmd) = r.command {
-                        self.send_to_active(&cmd);
-                    }
-                }
-            }
+            self.resolve_approval(id, approve);
         }
         if !open {
             self.tools.approvals_open = false;
@@ -6586,14 +7561,17 @@ impl GuiApp {
                     ui.label(
                         RichText::new(format!(
                             "{} · {}",
-                            self.settings.ai.model,
-                            self.settings.ai.endpoint
+                            self.settings.ai.model, self.settings.ai.endpoint
                         ))
                         .size(10.5)
-                        .color(TEXT_DIM),
+                        .color(text_dim()),
                     );
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut tools.ai_include_context, "Include active terminal output");
+                        ui.checkbox(
+                            &mut tools.ai_include_context,
+                            "Include active terminal output",
+                        );
+                        ui.checkbox(&mut tools.ai_include_project, "Project RAG");
                         if ui.button("Explain error from terminal").clicked() {
                             ask = Some(Some(
                                 "Explain the error in this terminal output and how to fix it."
@@ -6601,6 +7579,15 @@ impl GuiApp {
                             ));
                         }
                     });
+                    if tools.ai_include_project {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Project root").size(10.5).color(text_dim()));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut tools.ai_project_root)
+                                    .desired_width(460.0),
+                            );
+                        });
+                    }
                     ui.add(
                         egui::TextEdit::multiline(&mut tools.ai_prompt)
                             .desired_rows(3)
@@ -6609,7 +7596,10 @@ impl GuiApp {
                     );
                     ui.horizontal(|ui| {
                         if ui
-                            .add(egui::Button::new(RichText::new("Ask").strong()).fill(ACCENT))
+                            .add(
+                                egui::Button::new(RichText::new("Ask").strong())
+                                    .fill(accent_color()),
+                            )
                             .clicked()
                         {
                             ask = Some(None);
@@ -6621,23 +7611,26 @@ impl GuiApp {
                         if ui.button("Clear conversation").clicked() {
                             tools.ai_history.clear();
                             tools.ai_answer = None;
+                            tools.ai_usage = None;
                         }
                     });
                     if let Some(e) = &tools.ai_error {
-                        ui.colored_label(RED, e);
+                        ui.colored_label(red_color(), e);
                     }
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        if let Some(ans) = &tools.ai_answer {
-                            ui.label(
-                                RichText::new(ans)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(TEXT),
-                            );
-                        } else {
-                            ui.label(RichText::new("No answer yet.").color(TEXT_DIM));
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            if let Some(ans) = &tools.ai_answer {
+                                ui.label(
+                                    RichText::new(ans)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(text_color()),
+                                );
+                            } else {
+                                ui.label(RichText::new("No answer yet.").color(text_dim()));
+                            }
+                        });
                     if let Some(ans) = &tools.ai_answer {
                         ui.horizontal(|ui| {
                             if ui.button("Copy answer").clicked() {
@@ -6679,7 +7672,16 @@ impl GuiApp {
             .mcp_servers
             .iter()
             .enumerate()
-            .map(|(i, s)| (i, if s.name.is_empty() { format!("server-{i}") } else { s.name.clone() }))
+            .map(|(i, s)| {
+                (
+                    i,
+                    if s.name.is_empty() {
+                        format!("server-{i}")
+                    } else {
+                        s.name.clone()
+                    },
+                )
+            })
             .collect();
         let mut open = true;
         let mut list_tools = false;
@@ -6715,26 +7717,28 @@ impl GuiApp {
                         }
                     });
                     if let Some(e) = &tools.mcp_error {
-                        ui.colored_label(RED, e);
+                        ui.colored_label(red_color(), e);
                     }
                     ui.label("Tools");
-                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                        for (i, t) in tools.mcp_tools.iter().enumerate() {
-                            let selected = tools.mcp_tool == Some(i);
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    format!("{} — {}", t.name, t.description),
-                                )
-                                .clicked()
-                            {
-                                tools.mcp_tool = Some(i);
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for (i, t) in tools.mcp_tools.iter().enumerate() {
+                                let selected = tools.mcp_tool == Some(i);
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        format!("{} — {}", t.name, t.description),
+                                    )
+                                    .clicked()
+                                {
+                                    tools.mcp_tool = Some(i);
+                                }
                             }
-                        }
-                        if tools.mcp_tools.is_empty() {
-                            ui.label(RichText::new("No tools listed.").color(TEXT_DIM));
-                        }
-                    });
+                            if tools.mcp_tools.is_empty() {
+                                ui.label(RichText::new("No tools listed.").color(text_dim()));
+                            }
+                        });
                     ui.label("Arguments (JSON)");
                     ui.add(
                         egui::TextEdit::multiline(&mut tools.mcp_args)
@@ -6743,16 +7747,21 @@ impl GuiApp {
                             .desired_width(580.0),
                     );
                     if ui
-                        .add(egui::Button::new(RichText::new("Call tool").strong()).fill(ACCENT))
+                        .add(
+                            egui::Button::new(RichText::new("Call tool").strong())
+                                .fill(accent_color()),
+                        )
                         .clicked()
                     {
                         call_tool = true;
                     }
                     ui.separator();
                     ui.label("Result");
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        ui.label(RichText::new(&tools.mcp_output).monospace().size(11.5));
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&tools.mcp_output).monospace().size(11.5));
+                        });
                 });
         }
         if list_tools {
@@ -6802,8 +7811,8 @@ impl GuiApp {
             .anchor(Align2::CENTER_TOP, [0.0, 72.0])
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(CARD_BG)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .fill(card_bg())
+                    .stroke(Stroke::new(1.0_f32, border_color()))
                     .rounding(10.0)
                     .inner_margin(egui::Margin::same(12.0))
                     .show(ui, |ui| {
@@ -6816,9 +7825,7 @@ impl GuiApp {
                                         .hint_text("Type a command or search sessions…")
                                         .desired_width(f32::INFINITY),
                                 )
-                                .on_hover_text(
-                                    "Esc to close · ↑/↓ to navigate · Enter to run",
-                                );
+                                .on_hover_text("Esc to close · ↑/↓ to navigate · Enter to run");
                             if pal.focus_requested {
                                 resp.request_focus();
                                 pal.focus_requested = false;
@@ -6839,14 +7846,14 @@ impl GuiApp {
                                     ui.label(
                                         RichText::new("No matching commands or sessions")
                                             .size(12.0)
-                                            .color(TEXT_DIM),
+                                            .color(text_dim()),
                                     );
                                 }
                                 for (i, it) in items.iter().enumerate() {
                                     let selected = i == sel;
                                     let frame = egui::Frame::none()
                                         .fill(if selected {
-                                            ROW_ACTIVE
+                                            row_active()
                                         } else {
                                             Color32::TRANSPARENT
                                         })
@@ -6873,7 +7880,7 @@ impl GuiApp {
                                                             ui.label(
                                                                 RichText::new(&it.hint)
                                                                     .size(11.0)
-                                                                    .color(TEXT_FAINT),
+                                                                    .color(text_faint()),
                                                             );
                                                         }
                                                     },
@@ -6886,8 +7893,7 @@ impl GuiApp {
                                         egui::Sense::click(),
                                     );
                                     if click.hovered() {
-                                        ui.ctx()
-                                            .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                     if click.clicked() {
                                         chosen = Some(it.action);
@@ -6906,6 +7912,7 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        configure_style(ctx, self.settings.theme);
         self.drain_messages();
         self.poll_tools();
         // Keep output responsive while any session is live.
@@ -6995,21 +8002,60 @@ fn selection_text(screen: &vt100::Screen, a: CellPoint, b: CellPoint) -> Option<
     // cell is inclusive.
     let text = screen.contents_between(start.row, start.col, end.row, end.col + 1);
     let text = text.trim_end().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// Highlight visible occurrences of the search query on a terminal grid.
+#[allow(clippy::too_many_arguments)]
+fn paint_search_highlights(
+    painter: &egui::Painter,
+    rect: Rect,
+    screen: &vt100::Screen,
+    cols: usize,
+    rows: usize,
+    cell_w: f32,
+    cell_h: f32,
+    query: &str,
+) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    for (row, line) in screen.contents().lines().take(rows).enumerate() {
+        let lower = line.to_lowercase();
+        let mut from = 0usize;
+        while from < lower.len()
+            && let Some(pos) = lower[from..].find(&q)
+        {
+            let start_byte = from + pos;
+            let col = lower[..start_byte].chars().count();
+            let len = lower[start_byte..start_byte + q.len().min(lower.len() - start_byte)]
+                .chars()
+                .count()
+                .max(1);
+            from = start_byte + q.len().max(1);
+            if col >= cols {
+                break;
+            }
+            let width = len.min(cols - col) as f32 * cell_w;
+            let r = Rect::from_min_size(
+                Pos2::new(
+                    rect.min.x + col as f32 * cell_w,
+                    rect.min.y + row as f32 * cell_h,
+                ),
+                Vec2::new(width, cell_h),
+            );
+            painter.rect_filled(
+                r,
+                0.0,
+                Color32::from_rgba_unmultiplied(0xfb, 0xbf, 0x24, 95),
+            );
+        }
     }
 }
 
 /// Paint the translucent highlight of a terminal selection.
-fn paint_selection(
-    painter: &egui::Painter,
-    rect: Rect,
-    cell_w: f32,
-    cell_h: f32,
-    sel: Selection,
-) {
+fn paint_selection(painter: &egui::Painter, rect: Rect, cell_w: f32, cell_h: f32, sel: Selection) {
     let (start, end) = normalize_selection(sel.anchor, sel.head);
     if start == end {
         return;
@@ -7066,7 +8112,7 @@ fn draw_screen(
                 continue;
             };
             let (_, bg) = cell_colors(cell);
-            if bg == BG {
+            if bg == bg_color() {
                 x += 1;
                 continue;
             }
@@ -7115,13 +8161,29 @@ fn draw_screen(
                 fg
             };
             let pos = Pos2::new(x_px, y_px + cell_h * 0.5);
-            painter.text(pos, Align2::LEFT_CENTER, contents, font.clone(), color);
+            // Wide (CJK/etc.) glyphs are scaled down when the fallback font is
+            // wider than two cells, keeping subsequent columns aligned.
+            let mut glyph_font = font.clone();
+            if cell.is_wide() {
+                let probe = painter.layout_no_wrap(contents.to_string(), font.clone(), color);
+                let target = cell_w * 2.0;
+                if probe.size().x > target + 0.1 && probe.size().x > 0.0 {
+                    glyph_font.size *= target / probe.size().x;
+                }
+            }
+            painter.text(
+                pos,
+                Align2::LEFT_CENTER,
+                contents,
+                glyph_font.clone(),
+                color,
+            );
             if cell.bold() {
                 painter.text(
                     Pos2::new(x_px + 0.6, pos.y),
                     Align2::LEFT_CENTER,
                     contents,
-                    font.clone(),
+                    glyph_font,
                     color,
                 );
             }
@@ -7141,10 +8203,17 @@ fn draw_screen(
     let (crow, ccol) = screen.cursor_position();
     if live_view && !screen.hide_cursor() && crow < rows && ccol < cols {
         let cr = Rect::from_min_size(
-            Pos2::new(origin.x + ccol as f32 * cell_w, origin.y + crow as f32 * cell_h),
+            Pos2::new(
+                origin.x + ccol as f32 * cell_w,
+                origin.y + crow as f32 * cell_h,
+            ),
             Vec2::new(cell_w, cell_h),
         );
-        painter.rect_filled(cr, 0.0, Color32::from_rgba_unmultiplied(0xe6, 0xed, 0xf3, 150));
+        painter.rect_filled(
+            cr,
+            0.0,
+            Color32::from_rgba_unmultiplied(0xe6, 0xed, 0xf3, 150),
+        );
     }
 }
 
@@ -7163,19 +8232,19 @@ fn draw_session_row(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::click());
     let row_hovered = ui.rect_contains_pointer(rect);
     if is_active {
-        ui.painter().rect_filled(rect, 6.0, ROW_ACTIVE);
+        ui.painter().rect_filled(rect, 6.0, row_active());
         let bar = Rect::from_min_size(
             Pos2::new(rect.left(), rect.top() + 7.0),
             Vec2::new(3.0, row_h - 14.0),
         );
-        ui.painter().rect_filled(bar, 1.5, ACCENT);
+        ui.painter().rect_filled(bar, 1.5, accent_color());
     } else if row_hovered {
-        ui.painter().rect_filled(rect, 6.0, ROW_HOVER);
+        ui.painter().rect_filled(rect, 6.0, row_hover());
     }
 
     let dot = Pos2::new(rect.left() + 15.0, rect.center().y);
     let dot_color = if is_open {
-        GREEN
+        green_color()
     } else {
         Color32::from_rgb(0x5c, 0x63, 0x70)
     };
@@ -7206,18 +8275,12 @@ fn draw_session_row(
         Align2::LEFT_CENTER,
         &sub,
         FontId::proportional(10.5),
-        TEXT_DIM,
+        text_dim(),
     );
 
     let by = rect.center().y - 10.0;
-    let del_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 24.0, by),
-        Vec2::new(22.0, 20.0),
-    );
-    let edit_rect = Rect::from_min_size(
-        Pos2::new(rect.right() - 58.0, by),
-        Vec2::new(33.0, 20.0),
-    );
+    let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, by), Vec2::new(22.0, 20.0));
+    let edit_rect = Rect::from_min_size(Pos2::new(rect.right() - 58.0, by), Vec2::new(33.0, 20.0));
     let mut del_clicked = false;
     let mut edit_clicked = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -7258,18 +8321,13 @@ fn draw_session_row(
 }
 
 /// One workspace row in the sidebar: name, session-count subtitle, Edit / ×.
-fn draw_workspace_row(
-    ui: &mut egui::Ui,
-    ws: &Workspace,
-    idx: usize,
-    actions: &mut Vec<UiAction>,
-) {
+fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &mut Vec<UiAction>) {
     let row_h = 40.0;
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::click());
     let hovered = ui.rect_contains_pointer(rect);
     if hovered {
-        ui.painter().rect_filled(rect, 6.0, ROW_HOVER);
+        ui.painter().rect_filled(rect, 6.0, row_hover());
     }
     let text_left = rect.left() + 10.0;
     let btn_area = 62.0;
@@ -7284,7 +8342,11 @@ fn draw_workspace_row(
     let sub = if ws.sessions.is_empty() {
         "no sessions".to_string()
     } else {
-        format!("{} sessions · {}", ws.sessions.len(), ws.sessions.join(", "))
+        format!(
+            "{} sessions · {}",
+            ws.sessions.len(),
+            ws.sessions.join(", ")
+        )
     };
     let max_sub = (((rect.right() - btn_area - text_left) / 6.0).floor() as usize).max(4);
     ui.painter().text(
@@ -7292,12 +8354,11 @@ fn draw_workspace_row(
         Align2::LEFT_CENTER,
         truncate_chars(&sub, max_sub),
         FontId::proportional(10.0),
-        TEXT_DIM,
+        text_dim(),
     );
     let by = rect.center().y - 10.0;
     let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 24.0, by), Vec2::new(22.0, 20.0));
-    let edit_rect =
-        Rect::from_min_size(Pos2::new(rect.right() - 56.0, by), Vec2::new(30.0, 20.0));
+    let edit_rect = Rect::from_min_size(Pos2::new(rect.right() - 56.0, by), Vec2::new(30.0, 20.0));
     let mut del_clicked = false;
     let mut edit_clicked = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -7363,9 +8424,9 @@ fn draw_history_row(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::click());
     let hovered = ui.rect_contains_pointer(rect);
     if selected {
-        ui.painter().rect_filled(rect, 6.0, ROW_ACTIVE);
+        ui.painter().rect_filled(rect, 6.0, row_active());
     } else if hovered {
-        ui.painter().rect_filled(rect, 6.0, ROW_HOVER);
+        ui.painter().rect_filled(rect, 6.0, row_hover());
     }
     let text_left = rect.left() + 34.0;
     let right_btn = 24.0;
@@ -7395,7 +8456,7 @@ fn draw_history_row(
         Align2::LEFT_CENTER,
         truncate_chars(&meta, max_cmd),
         FontId::proportional(10.0),
-        TEXT_FAINT,
+        text_faint(),
     );
     let fav_rect = Rect::from_min_size(
         Pos2::new(rect.left() + 6.0, rect.center().y - 10.0),
@@ -7413,7 +8474,11 @@ fn draw_history_row(
                 egui::Button::new(
                     RichText::new(if row.favorite { "★" } else { "☆" })
                         .size(14.0)
-                        .color(if row.favorite { ORANGE } else { TEXT_FAINT }),
+                        .color(if row.favorite {
+                            orange_color()
+                        } else {
+                            text_faint()
+                        }),
                 )
                 .frame(false),
             )
@@ -7421,7 +8486,7 @@ fn draw_history_row(
         let del = ui
             .put(
                 del_rect,
-                egui::Button::new(RichText::new("×").size(14.0).color(TEXT_DIM)).frame(false),
+                egui::Button::new(RichText::new("×").size(14.0).color(text_dim())).frame(false),
             )
             .on_hover_text("Delete entry");
         if fav.clicked() {
@@ -7463,8 +8528,9 @@ fn is_reserved_shortcut(key: egui::Key, mods: egui::Modifiers) -> bool {
     match key {
         K::Tab | K::K | K::B => true,
         K::T | K::N | K::W | K::D | K::E | K::R | K::H | K::U => mods.shift,
-        K::Num1 | K::Num2 | K::Num3 | K::Num4 | K::Num5 | K::Num6 | K::Num7 | K::Num8
-        | K::Num9 => !mods.shift,
+        K::Num1 | K::Num2 | K::Num3 | K::Num4 | K::Num5 | K::Num6 | K::Num7 | K::Num8 | K::Num9 => {
+            !mods.shift
+        }
         _ => false,
     }
 }
@@ -7483,9 +8549,32 @@ fn encode_key(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option
     }
 
     match key {
-        K::A | K::B | K::C | K::D | K::E | K::F | K::G | K::H | K::I | K::J | K::K | K::L
-        | K::M | K::N | K::O | K::P | K::Q | K::R | K::S | K::T | K::U | K::V | K::W
-        | K::X | K::Y | K::Z => {
+        K::A
+        | K::B
+        | K::C
+        | K::D
+        | K::E
+        | K::F
+        | K::G
+        | K::H
+        | K::I
+        | K::J
+        | K::K
+        | K::L
+        | K::M
+        | K::N
+        | K::O
+        | K::P
+        | K::Q
+        | K::R
+        | K::S
+        | K::T
+        | K::U
+        | K::V
+        | K::W
+        | K::X
+        | K::Y
+        | K::Z => {
             if !ctrl {
                 return None;
             }
@@ -7493,8 +8582,16 @@ fn encode_key(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option
             let b = *name.as_bytes().first()?;
             out.push(b.to_ascii_lowercase() & 0x1f);
         }
-        K::Num0 | K::Num1 | K::Num2 | K::Num3 | K::Num4 | K::Num5 | K::Num6 | K::Num7
-        | K::Num8 | K::Num9 => {
+        K::Num0
+        | K::Num1
+        | K::Num2
+        | K::Num3
+        | K::Num4
+        | K::Num5
+        | K::Num6
+        | K::Num7
+        | K::Num8
+        | K::Num9 => {
             // Ctrl+digits are reserved for tab selection (see
             // `is_reserved_shortcut`), so there is no control encoding.
             return None;
@@ -7654,7 +8751,11 @@ mod tests {
     fn profile(shell: Option<&str>, local: bool) -> Profile {
         Profile {
             name: "x".into(),
-            host: if local { "local".into() } else { "10.0.0.5".into() },
+            host: if local {
+                "local".into()
+            } else {
+                "10.0.0.5".into()
+            },
             user: "ubuntu".into(),
             port: 22,
             key: None,
@@ -7701,10 +8802,8 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let cfg = std::env::temp_dir().join(format!(
-            "deckterm-gui-test-{}.toml",
-            std::process::id()
-        ));
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-gui-test-{}.toml", std::process::id()));
         let app = GuiApp::new(
             rt,
             Vec::new(),
@@ -7733,14 +8832,16 @@ mod tests {
         assert!(all.iter().any(|i| i.label == "Open workspace: proj"));
         assert!(all.iter().any(|i| i.label == "Edit workspace: proj"));
         assert!(all.iter().any(|i| i.label == "Keyboard shortcuts"));
-        assert!(all
-            .iter()
-            .any(|i| i.label.starts_with("Open saved session:")));
+        assert!(
+            all.iter()
+                .any(|i| i.label.starts_with("Open saved session:"))
+        );
         let loc = app.palette_items("loc");
         assert!(loc.iter().any(|i| i.label == "New local session"));
-        assert!(loc
-            .iter()
-            .all(|i| fuzzy_match(&i.label.to_lowercase(), "loc")));
+        assert!(
+            loc.iter()
+                .all(|i| fuzzy_match(&i.label.to_lowercase(), "loc"))
+        );
     }
 
     fn local_spec(id: usize, name: &str) -> SessionSpec {
@@ -7828,9 +8929,7 @@ mod tests {
         let saved = SavedLayout::Split {
             dir: SplitDir::Horizontal,
             ratio: 0.5,
-            a: Box::new(SavedLayout::Leaf {
-                name: "ps".into(),
-            }),
+            a: Box::new(SavedLayout::Leaf { name: "ps".into() }),
             b: Box::new(SavedLayout::Leaf {
                 name: "local7".into(),
             }),
@@ -7866,9 +8965,7 @@ mod tests {
         let partial = SavedLayout::Split {
             dir: SplitDir::Vertical,
             ratio: 0.5,
-            a: Box::new(SavedLayout::Leaf {
-                name: "ps".into(),
-            }),
+            a: Box::new(SavedLayout::Leaf { name: "ps".into() }),
             b: Box::new(SavedLayout::Leaf {
                 name: "missing".into(),
             }),
@@ -8214,10 +9311,7 @@ mod tests {
         assert!(is_reserved_shortcut(egui::Key::D, ctrl_shift));
         assert!(is_reserved_shortcut(egui::Key::E, ctrl_shift));
         assert!(is_reserved_shortcut(egui::Key::R, ctrl_shift));
-        assert!(is_reserved_shortcut(
-            egui::Key::Enter,
-            egui::Modifiers::ALT
-        ));
+        assert!(is_reserved_shortcut(egui::Key::Enter, egui::Modifiers::ALT));
         // Plain Ctrl+D (EOF), Ctrl+E, Ctrl+R still go to the terminal.
         assert!(!is_reserved_shortcut(egui::Key::D, egui::Modifiers::CTRL));
         assert!(!is_reserved_shortcut(egui::Key::E, egui::Modifiers::CTRL));
@@ -8232,7 +9326,10 @@ mod tests {
         assert!(encode_key(egui::Key::A, none, false).is_none());
         // Ctrl+C -> 0x03.
         assert_eq!(encode_key(egui::Key::C, ctrl, false), Some(vec![0x03]));
-        assert_eq!(encode_key(egui::Key::Backspace, none, false), Some(vec![0x7f]));
+        assert_eq!(
+            encode_key(egui::Key::Backspace, none, false),
+            Some(vec![0x7f])
+        );
         assert_eq!(encode_key(egui::Key::Enter, none, false), Some(vec![b'\r']));
         assert_eq!(
             encode_key(egui::Key::ArrowUp, none, true),
@@ -8288,10 +9385,7 @@ mod tests {
         assert_eq!(app.sessions[0].font_size, 17.0);
         app.persist_profiles().unwrap();
         let loaded = Config::load(&cfg).unwrap();
-        assert_eq!(
-            loaded.ui.font_sizes.get("ps").copied(),
-            Some(17.0)
-        );
+        assert_eq!(loaded.ui.font_sizes.get("ps").copied(), Some(17.0));
         assert_eq!(loaded.settings.theme, AppTheme::Dark);
         // Palette exposes every new tool + template.
         app.settings.templates.push(CommandTemplate {
@@ -8370,7 +9464,10 @@ mod tests {
             Some("rm -rf /tmp/a".into()),
         );
         assert_eq!(app.tools.approvals.len(), 2);
-        assert_eq!(app.tools.approvals[1].command.as_deref(), Some("rm -rf /tmp/a"));
+        assert_eq!(
+            app.tools.approvals[1].command.as_deref(),
+            Some("rm -rf /tmp/a")
+        );
 
         // Every tool dialog renders without panicking in a headless egui frame.
         app.tools.settings_open = true;
@@ -8396,5 +9493,153 @@ mod tests {
             app.show_tool_dialogs(ctx);
         });
         let _ = std::fs::remove_file(&cfg);
+    }
+    #[test]
+    fn approvals_persist_across_restart_and_history_is_kept() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-gui-approval-{}.toml", std::process::id()));
+        for ext in ["toml", "approvals.json", "ai.json"] {
+            let p = cfg.with_extension(ext);
+            let _ = std::fs::remove_file(p);
+        }
+        unsafe {
+            std::env::set_var("DECKTERM_MUX_TOKEN", "none");
+        }
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("cmd".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.push_approval(
+            "Voice",
+            "run rm -rf /tmp/x".into(),
+            Some("rm -rf /tmp/x".into()),
+        );
+        assert_eq!(app.tools.approvals.len(), 1);
+        let id = app.tools.approvals[0].id;
+        // Deny should resolve and record history.
+        app.resolve_approval(id, false);
+        assert!(app.tools.approvals.is_empty());
+        assert_eq!(app.tools.approvals_history.len(), 1);
+        assert!(!app.tools.approvals_history[0].approved);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app2 = GuiApp::new(
+            rt2,
+            Vec::new(),
+            None,
+            Some("cmd".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        assert_eq!(app2.tools.approvals_history.len(), 1);
+        assert!(app2.tools.approvals.is_empty());
+        for ext in ["toml", "approvals.json", "ai.json"] {
+            let _ = std::fs::remove_file(cfg.with_extension(ext));
+        }
+    }
+
+    #[test]
+    fn export_log_search_jump_and_light_palette() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-gui-export-{}.toml", std::process::id()));
+        for ext in ["toml", "approvals.json", "ai.json"] {
+            let _ = std::fs::remove_file(cfg.with_extension(ext));
+        }
+        let export_dir =
+            std::env::temp_dir().join(format!("deckterm-export-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&export_dir);
+        std::fs::create_dir_all(&export_dir).unwrap();
+        unsafe {
+            std::env::set_var("DECKTERM_MUX_TOKEN", "none");
+            std::env::set_var("DECKTERM_EXPORT_DIR", &export_dir);
+        }
+        let mut app = GuiApp::new(
+            rt,
+            vec![local_spec(1, "ps")],
+            None,
+            Some("cmd".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let id = app.sessions[0].id;
+        let mut payload = String::new();
+        for i in 0..80 {
+            payload.push_str(&format!("line {i} mark{i}\r\n"));
+        }
+        app.out_tx
+            .send((id, SessionMsg::Output(payload.into_bytes())))
+            .unwrap();
+        app.drain_messages();
+        app.apply_actions(vec![UiAction::ExportSessionLog]);
+        let files: Vec<_> = std::fs::read_dir(&export_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(files.len(), 1, "one exported log expected");
+        let text = std::fs::read_to_string(files[0].path()).unwrap();
+        assert!(
+            text.contains("line 0") && text.contains("line 79"),
+            "export content"
+        );
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("exported"))
+        );
+
+        // Search jump scrolls the terminal into scrollback.
+        app.sessions[0].output_text.clear();
+        for i in 0..100 {
+            app.sessions[0]
+                .output_text
+                .push_str(&format!("row {i} needle\n"));
+        }
+        app.jump_to_output_line(10);
+        assert!(
+            app.sessions[0].scroll > 0,
+            "scroll should move into scrollback"
+        );
+        assert!(app.sessions[0].parser.screen().scrollback() > 0);
+
+        // Light theme changes custom-painted palette too.
+        LIGHT_THEME.with(|c| c.set(false));
+        let dark_bg = app_bg();
+        LIGHT_THEME.with(|c| c.set(true));
+        let light_bg = app_bg();
+        LIGHT_THEME.with(|c| c.set(false));
+        assert_ne!(dark_bg, light_bg);
+        assert!(light_bg.r() > 200);
+
+        let _ = std::fs::remove_dir_all(&export_dir);
+        unsafe {
+            std::env::remove_var("DECKTERM_EXPORT_DIR");
+        }
+        for ext in ["toml", "approvals.json", "ai.json"] {
+            let _ = std::fs::remove_file(cfg.with_extension(ext));
+        }
     }
 }

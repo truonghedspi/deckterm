@@ -64,10 +64,8 @@ impl server::Handler for EchoServer {
 #[tokio::test]
 async fn ssh_client_roundtrip_against_local_server() {
     // Isolate host-key pinning from the user's real known_hosts.
-    let known_hosts = std::env::temp_dir().join(format!(
-        "deckterm_test_known_hosts_{}",
-        std::process::id()
-    ));
+    let known_hosts =
+        std::env::temp_dir().join(format!("deckterm_test_known_hosts_{}", std::process::id()));
     let _ = std::fs::remove_file(&known_hosts);
     // SAFETY: this test is the only reader/writer of DECKTERM_KNOWN_HOSTS and
     // runs in its own process, so no concurrent set_var/get_var race.
