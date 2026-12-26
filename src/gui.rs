@@ -1385,6 +1385,12 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Theme that should be painted this frame. While Settings is open the draft
+/// theme is used so Dark/Light previews immediately; otherwise the saved theme.
+fn effective_ui_theme(saved: AppTheme, settings_open: bool, draft: AppTheme) -> AppTheme {
+    if settings_open { draft } else { saved }
+}
+
 /// Apply the selected TermFlow theme (dark default, or light) + compact spacing.
 fn configure_style(ctx: &egui::Context, theme: AppTheme) {
     let light = theme == AppTheme::Light;
@@ -9393,7 +9399,12 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        configure_style(ctx, self.settings.theme);
+        let theme = effective_ui_theme(
+            self.settings.theme,
+            self.tools.settings_open,
+            self.tools.settings_draft.theme,
+        );
+        configure_style(ctx, theme);
         let had_messages = self.drain_messages();
         self.poll_tools();
         // Repaint immediately when a session produced output; otherwise poll
@@ -10256,6 +10267,25 @@ mod tests {
         configure_style(&ctx, AppTheme::Dark);
         assert!(!is_light_theme());
         assert_eq!(idx_to_color(1), Color32::from_rgb(197, 15, 31));
+    }
+
+    #[test]
+    fn open_settings_uses_draft_theme_for_preview() {
+        // Settings open + unsaved draft must win over the saved theme every
+        // frame (the update loop calls configure_style each frame).
+        assert_eq!(
+            effective_ui_theme(AppTheme::Dark, true, AppTheme::Light),
+            AppTheme::Light
+        );
+        // Cancel / close falls back to the saved theme.
+        assert_eq!(
+            effective_ui_theme(AppTheme::Dark, false, AppTheme::Light),
+            AppTheme::Dark
+        );
+        assert_eq!(
+            effective_ui_theme(AppTheme::Light, true, AppTheme::Dark),
+            AppTheme::Dark
+        );
     }
 
     #[test]
