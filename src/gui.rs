@@ -221,9 +221,33 @@ const ANSI16: [(u8, u8, u8); 16] = [
     (242, 242, 242),
 ];
 
+/// High-contrast ANSI 16 palette for the light theme (slate/indigo/teal).
+const ANSI16_LIGHT: [(u8, u8, u8); 16] = [
+    (28, 36, 48),
+    (185, 28, 28),
+    (21, 128, 61),
+    (161, 98, 7),
+    (29, 78, 216),
+    (126, 34, 206),
+    (14, 116, 144),
+    (71, 85, 105),
+    (100, 116, 139),
+    (220, 38, 38),
+    (22, 163, 74),
+    (202, 138, 4),
+    (37, 99, 235),
+    (147, 51, 234),
+    (8, 145, 178),
+    (51, 65, 85),
+];
+
 fn idx_to_color(i: u8) -> Color32 {
     if (i as usize) < 16 {
-        let (r, g, b) = ANSI16[i as usize];
+        let (r, g, b) = if is_light_theme() {
+            ANSI16_LIGHT[i as usize]
+        } else {
+            ANSI16[i as usize]
+        };
         Color32::from_rgb(r, g, b)
     } else if i < 232 {
         let n = (i - 16) as usize;
@@ -994,10 +1018,44 @@ enum PendingToolAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    Appearance,
+    Terminal,
+    Monitoring,
+    Templates,
+    Ai,
+    Mcp,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 6] = [
+        SettingsTab::Appearance,
+        SettingsTab::Terminal,
+        SettingsTab::Monitoring,
+        SettingsTab::Templates,
+        SettingsTab::Ai,
+        SettingsTab::Mcp,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Appearance => "Appearance",
+            SettingsTab::Terminal => "Terminal",
+            SettingsTab::Monitoring => "Monitoring",
+            SettingsTab::Templates => "Templates",
+            SettingsTab::Ai => "AI assistant",
+            SettingsTab::Mcp => "MCP servers",
+        }
+    }
+}
+
 struct ToolsUi {
     settings_open: bool,
     settings_draft: AppSettings,
     settings_error: Option<String>,
+    settings_tab: SettingsTab,
     search_open: bool,
     search_query: String,
     search_selected: usize,
@@ -1100,6 +1158,7 @@ impl Default for ToolsUi {
             settings_open: false,
             settings_draft: AppSettings::default(),
             settings_error: None,
+            settings_tab: SettingsTab::Appearance,
             search_open: false,
             search_query: String::new(),
             search_selected: 0,
@@ -1375,6 +1434,9 @@ fn configure_style(ctx: &egui::Context, theme: AppTheme) {
         s.spacing.button_padding = Vec2::new(10.0, 5.0);
         s.spacing.window_margin = egui::Margin::same(14.0);
     });
+    // A theme change may happen mid-frame from the Settings preview; make
+    // sure egui paints another frame with the new palette immediately.
+    ctx.request_repaint();
 }
 
 /// A cell coordinate inside a terminal viewport (0-based).
@@ -6987,329 +7049,437 @@ impl GuiApp {
         let mut save = false;
         let mut cancel = false;
         let mut validate_error: Option<String> = None;
+        let mut active_tab = self.tools.settings_tab;
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(640.0)
+            .min_width(600.0)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(520.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Appearance").strong().color(accent_color()));
-                        ui.horizontal(|ui| {
-                            ui.label("Theme");
-                            ui.selectable_value(&mut draft.theme, AppTheme::Dark, "Dark");
-                            ui.selectable_value(&mut draft.theme, AppTheme::Light, "Light");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Terminal font size (default)");
-                            ui.add(
-                                egui::Slider::new(&mut draft.font_size, 9.0..=28.0).step_by(1.0),
-                            );
-                            ui.label(format!("{:.0}px", draft.font_size));
-                        });
-                        ui.label(
-                            RichText::new(
-                                "Per-pane override: Ctrl+= / Ctrl+- adjusts the focused pane.",
-                            )
-                            .size(11.0)
-                            .color(text_dim()),
+                ui.horizontal_wrapped(|ui| {
+                    for tab in SettingsTab::ALL {
+                        let resp = ui.selectable_label(
+                            active_tab == tab,
+                            RichText::new(tab.label()).strong(),
                         );
-                        ui.horizontal(|ui| {
-                            ui.label("Scrollback lines per pane");
-                            let mut lines = draft.scrollback_lines as u32;
-                            if ui
-                                .add(egui::DragValue::new(&mut lines).range(1_000..=100_000))
-                                .changed()
-                            {
-                                draft.scrollback_lines = lines as usize;
-                            }
+                        if resp.clicked() {
+                            active_tab = tab;
+                        }
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(430.0)
+                    .show(ui, |ui| match active_tab {
+                        SettingsTab::Appearance => {
                             ui.label(
-                                RichText::new("applies to new sessions")
+                                RichText::new("Appearance").strong().color(accent_color()),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Theme");
+                                let dark = ui.selectable_value(
+                                    &mut draft.theme,
+                                    AppTheme::Dark,
+                                    "Dark",
+                                );
+                                let light = ui.selectable_value(
+                                    &mut draft.theme,
+                                    AppTheme::Light,
+                                    "Light",
+                                );
+                                if dark.changed() || light.changed() {
+                                    // Preview the new theme immediately; Save keeps it,
+                                    // Cancel / closing reloads the saved theme.
+                                    configure_style(ctx, draft.theme);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(
+                                    "Preview applies immediately. Save stores it; Cancel reloads the saved theme. Light theme also switches the terminal ANSI 16-color palette to a high-contrast light palette.",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Terminal font size (default)");
+                                ui.add(
+                                    egui::Slider::new(&mut draft.font_size, 9.0..=28.0)
+                                        .step_by(1.0),
+                                );
+                                ui.label(format!("{:.0}px", draft.font_size));
+                            });
+                            ui.label(
+                                RichText::new(
+                                    "Per-pane override: Ctrl+= / Ctrl+- adjusts the focused pane.",
+                                )
+                                .size(11.0)
+                                .color(text_dim()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Scrollback lines per pane");
+                                let mut lines = draft.scrollback_lines as u32;
+                                if ui
+                                    .add(egui::DragValue::new(&mut lines).range(1_000..=100_000))
+                                    .changed()
+                                {
+                                    draft.scrollback_lines = lines as usize;
+                                }
+                                ui.label(
+                                    RichText::new("applies to new sessions")
+                                        .size(10.5)
+                                        .color(text_faint()),
+                                );
+                            });
+                        }
+                        SettingsTab::Terminal => {
+                            ui.label(
+                                RichText::new("Environment variables").strong().color(accent_color()),
+                            );
+                            ui.label(
+                                RichText::new("Passed to all local sessions.")
                                     .size(10.5)
                                     .color(text_faint()),
                             );
-                        });
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Monitoring thresholds")
-                                .strong()
-                                .color(accent_color()),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label("Interval (s)");
-                            ui.add(
-                                egui::DragValue::new(&mut draft.monitor_interval_secs)
-                                    .range(1..=300),
-                            );
-                            ui.label("CPU %");
-                            ui.add(
-                                egui::DragValue::new(&mut draft.cpu_alert_percent)
-                                    .range(1.0..=100.0),
-                            );
-                            ui.label("RAM %");
-                            ui.add(
-                                egui::DragValue::new(&mut draft.mem_alert_percent)
-                                    .range(1.0..=100.0),
-                            );
-                            ui.label("Disk %");
-                            ui.add(
-                                egui::DragValue::new(&mut draft.disk_alert_percent)
-                                    .range(1.0..=100.0),
-                            );
-                        });
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Environment variables (all local sessions)")
-                                .strong()
-                                .color(accent_color()),
-                        );
-                        let mut remove_env = None;
-                        for (i, e) in draft.env.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut e.name)
-                                        .hint_text("NAME")
-                                        .desired_width(150.0),
-                                );
-                                ui.label("=");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut e.value)
-                                        .hint_text("value")
-                                        .desired_width(240.0),
-                                );
-                                if ui.small_button("×").clicked() {
-                                    remove_env = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = remove_env {
-                            draft.env.remove(i);
-                        }
-                        if ui.small_button("+ Add env var").clicked() {
-                            draft.env.push(EnvVar::default());
-                        }
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Command templates")
-                                .strong()
-                                .color(accent_color()),
-                        );
-                        let mut remove_tpl = None;
-                        for (i, t) in draft.templates.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut t.name)
-                                        .hint_text("Name")
-                                        .desired_width(140.0),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut t.command)
-                                        .hint_text("command sent to terminal")
-                                        .desired_width(300.0),
-                                );
-                                if ui.small_button("×").clicked() {
-                                    remove_tpl = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = remove_tpl {
-                            draft.templates.remove(i);
-                        }
-                        if ui.small_button("+ Add template").clicked() {
-                            draft.templates.push(CommandTemplate::default());
-                        }
-                        ui.separator();
-                        ui.label(
-                            RichText::new("AI assistant (OpenAI-compatible)")
-                                .strong()
-                                .color(accent_color()),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label("Endpoint");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.ai.endpoint)
-                                    .desired_width(380.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Model");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.ai.model)
-                                    .desired_width(160.0),
-                            );
-                            ui.label("API key env");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.ai.api_key_env)
-                                    .desired_width(160.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("API key (stored encrypted; optional)");
-                            let mut key = draft.ai.api_key.clone().unwrap_or_default();
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut key)
-                                        .hint_text("sk-… (or leave empty and use env var)")
-                                        .password(true)
-                                        .desired_width(300.0),
-                                )
-                                .changed()
-                            {
-                                draft.ai.api_key = if key.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(key)
-                                };
-                            }
-                        });
-                        ui.checkbox(
-                            &mut draft.ai.auto_approve_tools,
-                            "Allow AI assistant to call MCP tools without approval",
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Off by default: every AI tool call waits in Approval Center; manual MCP calls also ask first.",
-                            )
-                            .size(10.5)
-                            .color(text_faint()),
-                        );
-                        ui.separator();
-                        ui.label(
-                            RichText::new("MCP servers (stdio / HTTP / SSE)")
-                                .strong()
-                                .color(accent_color()),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Warning: stdio MCP servers execute the configured command on this machine. Only add servers you trust.",
-                            )
-                            .size(10.5)
-                            .color(orange_color()),
-                        );
-                        let mut remove_mcp = None;
-                        for (i, s) in draft.mcp_servers.iter_mut().enumerate() {
-                            ui.group(|ui| {
+                            ui.add_space(4.0);
+                            let mut remove_env = None;
+                            for (i, e) in draft.env.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add(
-                                        egui::TextEdit::singleline(&mut s.name)
-                                            .hint_text("Name")
-                                            .desired_width(90.0),
+                                        egui::TextEdit::singleline(&mut e.name)
+                                            .hint_text("NAME")
+                                            .desired_width(150.0),
                                     );
-                                    let current = if s.transport.is_empty() {
-                                        "stdio"
-                                    } else {
-                                        s.transport.as_str()
-                                    };
-                                    egui::ComboBox::from_id_salt(("mcp_transport", i))
-                                        .selected_text(current)
-                                        .width(80.0)
-                                        .show_ui(ui, |ui| {
-                                            for t in ["stdio", "http", "sse"] {
-                                                ui.selectable_value(
-                                                    &mut s.transport,
-                                                    t.to_string(),
-                                                    t,
-                                                );
-                                            }
-                                        });
-                                    if s.transport == "http" || s.transport == "sse" {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut s.url)
-                                                .hint_text("http(s)://host/mcp or /sse")
-                                                .desired_width(290.0),
-                                        );
-                                    } else {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut s.command)
-                                                .hint_text("command")
-                                                .desired_width(110.0),
-                                        );
-                                        let mut args = s.args.join(" ");
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut args)
-                                                    .hint_text("arguments")
-                                                    .desired_width(180.0),
-                                            )
-                                            .changed()
-                                        {
-                                            s.args = args
-                                                .split_whitespace()
-                                                .map(str::to_string)
-                                                .collect();
-                                        }
-                                    }
+                                    ui.label("=");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut e.value)
+                                            .hint_text("value")
+                                            .desired_width(300.0),
+                                    );
                                     if ui.small_button("×").clicked() {
-                                        remove_mcp = Some(i);
+                                        remove_env = Some(i);
                                     }
                                 });
-                                if s.transport == "stdio" || s.transport.is_empty() {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("env").size(10.0).color(text_faint()),
-                                        );
-                                        let mut rem = None;
-                                        for (ei, e) in s.env.iter_mut().enumerate() {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut e.name)
-                                                    .hint_text("NAME")
-                                                    .desired_width(75.0),
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut e.value)
-                                                    .hint_text("value")
-                                                    .desired_width(95.0),
-                                            );
-                                            if ui.small_button("×").clicked() {
-                                                rem = Some(ei);
-                                            }
-                                        }
-                                        if let Some(ei) = rem {
-                                            s.env.remove(ei);
-                                        }
-                                        if ui.small_button("+env").clicked() {
-                                            s.env.push(EnvVar::default());
-                                        }
-                                    });
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("headers").size(10.0).color(text_faint()),
-                                        );
-                                        let mut rem = None;
-                                        for (ei, e) in s.headers.iter_mut().enumerate() {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut e.name)
-                                                    .hint_text("Authorization")
-                                                    .desired_width(100.0),
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut e.value)
-                                                    .hint_text("Bearer …")
-                                                    .desired_width(200.0),
-                                            );
-                                            if ui.small_button("×").clicked() {
-                                                rem = Some(ei);
-                                            }
-                                        }
-                                        if let Some(ei) = rem {
-                                            s.headers.remove(ei);
-                                        }
-                                        if ui.small_button("+header").clicked() {
-                                            s.headers.push(EnvVar::default());
-                                        }
-                                    });
+                            }
+                            if let Some(i) = remove_env {
+                                draft.env.remove(i);
+                            }
+                            if ui.small_button("+ Add env var").clicked() {
+                                draft.env.push(EnvVar::default());
+                            }
+                            if draft.env.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No environment variables configured.",
+                                    )
+                                    .size(11.0)
+                                    .color(text_faint()),
+                                );
+                            }
+                        }
+                        SettingsTab::Monitoring => {
+                            ui.label(
+                                RichText::new("Monitoring thresholds")
+                                    .strong()
+                                    .color(accent_color()),
+                            );
+                            ui.label(
+                                RichText::new("Alerts surface in the Monitor panel and status bar.")
+                                    .size(10.5)
+                                    .color(text_faint()),
+                            );
+                            ui.add_space(4.0);
+                            egui::Grid::new("settings_monitor_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label("Sample interval (s)");
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.monitor_interval_secs)
+                                            .range(1..=300),
+                                    );
+                                    ui.end_row();
+                                    ui.label("CPU alert threshold (%)");
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.cpu_alert_percent)
+                                            .range(1.0..=100.0),
+                                    );
+                                    ui.end_row();
+                                    ui.label("RAM alert threshold (%)");
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.mem_alert_percent)
+                                            .range(1.0..=100.0),
+                                    );
+                                    ui.end_row();
+                                    ui.label("Disk alert threshold (%)");
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.disk_alert_percent)
+                                            .range(1.0..=100.0),
+                                    );
+                                    ui.end_row();
+                                });
+                        }
+                        SettingsTab::Templates => {
+                            ui.label(
+                                RichText::new("Command templates")
+                                    .strong()
+                                    .color(accent_color()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Reusable commands available from the command palette (Ctrl+K).",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
+                            ui.add_space(4.0);
+                            let mut remove_tpl = None;
+                            for (i, t) in draft.templates.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut t.name)
+                                            .hint_text("Name")
+                                            .desired_width(140.0),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut t.command)
+                                            .hint_text("command sent to terminal")
+                                            .desired_width(330.0),
+                                    );
+                                    if ui.small_button("×").clicked() {
+                                        remove_tpl = Some(i);
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove_tpl {
+                                draft.templates.remove(i);
+                            }
+                            if ui.small_button("+ Add template").clicked() {
+                                draft.templates.push(CommandTemplate::default());
+                            }
+                            if draft.templates.is_empty() {
+                                ui.label(
+                                    RichText::new("No command templates configured.")
+                                        .size(11.0)
+                                        .color(text_faint()),
+                                );
+                            }
+                        }
+                        SettingsTab::Ai => {
+                            ui.label(
+                                RichText::new("AI assistant (OpenAI-compatible)")
+                                    .strong()
+                                    .color(accent_color()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Used by the AI panel (Ctrl+Shift+A) with streaming and MCP tools.",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Endpoint");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.ai.endpoint)
+                                        .desired_width(430.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Model");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.ai.model)
+                                        .desired_width(160.0),
+                                );
+                                ui.label("API key env");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.ai.api_key_env)
+                                        .desired_width(160.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("API key (stored encrypted; optional)");
+                                let mut key = draft.ai.api_key.clone().unwrap_or_default();
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut key)
+                                            .hint_text("sk-… (or leave empty and use env var)")
+                                            .password(true)
+                                            .desired_width(320.0),
+                                    )
+                                    .changed()
+                                {
+                                    draft.ai.api_key = if key.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(key)
+                                    };
                                 }
                             });
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut draft.ai.auto_approve_tools,
+                                "Allow AI assistant to call MCP tools without approval",
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Off by default: every AI tool call waits in Approval Center; manual MCP calls also ask first.",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
                         }
-                        if let Some(i) = remove_mcp {
-                            draft.mcp_servers.remove(i);
-                        }
-                        if ui.small_button("+ Add MCP server").clicked() {
-                            draft.mcp_servers.push(McpServerConfig::default());
+                        SettingsTab::Mcp => {
+                            ui.label(
+                                RichText::new("MCP servers (stdio / HTTP / SSE)")
+                                    .strong()
+                                    .color(accent_color()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Warning: stdio MCP servers execute the configured command on this machine. Only add servers you trust.",
+                                )
+                                .size(10.5)
+                                .color(orange_color()),
+                            );
+                            ui.add_space(4.0);
+                            let mut remove_mcp = None;
+                            for (i, s) in draft.mcp_servers.iter_mut().enumerate() {
+                                ui.group(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut s.name)
+                                                .hint_text("Name")
+                                                .desired_width(90.0),
+                                        );
+                                        let current = if s.transport.is_empty() {
+                                            "stdio"
+                                        } else {
+                                            s.transport.as_str()
+                                        };
+                                        egui::ComboBox::from_id_salt(("mcp_transport", i))
+                                            .selected_text(current)
+                                            .width(80.0)
+                                            .show_ui(ui, |ui| {
+                                                for t in ["stdio", "http", "sse"] {
+                                                    ui.selectable_value(
+                                                        &mut s.transport,
+                                                        t.to_string(),
+                                                        t,
+                                                    );
+                                                }
+                                            });
+                                        if s.transport == "http" || s.transport == "sse" {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut s.url)
+                                                    .hint_text("http(s)://host/mcp or /sse")
+                                                    .desired_width(300.0),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut s.command)
+                                                    .hint_text("command")
+                                                    .desired_width(110.0),
+                                            );
+                                            let mut args = s.args.join(" ");
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut args)
+                                                        .hint_text("arguments")
+                                                        .desired_width(180.0),
+                                                )
+                                                .changed()
+                                            {
+                                                s.args = args
+                                                    .split_whitespace()
+                                                    .map(str::to_string)
+                                                    .collect();
+                                            }
+                                        }
+                                        if ui.small_button("×").clicked() {
+                                            remove_mcp = Some(i);
+                                        }
+                                    });
+                                    if s.transport == "stdio" || s.transport.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("env")
+                                                    .size(10.0)
+                                                    .color(text_faint()),
+                                            );
+                                            let mut rem = None;
+                                            for (ei, e) in s.env.iter_mut().enumerate() {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut e.name)
+                                                        .hint_text("NAME")
+                                                        .desired_width(75.0),
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut e.value)
+                                                        .hint_text("value")
+                                                        .desired_width(95.0),
+                                                );
+                                                if ui.small_button("×").clicked() {
+                                                    rem = Some(ei);
+                                                }
+                                            }
+                                            if let Some(ei) = rem {
+                                                s.env.remove(ei);
+                                            }
+                                            if ui.small_button("+env").clicked() {
+                                                s.env.push(EnvVar::default());
+                                            }
+                                        });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("headers")
+                                                    .size(10.0)
+                                                    .color(text_faint()),
+                                            );
+                                            let mut rem = None;
+                                            for (ei, e) in s.headers.iter_mut().enumerate() {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut e.name)
+                                                        .hint_text("Authorization")
+                                                        .desired_width(100.0),
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut e.value)
+                                                        .hint_text("Bearer …")
+                                                        .desired_width(200.0),
+                                                );
+                                                if ui.small_button("×").clicked() {
+                                                    rem = Some(ei);
+                                                }
+                                            }
+                                            if let Some(ei) = rem {
+                                                s.headers.remove(ei);
+                                            }
+                                            if ui.small_button("+header").clicked() {
+                                                s.headers.push(EnvVar::default());
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove_mcp {
+                                draft.mcp_servers.remove(i);
+                            }
+                            if ui.small_button("+ Add MCP server").clicked() {
+                                draft.mcp_servers.push(McpServerConfig::default());
+                            }
+                            if draft.mcp_servers.is_empty() {
+                                ui.label(
+                                    RichText::new("No MCP servers configured.")
+                                        .size(11.0)
+                                        .color(text_faint()),
+                                );
+                            }
                         }
                     });
                 if let Some(e) = &self.tools.settings_error {
@@ -7331,11 +7501,13 @@ impl GuiApp {
                     for e in &draft.env {
                         if !e.name.trim().is_empty() && !AppSettings::valid_env_name(&e.name) {
                             validate_error = Some(format!("Invalid env var name '{}'", e.name));
+                            active_tab = SettingsTab::Terminal;
                             save = false;
                         }
                     }
                 }
             });
+        self.tools.settings_tab = active_tab;
         if cancel {
             open = false;
         }
@@ -7358,6 +7530,11 @@ impl GuiApp {
             }
             if !open {
                 self.tools.settings_open = false;
+                if cancel {
+                    self.tools.settings_error = None;
+                }
+                // Discard the live theme preview and reload the saved theme.
+                configure_style(ctx, self.settings.theme);
             }
         }
     }
@@ -10045,6 +10222,32 @@ mod tests {
     }
 
     #[test]
+    fn light_theme_uses_readable_ansi_palette() {
+        let dark = |i: u8| {
+            LIGHT_THEME.with(|c| c.set(false));
+            idx_to_color(i)
+        };
+        let light = |i: u8| {
+            LIGHT_THEME.with(|c| c.set(true));
+            idx_to_color(i)
+        };
+        let (r, g, b) = ANSI16_LIGHT[1];
+        assert_ne!(dark(1), light(1));
+        assert_eq!(light(1), Color32::from_rgb(r, g, b));
+        // White/bright-white must not disappear on the near-white light bg.
+        for i in [7u8, 15] {
+            let c = light(i);
+            assert!(
+                c.r() < 180 && c.g() < 180 && c.b() < 180,
+                "ansi {i} too bright"
+            );
+        }
+        // Color cube indices are theme-independent.
+        assert_eq!(dark(196), light(196));
+        LIGHT_THEME.with(|c| c.set(false));
+    }
+
+    #[test]
     fn editor_validates_profile() {
         let mut ed = EditorState::new();
         assert!(ed.to_profile().is_err(), "empty name must fail");
@@ -10824,6 +11027,18 @@ mod tests {
         app.tools.ai_answer = Some("answer".into());
         app.tools.mcp_open = true;
         app.tools.mcp_output = "tool result".into();
+        // Every Settings tab renders without panicking and the active tab is
+        // remembered across frames.
+        assert_eq!(SettingsTab::default(), SettingsTab::Appearance);
+        for tab in SettingsTab::ALL {
+            app.tools.settings_tab = tab;
+            let tab_ctx = egui::Context::default();
+            let _ = tab_ctx.run(egui::RawInput::default(), |ctx| {
+                app.show_settings_dialog(ctx);
+            });
+            assert_eq!(app.tools.settings_tab, tab);
+        }
+        app.tools.settings_tab = SettingsTab::Appearance;
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             app.show_tool_dialogs(ctx);
