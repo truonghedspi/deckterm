@@ -81,10 +81,22 @@ pub struct UiState {
     /// Ctrl+= / Ctrl+- and restored on launch.
     #[serde(default)]
     pub font_sizes: HashMap<String, f32>,
+    /// Sidebar width in points (drag the sidebar edge to resize).
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
+}
+
+pub const CONFIG_VERSION: u32 = 1;
+
+fn default_config_version() -> u32 {
+    CONFIG_VERSION
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
+    /// Schema version for forward-compatible migrations.
+    #[serde(default = "default_config_version")]
+    pub version: u32,
     /// Runtime UI state (saved on exit, restored on launch). Kept before the
     /// table-valued fields so the TOML serializer emits it before them.
     #[serde(default)]
@@ -112,6 +124,22 @@ fn portable_path_in(dir: &Path) -> Option<PathBuf> {
         .then(|| dir.join("deckterm.toml"))
 }
 
+/// Derived state file next to the config file (`history.toml`, `ai.json`, …).
+/// Keeping this in one place guarantees portable mode keeps every state file
+/// beside the executable together with `deckterm.toml`.
+pub fn state_path(cfg_path: &Path, suffix: &str) -> PathBuf {
+    cfg_path.with_extension(suffix)
+}
+
+/// Path of the previous config version kept by [`Config::save`].
+pub fn backup_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    path.with_file_name(format!("{name}.bak"))
+}
+
 impl Config {
     /// Default config path, platform aware. Portable builds keep `deckterm.toml`
     /// beside the executable; `DECKTERM_CONFIG` and `--config` override it.
@@ -136,38 +164,79 @@ impl Config {
     }
 
     /// Load config from `path`. If missing, writes a starter template so the
-    /// user has something to edit, and returns an empty config.
+    /// user has something to edit, and returns an empty config. If the file is
+    /// corrupt, the last `config.toml.bak` is restored automatically.
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
-            Ok(text) => {
-                let mut cfg: Config = toml::from_str(&text)
-                    .with_context(|| format!("parsing config {}", path.display()))?;
-                cfg.decrypt_secrets()
-                    .with_context(|| format!("decrypting secrets in {}", path.display()))?;
-                Ok(cfg)
-            }
+            Ok(text) => match Self::parse_and_decrypt(path, &text) {
+                Ok(cfg) => Ok(cfg),
+                Err(primary_err) => {
+                    let bak = backup_path_for(path);
+                    if let Ok(backup) = fs::read_to_string(&bak) {
+                        let mut recovered = Self::parse_and_decrypt(&bak, &backup)
+                            .with_context(|| format!("recovering config from {}", bak.display()))?;
+                        recovered.version = CONFIG_VERSION;
+                        // Put the recovered contents back so the next save does not
+                        // overwrite a corrupt primary file.
+                        let _ = crate::fsutil::write_atomic(path, backup.as_bytes());
+                        return Ok(recovered);
+                    }
+                    Err(primary_err)
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let starter = include_str!("../config.example.toml");
                 if let Some(dir) = path.parent() {
                     let _ = fs::create_dir_all(dir);
                 }
-                let _ = fs::write(path, starter);
+                let _ = crate::fsutil::write_atomic(path, starter.as_bytes());
                 Ok(Self::default())
             }
             Err(e) => Err(e).with_context(|| format!("reading config {}", path.display())),
         }
     }
 
+    fn parse_and_decrypt(path: &Path, text: &str) -> Result<Self> {
+        let mut cfg: Config =
+            toml::from_str(text).with_context(|| format!("parsing config {}", path.display()))?;
+        cfg.migrate()
+            .with_context(|| format!("migrating config {}", path.display()))?;
+        cfg.decrypt_secrets()
+            .with_context(|| format!("decrypting secrets in {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Upgrade older config files in memory. Unknown future versions are
+    /// rejected instead of silently dropping fields.
+    pub fn migrate(&mut self) -> Result<()> {
+        if self.version > CONFIG_VERSION {
+            anyhow::bail!(
+                "config version {} is newer than supported version {}",
+                self.version,
+                CONFIG_VERSION
+            );
+        }
+        if self.version == 0 {
+            self.version = CONFIG_VERSION;
+        }
+        // Future migrations: match self.version { 1 => { ...; self.version = 2; } ... }
+        self.version = CONFIG_VERSION;
+        Ok(())
+    }
+
     /// Persist this config back to `path` (used by the session manager UI).
+    /// Writes atomically and keeps the previous version as `<file>.bak`.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
         let mut copy = self.clone();
+        copy.version = CONFIG_VERSION;
         copy.encrypt_secrets()
             .context("encrypting stored secrets")?;
         let text = toml::to_string_pretty(&copy).context("serializing config")?;
-        fs::write(path, text).with_context(|| format!("writing config {}", path.display()))?;
+        crate::fsutil::write_atomic_backup(path, text.as_bytes())
+            .with_context(|| format!("writing config {}", path.display()))?;
         Ok(())
     }
 
@@ -247,6 +316,56 @@ mod tests {
         assert_eq!(loaded.profiles[0].name, "prod");
         let _ = cfg;
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_version_and_corrupt_backup_recovery() {
+        let path = std::env::temp_dir().join(format!(
+            "deckterm-config-recover-{}.toml",
+            std::process::id()
+        ));
+        let bak = backup_path_for(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak);
+        // Old config without a version field migrates to the current version.
+        std::fs::write(&path, "[[profiles]]\nname = \"old\"\nhost = \"h\"\n").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.profiles[0].name, "old");
+        assert_eq!(cfg.version, CONFIG_VERSION);
+        // Two saves leave the previous version in `.bak`.
+        cfg.save(&path).unwrap();
+        let mut updated = cfg.clone();
+        updated.profiles.push(Profile {
+            name: "second".into(),
+            host: "h2".into(),
+            user: "u".into(),
+            port: 22,
+            key: None,
+            password: None,
+            command: None,
+            shell: None,
+            local: false,
+            env: HashMap::new(),
+        });
+        updated.save(&path).unwrap();
+        assert!(bak.exists());
+        // Corrupt the primary file -> load restores the backup.
+        std::fs::write(&path, "this is not toml [[[").unwrap();
+        let recovered = Config::load(&path).unwrap();
+        assert_eq!(recovered.profiles.len(), 1);
+        assert_eq!(recovered.profiles[0].name, "old");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bak);
+    }
+
+    #[test]
+    fn portable_state_paths_stay_next_to_config() {
+        let cfg = PathBuf::from("C:/portable/deckterm.toml");
+        for suffix in ["history.toml", "ai.json", "approvals.json", "monitor.json"] {
+            let state = state_path(&cfg, suffix);
+            assert_eq!(state.parent(), cfg.parent());
+            assert!(state.to_string_lossy().contains("deckterm"));
+        }
     }
 
     #[test]

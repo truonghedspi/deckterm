@@ -1,0 +1,34 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release
+        run: cargo build --release
+      - name: Package portable zip + checksum
+        shell: pwsh
+        run: ./scripts/package-portable.ps1 -Version "${{ github.ref_name }}" -Exe "target/release/deckterm.exe" -OutDir "dist"
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ github.ref_name }}"
+          $pkg = "dist/deckterm-$version-windows-x64-portable.zip"
+          if (gh release view $version 2>$null) {
+            gh release upload $version $pkg "$pkg.sha256" --clobber
+          } else {
+            gh release create $version $pkg "$pkg.sha256" --title "deckterm $version (portable, Windows x64)" --generate-notes
+          }

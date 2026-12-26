@@ -468,14 +468,15 @@ where
 pub fn save_history(path: &Path, messages: &[ChatMessage]) -> Result<(), String> {
     let start = messages.len().saturating_sub(200);
     let text = serde_json::to_string_pretty(&messages[start..]).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("saving AI history: {e}"))
+    crate::fsutil::write_atomic_backup(path, text.as_bytes())
+        .map_err(|e| format!("saving AI history: {e}"))
 }
 
 pub fn load_history(path: &Path) -> Vec<ChatMessage> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<ChatMessage>>(&t).ok())
-        .unwrap_or_default()
+    crate::fsutil::read_with_backup(path, |t| {
+        serde_json::from_str::<Vec<ChatMessage>>(t).map_err(|e| e.to_string())
+    })
+    .unwrap_or_default()
 }
 
 /// Build the prompt for "Explain error": recent terminal context plus an

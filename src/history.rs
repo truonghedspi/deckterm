@@ -42,15 +42,12 @@ impl CommandHistory {
     }
 
     pub fn load(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(text) => match toml::from_str::<HistoryFile>(&text) {
-                Ok(file) => Self {
-                    entries: file.entries,
-                },
-                Err(_) => Self::default(),
-            },
-            Err(_) => Self::default(),
-        }
+        crate::fsutil::read_with_backup(path, |text| {
+            toml::from_str::<HistoryFile>(text)
+                .map(|f| CommandHistory { entries: f.entries })
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -62,7 +59,7 @@ impl CommandHistory {
         };
         let text = toml::to_string_pretty(&file)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(path, text)
+        crate::fsutil::write_atomic_backup(path, text.as_bytes())
     }
 
     /// Record `command`: trims, ignores empty lines, moves an existing equal

@@ -17,7 +17,7 @@ use crate::agent::{self, AgentKind};
 use crate::ai::{self, ChatMessage};
 use crate::app::{SessionKind, SessionMsg, SessionSpec};
 use crate::aws_sso;
-use crate::config::{Config, Profile, UiState, Workspace};
+use crate::config::{self, Config, Profile, UiState, Workspace};
 use crate::ec2;
 use crate::history::{self, CommandHistory, LineTracker};
 use crate::mcp::{self, McpTool};
@@ -95,7 +95,6 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-const SCROLLBACK: usize = 10_000;
 thread_local! {
     /// Current theme flag for custom-painted surfaces (per UI/test thread).
     static LIGHT_THEME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -568,6 +567,126 @@ enum FileCmd {
     Chmod(String, u32),
 }
 
+/// Common developer terminal layouts offered from the Layouts menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutPreset {
+    Single,
+    Columns2,
+    Rows2,
+    MainSidebar,
+    IdeBottom,
+    Panes3,
+    Columns3,
+    Grid4,
+}
+
+impl LayoutPreset {
+    const ALL: [LayoutPreset; 8] = [
+        LayoutPreset::Single,
+        LayoutPreset::Columns2,
+        LayoutPreset::Rows2,
+        LayoutPreset::MainSidebar,
+        LayoutPreset::IdeBottom,
+        LayoutPreset::Panes3,
+        LayoutPreset::Columns3,
+        LayoutPreset::Grid4,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            LayoutPreset::Single => "Single pane",
+            LayoutPreset::Columns2 => "2 columns · 50/50",
+            LayoutPreset::Rows2 => "2 rows · 50/50",
+            LayoutPreset::MainSidebar => "Main + right sidebar · 70/30",
+            LayoutPreset::IdeBottom => "IDE · main top 65% + terminal bottom 35%",
+            LayoutPreset::Panes3 => "3 panes · main left + 2 stacked right",
+            LayoutPreset::Columns3 => "3 columns · equal",
+            LayoutPreset::Grid4 => "4 panes · 2×2 grid",
+        }
+    }
+
+    fn panes(self) -> usize {
+        match self {
+            LayoutPreset::Single => 1,
+            LayoutPreset::Columns2
+            | LayoutPreset::Rows2
+            | LayoutPreset::MainSidebar
+            | LayoutPreset::IdeBottom => 2,
+            LayoutPreset::Panes3 | LayoutPreset::Columns3 => 3,
+            LayoutPreset::Grid4 => 4,
+        }
+    }
+
+    fn build(self, ids: &[usize]) -> PaneLayout {
+        let leaf = |n: usize| PaneLayout::leaf(ids[n]);
+        match self {
+            LayoutPreset::Single => leaf(0),
+            LayoutPreset::Columns2 => PaneLayout::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.5,
+                a: Box::new(leaf(0)),
+                b: Box::new(leaf(1)),
+            },
+            LayoutPreset::Rows2 => PaneLayout::Split {
+                dir: SplitDir::Horizontal,
+                ratio: 0.5,
+                a: Box::new(leaf(0)),
+                b: Box::new(leaf(1)),
+            },
+            LayoutPreset::MainSidebar => PaneLayout::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.7,
+                a: Box::new(leaf(0)),
+                b: Box::new(leaf(1)),
+            },
+            LayoutPreset::IdeBottom => PaneLayout::Split {
+                dir: SplitDir::Horizontal,
+                ratio: 0.65,
+                a: Box::new(leaf(0)),
+                b: Box::new(leaf(1)),
+            },
+            LayoutPreset::Panes3 => PaneLayout::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.55,
+                a: Box::new(leaf(0)),
+                b: Box::new(PaneLayout::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    a: Box::new(leaf(1)),
+                    b: Box::new(leaf(2)),
+                }),
+            },
+            LayoutPreset::Columns3 => PaneLayout::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.333,
+                a: Box::new(leaf(0)),
+                b: Box::new(PaneLayout::Split {
+                    dir: SplitDir::Vertical,
+                    ratio: 0.5,
+                    a: Box::new(leaf(1)),
+                    b: Box::new(leaf(2)),
+                }),
+            },
+            LayoutPreset::Grid4 => PaneLayout::Split {
+                dir: SplitDir::Vertical,
+                ratio: 0.5,
+                a: Box::new(PaneLayout::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    a: Box::new(leaf(0)),
+                    b: Box::new(leaf(1)),
+                }),
+                b: Box::new(PaneLayout::Split {
+                    dir: SplitDir::Horizontal,
+                    ratio: 0.5,
+                    a: Box::new(leaf(2)),
+                    b: Box::new(leaf(3)),
+                }),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum UiAction {
     OpenProfile(usize),
@@ -599,6 +718,7 @@ enum UiAction {
     OpenFiles,
     OpenTunnels,
     OpenMonitor,
+    OpenKnownHosts,
     OpenAgents,
     OpenApprovals,
     OpenAi,
@@ -611,6 +731,8 @@ enum UiAction {
     ImportSshConfig,
     ExportSessionLog,
     ReorderTab { id: usize, delta: isize },
+    ReconnectSession(usize),
+    LayoutPreset(LayoutPreset),
 }
 
 fn status_color(status: &str, error: bool) -> Color32 {
@@ -632,6 +754,8 @@ fn status_badge(status: &str, closed: bool) -> (String, Color32) {
         ("Exited".to_string(), text_dim())
     } else if status.starts_with("error") {
         ("Error".to_string(), red_color())
+    } else if status.starts_with("disconnected") {
+        ("Disconnected".to_string(), orange_color())
     } else if status == "running" {
         ("Running".to_string(), green_color())
     } else {
@@ -766,6 +890,16 @@ struct TunnelEditor {
 
 /// Dialogs + async state for the Tools menu (settings, SFTP, tunnels,
 /// monitoring, EC2, agents, approvals, AI, MCP).
+/// Async continuation for a tool call waiting on Approval Center.
+enum PendingToolAction {
+    AiTool(std::sync::mpsc::Sender<bool>),
+    McpCall {
+        server: McpServerConfig,
+        tool: String,
+        args: serde_json::Value,
+    },
+}
+
 struct ToolsUi {
     settings_open: bool,
     settings_draft: AppSettings,
@@ -833,6 +967,16 @@ struct ToolsUi {
     approvals: Vec<ApprovalRequest>,
     approvals_history: Vec<ApprovalDecision>,
     next_approval_id: usize,
+    /// Tool calls awaiting a decision in Approval Center.
+    pending_tool_actions: HashMap<usize, PendingToolAction>,
+    /// Channel from the AI worker thread requesting tool approval.
+    tool_approval_rx:
+        Option<std::sync::mpsc::Receiver<(String, String, std::sync::mpsc::Sender<bool>)>>,
+    /// Known-hosts viewer/manager dialog.
+    known_hosts_open: bool,
+    known_hosts: Vec<ssh::KnownHostEntry>,
+    known_hosts_path: String,
+    known_hosts_error: Option<String>,
     ai_open: bool,
     ai_prompt: String,
     ai_include_context: bool,
@@ -925,6 +1069,12 @@ impl Default for ToolsUi {
             approvals: Vec::new(),
             approvals_history: Vec::new(),
             next_approval_id: 1,
+            pending_tool_actions: HashMap::new(),
+            tool_approval_rx: None,
+            known_hosts_open: false,
+            known_hosts: Vec::new(),
+            known_hosts_path: String::new(),
+            known_hosts_error: None,
             ai_open: false,
             ai_prompt: String::new(),
             ai_include_context: true,
@@ -1230,6 +1380,10 @@ pub struct GuiApp {
     tools: ToolsUi,
     /// Transient status-bar notice (import result, log export path).
     notice: Option<(String, Instant)>,
+    /// Sidebar width in points (persisted).
+    sidebar_width: f32,
+    /// Error log written beside the config file.
+    log_path: PathBuf,
 }
 
 impl GuiApp {
@@ -1245,7 +1399,8 @@ impl GuiApp {
         ui_state: UiState,
     ) -> Self {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
-        let history_path = cfg_path.with_extension("history.toml");
+        let log_path = config::state_path(&cfg_path, "log");
+        let history_path = config::state_path(&cfg_path, "history.toml");
         let history = CommandHistory::load(&history_path);
         let stored = Config::load(&cfg_path).unwrap_or_default();
         let font_sizes = ui_state.font_sizes.clone();
@@ -1286,18 +1441,20 @@ impl GuiApp {
             font_sizes,
             tools: ToolsUi::default(),
             notice: None,
+            sidebar_width: ui_state.sidebar_width.unwrap_or(252.0).clamp(200.0, 460.0),
+            log_path,
         };
         app.voice.open = ui_state.voice_open.unwrap_or(true);
-        app.tools.ai_history = ai::load_history(&app.cfg_path.with_extension("ai.json"));
+        app.tools.ai_history = ai::load_history(&config::state_path(&app.cfg_path, "ai.json"));
         app.tools.monitor_histories =
-            monitor::load_histories(&app.cfg_path.with_extension("monitor.json"));
-        let approvals_path = app.cfg_path.with_extension("approvals.json");
-        if let Ok(text) = std::fs::read_to_string(&approvals_path) {
-            if let Ok(store) = serde_json::from_str::<ApprovalStore>(&text) {
-                app.tools.next_approval_id = store.next_id.max(1);
-                app.tools.approvals = store.pending;
-                app.tools.approvals_history = store.history;
-            }
+            monitor::load_histories(&config::state_path(&app.cfg_path, "monitor.json"));
+        let approvals_path = config::state_path(&app.cfg_path, "approvals.json");
+        if let Some(store) = crate::fsutil::read_with_backup(&approvals_path, |text| {
+            serde_json::from_str::<ApprovalStore>(text).map_err(|e| e.to_string())
+        }) {
+            app.tools.next_approval_id = store.next_id.max(1);
+            app.tools.approvals = store.pending;
+            app.tools.approvals_history = store.history;
         }
         for spec in specs {
             let SessionSpec { id, name, kind } = spec;
@@ -1538,7 +1695,7 @@ impl GuiApp {
         let parser = vt100::Parser::new_with_callbacks(
             NonZeroU16::new(24).unwrap(),
             NonZeroU16::new(80).unwrap(),
-            SCROLLBACK,
+            AppSettings::clamped_scrollback(self.settings.scrollback_lines),
             term::QueryResponder::new(in_tx.clone()),
         );
         let detail = match &kind {
@@ -1660,6 +1817,88 @@ impl GuiApp {
         self.focus_session(id);
     }
 
+    /// Rearrange visible panes into a common developer layout, reusing current
+    /// sessions and opening local shells when more panes are needed.
+    fn apply_layout_preset(&mut self, preset: LayoutPreset) {
+        let need = preset.panes();
+        let mut ids: Vec<usize> = self.layout.as_ref().map(|l| l.ids()).unwrap_or_default();
+        for s in &self.sessions {
+            if ids.len() >= need {
+                break;
+            }
+            if !ids.contains(&s.id) {
+                ids.push(s.id);
+            }
+        }
+        while ids.len() < need {
+            let id = self.next_id;
+            let name = format!("local{id}");
+            let profile = self.local_profile(name.clone());
+            let kind = if self.mux_addr.is_some() {
+                SessionKind::Mux
+            } else {
+                SessionKind::Direct(profile)
+            };
+            self.push_session(id, name, kind, None);
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return;
+        }
+        ids.truncate(need);
+        self.layout = Some(preset.build(&ids));
+        if !self.active.is_some_and(|a| ids.contains(&a)) {
+            self.active = ids.first().copied();
+        }
+        self.zoomed = false;
+        self.selection = None;
+        self.persist_quiet();
+    }
+
+    /// Manually restart an SSH session with the same profile (fresh connection
+    /// / tmux attach). Used by the pane toolbar reconnect button.
+    fn reconnect_session(&mut self, id: usize) {
+        let Some(idx) = self.sessions.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let Some(pi) = self.sessions[idx].profile_idx else {
+            return;
+        };
+        let Some(profile) = self.profiles.get(pi).cloned() else {
+            return;
+        };
+        if profile.local {
+            return;
+        }
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (resize_tx, resize_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = mpsc::unbounded_channel();
+        let parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(24).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            AppSettings::clamped_scrollback(self.settings.scrollback_lines),
+            term::QueryResponder::new(in_tx.clone()),
+        );
+        self.rt
+            .spawn(ssh::run(profile, id, self.out_tx.clone(), in_rx, resize_rx));
+        if let Some(s) = self.sessions.get_mut(idx) {
+            s.in_tx = in_tx;
+            s.resize_tx = resize_tx;
+            s.close_tx = close_tx;
+            s.parser = parser;
+            s.status = "connecting".into();
+            s.closed = false;
+            s.scroll = 0;
+            s.output_text.clear();
+            s.osc = OscScanner::default();
+            s.shell_state = ShellState::default();
+        }
+        self.notice = Some((
+            format!("Reconnecting {}", self.sessions[idx].name),
+            Instant::now(),
+        ));
+    }
+
     fn close_session(&mut self, id: usize) {
         if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
             let _ = s.close_tx.send(());
@@ -1733,8 +1972,10 @@ impl GuiApp {
             active,
             zoomed: self.zoomed,
             font_sizes: self.font_sizes.clone(),
+            sidebar_width: Some(self.sidebar_width),
         };
         let cfg = Config {
+            version: config::CONFIG_VERSION,
             ui,
             profiles: self.profiles.clone(),
             layout,
@@ -1742,7 +1983,11 @@ impl GuiApp {
             settings: self.settings.clone(),
             tunnels: self.tunnels.clone(),
         };
-        cfg.save(&self.cfg_path).map_err(|e| format!("{e:#}"))
+        cfg.save(&self.cfg_path).map_err(|e| {
+            let msg = format!("{e:#}");
+            self.log_error(&format!("saving config: {msg}"));
+            msg
+        })
     }
 
     // ---- command history ---------------------------------------------------
@@ -2007,8 +2252,11 @@ impl GuiApp {
 
     // ---- update / panels ---------------------------------------------------
 
-    fn drain_messages(&mut self) {
+    fn drain_messages(&mut self) -> bool {
+        let mut any = false;
+        let mut errors: Vec<String> = Vec::new();
         while let Ok((id, msg)) = self.out_rx.try_recv() {
+            any = true;
             let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else {
                 continue;
             };
@@ -2037,10 +2285,56 @@ impl GuiApp {
                     s.parser.process(&bytes);
                     s.last_output = Instant::now();
                 }
-                SessionMsg::Status(st) => s.status = st,
+                SessionMsg::Status(st) => {
+                    if st.starts_with("error") {
+                        errors.push(format!("session {id} ({name}): {st}", name = s.name));
+                    }
+                    s.status = st;
+                }
                 SessionMsg::Closed => s.closed = true,
             }
         }
+        for line in errors {
+            self.log_error(&line);
+        }
+        any
+    }
+
+    /// Let Windows/macOS IME compose text for the active terminal when no
+    /// dialog or text field owns the keyboard. Without this egui disables IME
+    /// (`set_ime_allowed(false)`) and Vietnamese Telex/VNI input never commits.
+    fn enable_terminal_ime(&self, ctx: &egui::Context) {
+        if self.active.is_none()
+            || self.shortcuts_open
+            || self.editor.is_some()
+            || self.confirm_delete.is_some()
+            || self.voice.confirm_send.is_some()
+            || self.palette.is_some()
+            || self.history_ui.open
+            || self.workspace_editor.is_some()
+            || self.tmux_ui.open
+            || self.tmux_ui.confirm_kill.is_some()
+            || self.tools.any_dialog_open()
+            || ctx.memory(|m| m.focused().is_some())
+        {
+            return;
+        }
+        let rect = self
+            .pane_geoms
+            .values()
+            .next()
+            .map(|g| g.rect)
+            .unwrap_or_else(|| ctx.screen_rect());
+        let cursor = Rect::from_min_size(
+            Pos2::new(rect.left() + 2.0, rect.bottom() - 18.0),
+            Vec2::new(2.0, 16.0),
+        );
+        ctx.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                rect,
+                cursor_rect: cursor,
+            })
+        });
     }
 
     /// Window-level shortcuts (MobaXterm-style tabs): Ctrl+Tab / Ctrl+Shift+Tab
@@ -2487,6 +2781,14 @@ impl GuiApp {
                     self.typing.type_text(&t);
                     bytes.extend_from_slice(t.as_bytes());
                 }
+                // Windows/macOS IME commits (Telex/VNI, Japanese, Chinese…).
+                // egui-winit delivers these as `ImeEvent::Commit`, not `Text`,
+                // so without this branch composed Vietnamese text never
+                // reached the PTY.
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
+                    self.typing.type_text(&t);
+                    bytes.extend_from_slice(t.as_bytes());
+                }
                 // Ctrl+C / Ctrl+Shift+C / Ctrl+Insert. Copy when a selection
                 // exists, otherwise behave like the terminal (SIGINT).
                 egui::Event::Copy => {
@@ -2621,7 +2923,27 @@ impl GuiApp {
     }
 
     fn approvals_path(&self) -> PathBuf {
-        self.cfg_path.with_extension("approvals.json")
+        config::state_path(&self.cfg_path, "approvals.json")
+    }
+
+    /// Append an error line to the log file beside the config.
+    fn log_error(&self, message: &str) {
+        let line = format!(
+            "{} {}\r\n",
+            history::now_unix(),
+            message.replace(['\r', '\n'], " ")
+        );
+        if let Some(dir) = self.log_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            use std::io::Write;
+            let _ = file.write_all(line.as_bytes());
+        }
     }
 
     fn save_approvals(&self) {
@@ -2639,7 +2961,11 @@ impl GuiApp {
                 .collect(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&store) {
-            let _ = std::fs::write(self.approvals_path(), text);
+            if let Err(e) =
+                crate::fsutil::write_atomic_backup(&self.approvals_path(), text.as_bytes())
+            {
+                self.log_error(&format!("saving approvals: {e}"));
+            }
         }
     }
 
@@ -2653,6 +2979,7 @@ impl GuiApp {
 
     fn resolve_approval(&mut self, id: usize, approve: bool) {
         let req = self.tools.approvals.iter().find(|r| r.id == id).cloned();
+        let action = self.tools.pending_tool_actions.remove(&id);
         self.tools.approvals.retain(|r| r.id != id);
         if let Some(r) = req {
             let at = std::time::SystemTime::now()
@@ -2666,27 +2993,54 @@ impl GuiApp {
                 approved: approve,
                 at,
             });
-            if approve {
-                if let Some(cmd) = r.command {
-                    self.send_to_active(&cmd);
+            match action {
+                Some(PendingToolAction::AiTool(reply)) => {
+                    let _ = reply.send(approve);
+                }
+                Some(PendingToolAction::McpCall { server, tool, args }) => {
+                    if approve {
+                        self.tools.mcp_loading = true;
+                        self.tools.mcp_output.clear();
+                        self.tools.mcp_rx = Some(self.spawn_blocking_tool(move || {
+                            let mut client = mcp::McpClient::connect(&server)?;
+                            let result = client.call_tool(&tool, args)?;
+                            Ok(McpActionResult::Output(mcp::render_tool_result(&result)))
+                        }));
+                    } else {
+                        self.tools.mcp_output = "Denied by user.".into();
+                    }
+                }
+                None => {
+                    if approve {
+                        if let Some(cmd) = r.command {
+                            self.send_to_active(&cmd);
+                        }
+                    }
                 }
             }
+        } else if let Some(PendingToolAction::AiTool(reply)) = action {
+            let _ = reply.send(approve);
         }
         self.save_approvals();
     }
 
-    fn push_approval(&mut self, source: &str, description: String, command: Option<String>) {
+    fn push_approval(
+        &mut self,
+        source: &str,
+        description: String,
+        command: Option<String>,
+    ) -> usize {
         let desc = description.trim().to_string();
         if desc.is_empty() {
-            return;
+            return usize::MAX;
         }
-        if self
+        if let Some(existing) = self
             .tools
             .approvals
             .iter()
-            .any(|a| a.description == desc && a.command == command)
+            .find(|a| a.description == desc && a.command == command)
         {
-            return;
+            return existing.id;
         }
         let id = self.tools.next_approval_id;
         self.tools.next_approval_id += 1;
@@ -2698,6 +3052,7 @@ impl GuiApp {
         });
         self.save_approvals();
         self.notify_approval(source);
+        id
     }
 
     fn start_file_list(&mut self) {
@@ -2774,6 +3129,20 @@ impl GuiApp {
     fn open_mcp_dialog(&mut self) {
         self.tools.mcp_open = true;
         self.tools.mcp_error = None;
+    }
+
+    fn open_known_hosts_dialog(&mut self) {
+        self.tools.known_hosts_open = true;
+        self.tools.known_hosts_path = ssh::known_hosts_path().display().to_string();
+        match ssh::read_known_hosts() {
+            Ok(entries) => {
+                self.tools.known_hosts = entries;
+                self.tools.known_hosts_error = None;
+            }
+            Err(e) => {
+                self.tools.known_hosts_error = Some(e);
+            }
+        }
     }
 
     fn open_ec2_dialog(&mut self) {
@@ -2993,6 +3362,8 @@ impl GuiApp {
         let ai_cfg = self.settings.ai.clone();
         let mcp_servers = self.settings.mcp_servers.clone();
         let (delta_tx, delta_rx) = std::sync::mpsc::channel::<String>();
+        let (approval_tx, approval_rx) =
+            std::sync::mpsc::channel::<(String, String, std::sync::mpsc::Sender<bool>)>();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // Connect configured MCP servers and expose their tools to the model.
@@ -3042,6 +3413,29 @@ impl GuiApp {
                 else {
                     return Err(format!("unknown tool {name}"));
                 };
+                if !ai_cfg.auto_approve_tools {
+                    let server_label = clients[*client_idx].0.clone();
+                    let mut rendered =
+                        serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                    if rendered.chars().count() > 500 {
+                        rendered = rendered.chars().take(500).collect::<String>() + "…";
+                    }
+                    let description = format!(
+                        "AI wants to call MCP tool `{orig}` on server `{server_label}`\nArguments: {rendered}"
+                    );
+                    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                    if approval_tx
+                        .send(("AI / MCP tool".into(), description, reply_tx))
+                        .is_err()
+                    {
+                        return Err("approval UI is closed".into());
+                    }
+                    match reply_rx.recv_timeout(std::time::Duration::from_secs(120)) {
+                        Ok(true) => {}
+                        Ok(false) => return Err("tool call denied by user".into()),
+                        Err(_) => return Err("tool approval timed out".into()),
+                    }
+                }
                 let result = clients[*client_idx].1.call_tool(orig, args)?;
                 Ok(serde_json::Value::String(mcp::render_tool_result(&result)))
             };
@@ -3058,6 +3452,7 @@ impl GuiApp {
         self.tools.ai_answer = Some(String::new());
         self.tools.ai_delta_rx = Some(delta_rx);
         self.tools.ai_rx = Some(rx);
+        self.tools.tool_approval_rx = Some(approval_rx);
         self.tools.ai_prompt.clear();
     }
 
@@ -3105,16 +3500,54 @@ impl GuiApp {
                 return;
             }
         };
-        self.tools.mcp_loading = true;
+        let server_name = if server.name.trim().is_empty() {
+            server.command.clone()
+        } else {
+            server.name.clone()
+        };
+        let mut rendered = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+        if rendered.chars().count() > 500 {
+            rendered = rendered.chars().take(500).collect::<String>() + "…";
+        }
+        let description = format!(
+            "Call MCP tool `{}` on server `{server_name}`\nArguments: {rendered}",
+            tool.name
+        );
         self.tools.mcp_error = None;
-        self.tools.mcp_rx = Some(self.spawn_blocking_tool(move || {
-            let mut client = mcp::McpClient::connect(&server)?;
-            let result = client.call_tool(&tool.name, args)?;
-            Ok(McpActionResult::Output(mcp::render_tool_result(&result)))
-        }));
+        let id = self.push_approval("MCP tool", description, None);
+        if id != usize::MAX {
+            self.tools.pending_tool_actions.insert(
+                id,
+                PendingToolAction::McpCall {
+                    server,
+                    tool: tool.name.clone(),
+                    args,
+                },
+            );
+            self.tools.mcp_output = "Waiting for approval in Approval Center…".into();
+        }
     }
 
     fn poll_tools(&mut self) {
+        if let Some(rx) = self.tools.tool_approval_rx.take() {
+            loop {
+                match rx.try_recv() {
+                    Ok((source, description, reply)) => {
+                        let id = self.push_approval(&source, description, None);
+                        if id != usize::MAX {
+                            self.tools
+                                .pending_tool_actions
+                                .insert(id, PendingToolAction::AiTool(reply));
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.tools.tool_approval_rx = Some(rx);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
         if let Some(rx) = self.tools.files_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(FileResult::List(entries))) => {
@@ -3569,11 +4002,14 @@ impl GuiApp {
                 UiAction::OpenFiles => self.open_files_dialog(),
                 UiAction::OpenTunnels => self.open_tunnels_dialog(),
                 UiAction::OpenMonitor => self.open_monitor_dialog(),
+                UiAction::OpenKnownHosts => self.open_known_hosts_dialog(),
                 UiAction::OpenAgents => self.open_agents_dialog(),
                 UiAction::OpenApprovals => self.tools.approvals_open = true,
                 UiAction::OpenAi => self.open_ai_dialog(),
                 UiAction::OpenMcp => self.open_mcp_dialog(),
                 UiAction::OpenEc2 => self.open_ec2_dialog(),
+                UiAction::ReconnectSession(id) => self.reconnect_session(id),
+                UiAction::LayoutPreset(preset) => self.apply_layout_preset(preset),
                 UiAction::FontBigger => self.change_active_font(1.0),
                 UiAction::FontSmaller => self.change_active_font(-1.0),
                 UiAction::RunTemplate(idx) => {
@@ -4094,11 +4530,12 @@ impl GuiApp {
         let query = self.filter.trim().to_lowercase();
         let sidebar_open = self.sidebar_open;
         let active_count = self.sessions.iter().filter(|s| !s.closed).count();
-        egui::SidePanel::left("session_sidebar")
+        let sidebar_width = self.sidebar_width;
+        let sidebar_resp = egui::SidePanel::left("session_sidebar")
             .resizable(true)
-            .default_width(252.0)
+            .default_width(sidebar_width)
             .min_width(200.0)
-            .max_width(380.0)
+            .max_width(460.0)
             .frame(
                 egui::Frame::none()
                     .fill(panel_bg())
@@ -4317,8 +4754,23 @@ impl GuiApp {
                             .size(10.5)
                             .color(text_faint()),
                     );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("deckterm v{}", env!("CARGO_PKG_VERSION")))
+                            .size(10.0)
+                            .color(text_faint()),
+                    );
                 });
             });
+        if let Some(resp) = sidebar_resp {
+            let new_w = resp.response.rect.width().clamp(200.0, 460.0);
+            if (new_w - self.sidebar_width).abs() > 1.0
+                && ctx.input(|i| i.pointer.primary_released())
+            {
+                self.sidebar_width = new_w;
+                self.persist_quiet();
+            }
+        }
     }
 
     fn show_tabs(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
@@ -4388,12 +4840,25 @@ impl GuiApp {
                         {
                             actions.push(UiAction::OpenPalette);
                         }
+                        ui.menu_button("Layouts ▾", |ui| {
+                            for preset in LayoutPreset::ALL {
+                                let count = preset.panes();
+                                if ui
+                                    .button(format!("{}  ({} pane{})", preset.label(), count, if count == 1 { "" } else { "s" }))
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::LayoutPreset(preset));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         ui.menu_button("Tools ▾", |ui| {
-                            let items: [(&str, UiAction); 10] = [
+                            let items: [(&str, UiAction); 11] = [
                                 ("Settings…", UiAction::OpenSettings),
                                 ("Remote files (SFTP)…", UiAction::OpenFiles),
                                 ("Port forwarding…", UiAction::OpenTunnels),
                                 ("Monitoring…", UiAction::OpenMonitor),
+                                ("Known hosts…", UiAction::OpenKnownHosts),
                                 ("Agents (Claude/Codex)…", UiAction::OpenAgents),
                                 ("Approval Center…", UiAction::OpenApprovals),
                                 ("AI assistant…", UiAction::OpenAi),
@@ -4867,13 +5332,13 @@ impl GuiApp {
                 badge_color,
             );
 
-            // Per-pane toolbar (split / zoom / close).
+            // Per-pane toolbar (reconnect / split / zoom / close).
             let btn_w = 22.0;
             let btn_h = 20.0;
             let gap = 4.0;
             let mut bx = header.right() - 8.0 - btn_w;
             let by = header.center().y - btn_h * 0.5;
-            let defs: [(&str, &str, UiAction); 4] = [
+            let mut defs: Vec<(&str, &str, UiAction)> = vec![
                 ("×", "Close session (Ctrl+Shift+W)", UiAction::CloseTab(id)),
                 ("Z", "Toggle pane zoom (Alt+Enter)", UiAction::ZoomPane(id)),
                 (
@@ -4887,6 +5352,12 @@ impl GuiApp {
                     UiAction::SplitPane(id, SplitDir::Vertical),
                 ),
             ];
+            if detail.starts_with("SSH") {
+                defs.insert(
+                    0,
+                    ("⟳", "Reconnect SSH session", UiAction::ReconnectSession(id)),
+                );
+            }
             let mut buttons_left = header.right() - 8.0;
             for (label, tip, act) in defs {
                 let r = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(btn_w, btn_h));
@@ -6179,6 +6650,7 @@ impl GuiApp {
         self.show_files_dialog(ctx);
         self.show_tunnels_dialog(ctx);
         self.show_monitor_dialog(ctx);
+        self.show_known_hosts_dialog(ctx);
         self.show_ec2_dialog(ctx);
         self.show_sso_dialog(ctx);
         self.show_agents_dialog(ctx);
@@ -6226,6 +6698,21 @@ impl GuiApp {
                             .size(11.0)
                             .color(text_dim()),
                         );
+                        ui.horizontal(|ui| {
+                            ui.label("Scrollback lines per pane");
+                            let mut lines = draft.scrollback_lines as u32;
+                            if ui
+                                .add(egui::DragValue::new(&mut lines).range(1_000..=100_000))
+                                .changed()
+                            {
+                                draft.scrollback_lines = lines as usize;
+                            }
+                            ui.label(
+                                RichText::new("applies to new sessions")
+                                    .size(10.5)
+                                    .color(text_faint()),
+                            );
+                        });
                         ui.separator();
                         ui.label(
                             RichText::new("Monitoring thresholds")
@@ -6359,11 +6846,29 @@ impl GuiApp {
                                 };
                             }
                         });
+                        ui.checkbox(
+                            &mut draft.ai.auto_approve_tools,
+                            "Allow AI assistant to call MCP tools without approval",
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Off by default: every AI tool call waits in Approval Center; manual MCP calls also ask first.",
+                            )
+                            .size(10.5)
+                            .color(text_faint()),
+                        );
                         ui.separator();
                         ui.label(
                             RichText::new("MCP servers (stdio / HTTP / SSE)")
                                 .strong()
                                 .color(accent_color()),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Warning: stdio MCP servers execute the configured command on this machine. Only add servers you trust.",
+                            )
+                            .size(10.5)
+                            .color(orange_color()),
                         );
                         let mut remove_mcp = None;
                         for (i, s) in draft.mcp_servers.iter_mut().enumerate() {
@@ -6520,6 +7025,7 @@ impl GuiApp {
         }
         if save && validate_error.is_none() {
             draft.font_size = AppSettings::clamped_font_size(draft.font_size);
+            draft.scrollback_lines = AppSettings::clamped_scrollback(draft.scrollback_lines);
             self.settings = draft;
             for s in &mut self.sessions {
                 s.font_size = self.settings.font_size;
@@ -7414,6 +7920,91 @@ impl GuiApp {
         }
     }
 
+    fn show_known_hosts_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.known_hosts_open {
+            return;
+        }
+        let mut open = true;
+        let mut remove_line: Option<usize> = None;
+        let mut refresh = false;
+        let entries = self.tools.known_hosts.clone();
+        let path = self.tools.known_hosts_path.clone();
+        let error = self.tools.known_hosts_error.clone();
+        egui::Window::new("Known hosts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(660.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Pinned host keys · {path}"))
+                        .size(11.0)
+                        .color(text_dim()),
+                );
+                ui.label(
+                    RichText::new(
+                        "TOFU keys are recorded on first connect and refused if they change. Remove an entry to re-trust on the next connection.",
+                    )
+                    .size(10.5)
+                    .color(text_faint()),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh").clicked() {
+                        refresh = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{} host key(s)", entries.len()))
+                            .size(10.5)
+                            .color(text_dim()),
+                    );
+                });
+                if let Some(e) = &error {
+                    ui.colored_label(red_color(), e);
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.label(RichText::new("No pinned hosts yet.").color(text_dim()));
+                        }
+                        for entry in &entries {
+                            ui.horizontal(|ui| {
+                                if let Some(marker) = &entry.marker {
+                                    ui.label(RichText::new(marker).size(10.0).color(orange_color()));
+                                }
+                                ui.label(RichText::new(&entry.hosts).monospace().strong());
+                                ui.label(
+                                    RichText::new(format!("{} · {}", entry.key_type, entry.fingerprint))
+                                        .size(10.5)
+                                        .color(text_dim()),
+                                );
+                                if ui
+                                    .small_button("Remove")
+                                    .on_hover_text("Delete this known_hosts entry")
+                                    .clicked()
+                                {
+                                    remove_line = Some(entry.line);
+                                }
+                            });
+                        }
+                    });
+            });
+        if refresh {
+            self.open_known_hosts_dialog();
+        }
+        if let Some(line) = remove_line {
+            match ssh::remove_known_host_line(line) {
+                Ok(()) => self.open_known_hosts_dialog(),
+                Err(e) => self.tools.known_hosts_error = Some(e),
+            }
+        }
+        if !open {
+            self.tools.known_hosts_open = false;
+        }
+    }
+
     fn show_ec2_dialog(&mut self, ctx: &egui::Context) {
         if !self.tools.ec2_open {
             return;
@@ -8271,11 +8862,14 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         configure_style(ctx, self.settings.theme);
-        self.drain_messages();
+        let had_messages = self.drain_messages();
         self.poll_tools();
-        // Keep output responsive while any session is live.
-        if self.sessions.iter().any(|s| !s.closed) {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        // Repaint immediately when a session produced output; otherwise poll
+        // at 20 fps instead of burning CPU at 60 fps on an idle terminal.
+        if had_messages {
+            ctx.request_repaint();
+        } else if self.sessions.iter().any(|s| !s.closed) {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         // Keep timers (push-to-talk release, dictation, speech) responsive even
         // when no session is live.
@@ -8317,6 +8911,7 @@ impl eframe::App for GuiApp {
         self.show_confirm_tmux_kill(ctx);
         self.show_shortcuts(ctx);
         self.show_tool_dialogs(ctx);
+        self.enable_terminal_ime(ctx);
     }
 
     /// Save the running state (open tabs, layout, focus, panels) when the app
@@ -10011,6 +10606,107 @@ mod tests {
         }
         for ext in ["toml", "approvals.json", "ai.json"] {
             let _ = std::fs::remove_file(cfg.with_extension(ext));
+        }
+    }
+
+    #[test]
+    fn layout_presets_have_expected_panes_and_order() {
+        let ids: Vec<usize> = (10..20).collect();
+        for preset in LayoutPreset::ALL {
+            let layout = preset.build(&ids[..preset.panes()]);
+            assert_eq!(layout.ids(), ids[..preset.panes()], "{}", preset.label());
+        }
+    }
+
+    #[test]
+    fn vietnamese_ime_commit_reaches_terminal_and_history() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-gui-test-{}-ime.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            vec![local_spec(1, "ps")],
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        // Let the initial pending UI state settle, then feed an IME commit
+        // (as delivered by egui-winit on Windows for Telex/VNI input) followed
+        // by Enter. The composed text must be tracked as the typed command.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.handle_input(ctx));
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("xin chào".into())),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_input(ctx));
+        assert!(
+            app.history
+                .entries()
+                .iter()
+                .any(|e| e.command == "xin chào"),
+            "IME composed command should be recorded: {:?}",
+            app.history.entries()
+        );
+        for ext in ["toml", "history.toml"] {
+            let _ = std::fs::remove_file(config::state_path(&cfg, ext));
+        }
+    }
+
+    #[test]
+    fn ai_tool_approval_decision_reaches_worker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-toolapproval.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            vec![local_spec(1, "ps")],
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let id = app.push_approval(
+            "AI / MCP tool",
+            "AI wants to call MCP tool `echo`".into(),
+            None,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.tools
+            .pending_tool_actions
+            .insert(id, PendingToolAction::AiTool(tx));
+        app.resolve_approval(id, true);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+        assert!(app.tools.approvals.is_empty());
+        assert_eq!(app.tools.approvals_history.last().unwrap().approved, true);
+        for ext in ["toml", "approvals.json", "history.toml"] {
+            let _ = std::fs::remove_file(config::state_path(&cfg, ext));
         }
     }
 }

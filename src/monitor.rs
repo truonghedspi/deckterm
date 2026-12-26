@@ -214,14 +214,15 @@ pub fn save_histories(
     histories: &HashMap<String, Vec<Metrics>>,
 ) -> Result<(), String> {
     let text = serde_json::to_string_pretty(histories).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| format!("saving monitor history: {e}"))
+    crate::fsutil::write_atomic_backup(path, text.as_bytes())
+        .map_err(|e| format!("saving monitor history: {e}"))
 }
 
 pub fn load_histories(path: &Path) -> HashMap<String, Vec<Metrics>> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    crate::fsutil::read_with_backup(path, |t| {
+        serde_json::from_str::<HashMap<String, Vec<Metrics>>>(t).map_err(|e| e.to_string())
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

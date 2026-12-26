@@ -211,6 +211,33 @@ combining marks render correctly.
   `http`/`sse` servers (e.g. Authorization bearer), persisted monitor history
   (`<config>.monitor.json`) and Windows toast notifications for new approvals
   and threshold alerts.
+- **Reliability**: atomic config/state writes (`temp + rename`), automatic
+  `.bak` recovery when `config.toml` is corrupt, schema version/migration,
+  single log file (`<config>.log`) for session/persistence errors, and
+  portable mode keeping every state file beside `deckterm.exe`.
+- **SSH resilience**: 30 s keepalive, automatic reconnect with backoff for
+  tmux-command sessions, `Disconnected` status, and a ⟳ Reconnect button on
+  every SSH pane header. Tools → **Known hosts** lists pinned keys and lets
+  you remove an entry.
+- **Security & approvals**: AI assistant MCP tool calls and manual MCP tool
+  calls now wait in Approval Center by default (opt-in auto-approve in
+  Settings); MCP server commands show a warning; host-key fingerprints are
+  shown as SHA256 in Known hosts.
+- **Vietnamese / Unicode input**: Windows/macOS IME commits (Telex, VNI,
+  Unikey, CJK) are forwarded to the PTY and terminal IME is enabled while no
+  dialog is focused.
+- **Layout presets**: **Layouts ▾** menu offers single pane, 2 columns, 2 rows,
+  main + right sidebar (70/30), IDE main + bottom terminal (65/35), 3-pane
+  main-left/two-stacked-right, 3 equal columns and a 2×2 grid; missing panes
+  open new local shells.
+- **Window polish**: GUI launched by double-click hides its own console
+  window; sidebar is drag-resizable and its width persists; scrollback lines
+  configurable (1k–100k, new sessions); idle terminals repaint at 20 fps;
+  release builds use thin LTO + strip for a smaller portable zip.
+- **CI/CD**: GitHub Actions runs `cargo fmt --check`, Clippy, tests and release
+  build on Windows; pushing a `v*` tag automatically packages the portable zip
+  + SHA256 checksum and publishes a GitHub Release
+  (`scripts/package-portable.ps1`).
 
 ## Build
 
@@ -224,12 +251,13 @@ highlighting uses `syntect`'s pure-Rust `fancy-regex` backend.
 
 ### Portable build
 
-The GitHub release ships `deckterm-v0.1.0-windows-x64-portable.zip`: extract it
-anywhere and run `deckterm.exe`. Because `portable.txt` / `deckterm.toml` sit
-next to the executable, deckterm keeps its configuration and session state
-(`deckterm.toml`, `deckterm.history.toml`, `deckterm.ai.json`,
-`deckterm.approvals.json`, `deckterm.monitor.json`) in that folder instead of
-`%APPDATA%`. `DECKTERM_CONFIG` or `--config PATH` still override the location.
+Each GitHub release ships `deckterm-v<version>-windows-x64-portable.zip` plus a
+SHA256 checksum: extract it anywhere and run `deckterm.exe`. Because
+`portable.txt` / `deckterm.toml` sit next to the executable, deckterm keeps its
+configuration and state (`deckterm.toml`, `deckterm.history.toml`,
+`deckterm.ai.json`, `deckterm.approvals.json`, `deckterm.monitor.json`,
+`deckterm.log`) in that folder instead of `%APPDATA%`. `DECKTERM_CONFIG` or
+`--config PATH` still override the location.
 
 ## Configure
 

@@ -418,6 +418,8 @@ async fn connect_client_depth(
 ) -> Result<TunnelHandle> {
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
+        keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        keepalive_max: 3,
         ..Default::default()
     });
     let handler = TunnelClient {
@@ -499,7 +501,7 @@ async fn proxy_jump_stream(
 
 /// known_hosts location. `DECKTERM_KNOWN_HOSTS` overrides it (used by tests
 /// and to keep deckterm's pins separate from OpenSSH's when desired).
-fn known_hosts_path() -> PathBuf {
+pub fn known_hosts_path() -> PathBuf {
     if let Ok(p) = std::env::var("DECKTERM_KNOWN_HOSTS") {
         if !p.is_empty() {
             return PathBuf::from(p);
@@ -511,9 +513,121 @@ fn known_hosts_path() -> PathBuf {
         .join("known_hosts")
 }
 
+/// One known_hosts entry listed in the UI (line number is 0-based).
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    pub line: usize,
+    pub marker: Option<String>,
+    pub hosts: String,
+    pub key_type: String,
+    pub fingerprint: String,
+}
+
+/// Parse known_hosts into entries, computing SHA256 fingerprints when the key
+/// blob is a valid OpenSSH public key.
+pub fn parse_known_hosts(text: &str) -> Vec<KnownHostEntry> {
+    let mut out = Vec::new();
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let first = parts.next().unwrap_or("");
+        let (marker, hosts) = if first.starts_with('@') {
+            (
+                Some(first.to_string()),
+                parts.next().unwrap_or("").to_string(),
+            )
+        } else {
+            (None, first.to_string())
+        };
+        let key_type = parts.next().unwrap_or("").to_string();
+        let key_b64 = parts.next().unwrap_or("");
+        if hosts.is_empty() || key_type.is_empty() || key_b64.is_empty() {
+            continue;
+        }
+        let openssh = format!("{key_type} {key_b64}");
+        let fingerprint = russh::keys::PublicKey::from_openssh(&openssh)
+            .map(|k| k.fingerprint(russh::keys::HashAlg::Sha256).to_string())
+            .unwrap_or_else(|_| {
+                let short: String = key_b64.chars().take(12).collect();
+                format!("{short}…")
+            });
+        out.push(KnownHostEntry {
+            line: line_no,
+            marker,
+            hosts,
+            key_type,
+            fingerprint,
+        });
+    }
+    out
+}
+
+/// List entries from the active known_hosts file.
+pub fn read_known_hosts() -> Result<Vec<KnownHostEntry>, String> {
+    let path = known_hosts_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(parse_known_hosts(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
+    }
+}
+
+/// Remove one entry (by 0-based line number) from the known_hosts file,
+/// keeping comments and other entries intact.
+pub fn remove_known_host_line(line_no: usize) -> Result<(), String> {
+    let path = known_hosts_path();
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let kept: Vec<&str> = text
+        .lines()
+        .enumerate()
+        .filter(|(i, _)| *i != line_no)
+        .map(|(_, l)| l)
+        .collect();
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    crate::fsutil::write_atomic(&path, out.as_bytes())
+        .map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+fn auto_reconnect_enabled(profile: &Profile) -> bool {
+    if let Ok(v) = std::env::var("DECKTERM_AUTO_RECONNECT") {
+        if v == "0" {
+            return false;
+        }
+        if v == "1" {
+            return true;
+        }
+    }
+    profile
+        .command
+        .as_deref()
+        .is_some_and(|c| c.contains("tmux"))
+}
+
+fn retryable_ssh_error(e: &anyhow::Error) -> bool {
+    let text = format!("{e:#}").to_lowercase();
+    if text.contains("host key changed")
+        || text.contains("refused")
+        || text.contains("no authentication")
+        || text.contains("auth")
+        || text.contains("unknown profile")
+    {
+        return false;
+    }
+    true
+}
+
 /// Run one session to completion. Owns the SSH connection; ends when the
 /// remote channel closes, the UI drops its input/resize senders, or an error
-/// occurs.
+/// occurs. Sessions running a tmux command auto-reconnect with backoff while
+/// the tab is still open; other sessions show `disconnected` and can be
+/// reconnected from the pane toolbar.
 pub async fn run(
     profile: Profile,
     id: usize,
@@ -521,24 +635,62 @@ pub async fn run(
     mut in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut resize_rx: mpsc::UnboundedReceiver<(u32, u32)>,
 ) {
-    let result = run_inner(profile, id, &out_tx, &mut in_rx, &mut resize_rx).await;
-    match &result {
-        Ok(()) => {
-            let _ = out_tx.send((id, SessionMsg::Status("closed".into())));
+    let auto = auto_reconnect_enabled(&profile);
+    let mut attempt = 0u32;
+    loop {
+        let result = run_inner(profile.clone(), id, &out_tx, &mut in_rx, &mut resize_rx).await;
+        if in_rx.is_closed() {
+            break;
         }
-        Err(e) => {
-            // check_server_key already reported host-key rejections in detail;
-            // don't overwrite that with the generic "unknown key" error.
-            let key_rejection = e.chain().any(|c| {
-                matches!(
-                    c.downcast_ref::<russh::Error>(),
-                    Some(russh::Error::UnknownKey)
-                )
-            });
-            if !key_rejection {
-                let _ = out_tx.send((id, SessionMsg::Status(format!("error: {e}"))));
+        let retry = auto
+            && match &result {
+                Ok(()) => true,
+                Err(e) => retryable_ssh_error(e),
+            };
+        match &result {
+            Ok(()) => {
+                if !retry {
+                    let _ = out_tx.send((id, SessionMsg::Status("disconnected".into())));
+                }
+            }
+            Err(e) => {
+                // check_server_key already reported host-key rejections in detail;
+                // don't overwrite that with the generic "unknown key" error.
+                let key_rejection = e.chain().any(|c| {
+                    matches!(
+                        c.downcast_ref::<russh::Error>(),
+                        Some(russh::Error::UnknownKey)
+                    )
+                });
+                if !key_rejection {
+                    let _ = out_tx.send((id, SessionMsg::Status(format!("error: {e}"))));
+                }
             }
         }
+        if !retry {
+            break;
+        }
+        attempt = attempt.saturating_add(1);
+        let delay = std::cmp::min(30, 1u64 << std::cmp::min(attempt, 5));
+        let _ = out_tx.send((
+            id,
+            SessionMsg::Status(format!(
+                "disconnected — reconnecting in {delay}s (attempt {attempt})"
+            )),
+        ));
+        let mut waited = 0u64;
+        while waited < delay * 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            waited += 1;
+            if in_rx.is_closed() {
+                let _ = out_tx.send((id, SessionMsg::Closed));
+                return;
+            }
+        }
+        // Drop keystrokes typed while disconnected rather than sending them to
+        // a fresh shell after reconnect.
+        while in_rx.try_recv().is_ok() {}
+        let _ = out_tx.send((id, SessionMsg::Status("reconnecting".into())));
     }
     let _ = out_tx.send((id, SessionMsg::Closed));
 }
@@ -552,6 +704,8 @@ async fn run_inner(
 ) -> Result<()> {
     let config = Arc::new(client::Config {
         inactivity_timeout: None, // keep long-lived sessions alive
+        keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        keepalive_max: 3,
         ..Default::default()
     });
 
@@ -689,6 +843,25 @@ mod tests {
         assert_eq!(x11_endpoint(""), None);
         assert_eq!(x11_endpoint("not-a-display"), None);
         assert_eq!(x11_endpoint(":70000"), None);
+    }
+
+    #[test]
+    fn known_hosts_entries_parse_and_expose_fingerprints() {
+        let text = "\
+# comment
+example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZha2U=
+@cert-authority *.example.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ==
+";
+        let entries = parse_known_hosts(text);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].line, 1);
+        assert_eq!(entries[0].hosts, "example.com");
+        assert_eq!(entries[0].key_type, "ssh-ed25519");
+        assert!(entries[0].marker.is_none());
+        assert!(!entries[0].fingerprint.is_empty());
+        assert_eq!(entries[1].line, 2);
+        assert_eq!(entries[1].marker.as_deref(), Some("@cert-authority"));
+        assert_eq!(entries[1].hosts, "*.example.com");
     }
 
     #[test]

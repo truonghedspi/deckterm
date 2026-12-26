@@ -220,7 +220,8 @@ pub fn store_token(
         "expiresAt": expires_at,
     });
     let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("writing SSO cache: {e}"))?;
+    crate::fsutil::write_atomic(&path, text.as_bytes())
+        .map_err(|e| format!("writing SSO cache: {e}"))?;
     Ok(path)
 }
 

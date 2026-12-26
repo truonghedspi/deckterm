@@ -54,8 +54,44 @@ struct Cli {
     port: u16,
 }
 
+/// Hide the console window when a GUI-mode deckterm is double-clicked (when
+/// its console belongs only to this process). Launched from an existing
+/// terminal the parent shell is also attached, so the console is left alone.
+#[cfg(windows)]
+fn hide_own_console_for_gui() {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pids = [0u32; 4];
+        let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+        if count <= 1 {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_own_console_for_gui() {}
+
+fn launched_for_console(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--tui" | "--daemon" | "--attach" | "--list" | "--help" | "-h" | "--version" | "-V"
+        )
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if !launched_for_console(&raw_args) {
+        hide_own_console_for_gui();
+    }
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(config::Config::default_path);
     let config = config::Config::load(&cfg_path)?;

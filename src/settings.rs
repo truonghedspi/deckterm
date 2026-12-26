@@ -43,6 +43,10 @@ pub struct AiConfig {
     /// Optional literal API key (prefer the env var; saved encrypted like passwords).
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Allow the AI assistant to call MCP tools without Approval Center
+    /// confirmation. Defaults to false; every tool call asks first otherwise.
+    #[serde(default)]
+    pub auto_approve_tools: bool,
 }
 
 fn default_ai_endpoint() -> String {
@@ -62,6 +66,7 @@ impl Default for AiConfig {
             model: default_ai_model(),
             api_key_env: default_ai_key_env(),
             api_key: None,
+            auto_approve_tools: false,
         }
     }
 }
@@ -103,6 +108,9 @@ fn default_disk_alert() -> f64 {
 fn default_font_size() -> f32 {
     15.0
 }
+fn default_scrollback_lines() -> usize {
+    10_000
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -110,6 +118,9 @@ pub struct AppSettings {
     pub theme: AppTheme,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    /// Maximum scrollback lines kept per terminal pane.
+    #[serde(default = "default_scrollback_lines")]
+    pub scrollback_lines: usize,
     #[serde(default = "default_monitor_interval")]
     pub monitor_interval_secs: u64,
     #[serde(default = "default_cpu_alert")]
@@ -133,6 +144,7 @@ impl Default for AppSettings {
         Self {
             theme: AppTheme::Dark,
             font_size: default_font_size(),
+            scrollback_lines: default_scrollback_lines(),
             monitor_interval_secs: default_monitor_interval(),
             cpu_alert_percent: default_cpu_alert(),
             mem_alert_percent: default_mem_alert(),
@@ -148,6 +160,10 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn clamped_font_size(size: f32) -> f32 {
         size.clamp(9.0, 28.0)
+    }
+
+    pub fn clamped_scrollback(lines: usize) -> usize {
+        lines.clamp(1_000, 100_000)
     }
 
     /// Validate a profile environment variable name (POSIX-ish).
@@ -172,6 +188,9 @@ mod tests {
         assert_eq!(s.font_size, 15.0);
         assert_eq!(AppSettings::clamped_font_size(3.0), 9.0);
         assert_eq!(AppSettings::clamped_font_size(99.0), 28.0);
+        assert_eq!(AppSettings::clamped_scrollback(10), 1_000);
+        assert_eq!(AppSettings::clamped_scrollback(999_999), 100_000);
+        assert!(!s.ai.auto_approve_tools);
         assert!(AppSettings::valid_env_name("PATH"));
         assert!(AppSettings::valid_env_name("_MY_VAR2"));
         assert!(!AppSettings::valid_env_name(""));
