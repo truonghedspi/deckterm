@@ -1,0 +1,207 @@
+# deckterm — architecture
+
+## Goal
+
+A Windows-native terminal that opens SSH sessions to EC2 servers and runs
+Claude Code / Codex with their full interactive TUI intact, while managing
+several sessions as tabs with local scrollback.
+
+## Crate choices (and why)
+
+| Crate | Role | Rationale |
+|---|---|---|
+| `vt100` 0.18 | VT emulation | Parser is `vte` (what alacritty uses): full UTF-8. Folds combining marks into one cell, so Vietnamese works. Simple, no event-loop coupling. |
+| `russh` 0.66 | SSH | Pure-Rust, async (tokio), no C deps. `ring` crypto backend avoids the `aws-lc-sys` NASM requirement on Windows MSVC. |
+| `ratatui` 0.30 + `crossterm` 0.29 | UI + input | Immediate-mode TUI; crossterm handles raw mode, resize, paste, mouse. |
+| `tokio` | runtime | One task per SSH session; channels between UI and sessions. |
+
+## Data flow
+
+```text
+Windows console (conhost / Windows Terminal)
+        │  crossterm events (keys, resize, paste, mouse)
+        ▼
+┌─────────────────────────── app (tokio task, owns UI) ───────────────────────┐
+│  vt100::Parser per session  ◄── output bytes ──  mpsc  ── ssh task(s)        │
+│  ratatui draw loop         ─── input bytes ────► mpsc  ──► SSH channel       │
+│  scrollback + tab state    ─── resize ─────────► mpsc  ──► window-change     │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **One tokio task per SSH session** owns the `russh` connection and pumps
+  bytes: `channel.wait()` → UI, UI input → `channel.data_bytes()`.
+- The UI owns the `vt100::Parser` (single-threaded) and renders
+  `screen.cell()` into a ratatui buffer; the terminal's own cursor handles
+  blink.
+- Scrollback is a *view offset* (`Screen::set_scrollback`); new output anchors
+  the view when scrolled up.
+
+## Key encoding
+
+`key.rs` translates crossterm `KeyEvent` → xterm byte sequences, honouring
+`application_cursor` mode (arrow/Home/End variants), Ctrl-masking
+(`c & 0x1f`), Alt ESC-prefix, and CSI function-key sequences with modifiers.
+Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
+
+## Features beyond the original scope
+
+- Host-key pinning: trust-on-first-use records the key in `~/.ssh/known_hosts`
+  (OpenSSH format); a changed key refuses the connection and surfaces a
+  "possible MITM" status instead of silently re-trusting. `DECKTERM_KNOWN_HOSTS`
+  overrides the file path (tests, or keeping deckterm's pins separate).
+- VT query responder (`term.rs`): answers `ESC[6n` cursor-position, `ESC[5n`
+  status, and device-attribute queries. This is what makes ConPTY and vim/tmux
+  work — ConPTY blocks until its startup `ESC[6n` is answered (the original
+  "can't type anything" bug).
+- Scrollback search (leader `/`): walks the full scrollback+screen via
+  `Screen::set_scrollback` windows, case-insensitive, next/prev navigation.
+- File viewer (leader `o`): `syntect` (fancy-regex backend, no C) highlights
+  code/Markdown/bash by extension/filename/shebang into ratatui spans.
+- Mouse reporting forwarded (SGR `ESC[<b;x;yM/m`) when the remote app enables
+  it; otherwise the wheel drives local scrollback.
+- Tiling split panes (`layout.rs`): a binary tree over session ids. Leader `s`
+  splits side-by-side, `v` stacked, `z` zooms a pane, `Tab` cycles focus;
+  `n`/`p`/`1-9` swap/replace the focused pane so a session is never shown twice.
+- Mux daemon (`mux.rs`): `--daemon` owns the session tasks over a
+  newline-delimited JSON protocol on `127.0.0.1`; `--attach` proxies each
+  session (`proxy_run`) into the same UI. Closing the UI detaches; closing a
+  tab sends `Close` (a dedicated `close_tx` distinguishes the two).
+- Configurable local shell (`pty.rs`): `shell` on a `local` profile or
+  `--shell` runs PowerShell/pwsh/WSL/Git Bash instead of cmd.exe. The value is
+  a command line — first word is the program (shorthands `pwsh`/`powershell`/
+  `cmd` map to their `.exe`), the rest are arguments.
+- Native GUI frontend (`gui.rs`, eframe/egui 0.29) is the default entry point:
+  a real window with a collapsible saved-sessions sidebar beside the terminal,
+  styled after the TermFlow workspace spec — `#0D1117` app / `#131A24`
+  sidebar / `#101722` terminal / `#3978DF` accent, Inter + JetBrains Mono
+  (bundled under `assets/fonts/`, SIL OFL), 8px radii, status never color-only
+  (lifecycle badge text Running/Starting/Exited/Error). Layout: workspace
+  header ("Local machine · N active" + session chips + Search Ctrl K), pane
+  header ("01 · name" + badge + shell), terminal, status bar (Local · shell ·
+  Windows, Sessions: N · Ready, UTF-8 · cols×rows). Ctrl+K opens a fuzzy
+  command palette (new session, toggle sidebar, switch/close sessions,
+  open/edit saved sessions); Ctrl+B toggles the sidebar; Ctrl+Shift+N/T new
+  local session; Ctrl+Shift+W close session; Ctrl+Tab / Ctrl+1..9 switch.
+  The session backend (pty/ssh/mux + vt100 + `term::QueryResponder`) is
+  shared with the TUI; the vt100 grid is painted per-cell on an egui painter
+  (256/truecolor, bold/dim/underline/inverse, cursor, scrollback via wheel,
+  resize forwarded to the PTY). `--tui` (and `--attach`) keep the
+  in-terminal ratatui frontend (`app.rs`).
+- Split panes & workspace persistence (`src/workspace.rs` + `gui.rs`):
+  `PaneLayout` is a resizable binary split tree over session ids
+  (`SplitDir::Vertical` = side-by-side, `Horizontal` = stacked, ratio clamped
+  0.15..0.85); `compute()` turns it into leaf rects + 5px divider rects, which
+  are draggable to adjust ratios. The focused pane can be zoomed (Alt+Enter)
+  and each pane draws its own header toolbar (V/H/Z/×), lifecycle badge and
+  vt100 grid with independent scrollback/resize. Sessions (tabs) and panes are
+  separate: focusing a background tab shows it in the focused pane via
+  `replace_leaf`, while the previous session stays alive as a background tab.
+  The tree is serialized as `SavedLayout` (leaf session names + dir/ratio) in
+  `config.toml` (`[layout]`) on every layout/focus change, restored at startup
+  when no CLI profiles are given, and re-applied with `Ctrl+Shift+R`; sessions
+  referenced by name are reused or re-created (profiles, or local shells named
+  `local*`).
+- Command History (`src/history.rs` + `gui.rs`): `CommandHistory` stores
+  newest-first `HistoryEntry { command, session, at, favorite }` (max 500,
+  favorites survive trimming and Clear, duplicates move to top preserving
+  favorite state), fuzzy search, TOML persistence next to config
+  (`<config>.history.toml`). `LineTracker` captures lines typed into the
+  focused terminal from raw key events; Tab/arrows/Ctrl shortcuts/paste mark
+  the line untrusted so shell-completed/recalled lines are skipped. Voice and
+  history re-runs also record through `send_to_active`. The Command Center
+  overlay (Ctrl+Shift+H) lists matching rows with favorite/delete buttons and
+  re-runs via `submit_voice_text` (destructive confirmation preserved).
+- Workspaces (`config.rs` + `gui.rs` + `workspace::layout_from_ids`): a
+  `Workspace { name, sessions: Vec<profile name> }` persisted as
+  `[[workspaces]]`; opening one reuses/creates the sessions and builds a
+  balanced split tree (root side-by-side, alternating orientation per depth).
+  Sidebar workspace rows have open/Edit/×; the editor dialog edits name and
+  per-profile checkboxes.
+- Remote tmux manager (`src/tmux.rs` + `ssh::exec`): `ssh::exec` opens an SSH
+  session, authenticates with the same key/password + host-key TOFU pinning
+  as terminal sessions, execs a command, collects stdout/stderr and
+  `ExitStatus` (kept until channel close), then disconnects. `tmux` builds
+  validated commands (`list-sessions -F …`, `new-session -d -s`, `attach` =
+  `tmux new-session -A -s`, `kill-session -t`), parses tab-separated lists
+  (ignoring malformed lines), and `attach_profile` clones an SSH profile with
+  `command = "tmux new-session -A -s name"` so attach reuses the normal SSH
+  session path. GUI dialog runs async operations on the tokio runtime and
+  polls a channel; Kill asks confirmation. E2E: `tests/tmux_e2e.rs` drives the
+  whole flow over a real russh server stand-in (incl. host-key change
+  refusal and wrong password), `tests/tmux_e2e_docker.rs` + `docker/ec2-sim/`
+  + `scripts/e2e-docker.sh` do it against real OpenSSH+tmux in Docker.
+- Terminal selection & clipboard (`gui.rs`): each pane records its last drawn
+  text rect/cell metrics in `pane_geoms`; `handle_terminal_mouse` maps pointer
+  down/drag/up to inclusive `CellPoint` anchor/head on the pane's session.
+  Release over a non-empty range extracts text via
+  `vt100::Screen::contents_between` (end column exclusive) and copies it with
+  `ctx.copy_text`; selection is highlighted behind/over the grid and cleared
+  on typing, wheel scroll, clicking elsewhere, or closing the session. egui's
+  winit layer translates Ctrl+C/Ctrl+Shift+C/Ctrl+Insert to `Event::Copy`,
+  Ctrl+X to `Event::Cut`, and Ctrl+V/Ctrl+Shift+V/Shift+Insert to
+  `Event::Paste` (with clipboard contents) instead of key events. Copy/Cut
+  copy the selection when present, otherwise send `0x03` / `0x18` to the
+  child (Ctrl+C remains SIGINT with no selection). Paste normalizes newlines
+  to `\r` and wraps the payload in `ESC[200~`/`ESC[201~` when the active
+  screen enabled bracketed paste.
+- Keyboard shortcuts overlay (`gui.rs`): `F1` (reserved from the terminal) or
+  toolbar **Shortcuts F1** toggles a centered `egui::Window` listing grouped
+  shortcuts (sessions, panes, terminal/clipboard, voice); `Esc` or Close
+  dismisses; other shortcuts/input are suppressed while it is open.
+- Exit-save / reopen-restore (`config.rs` `UiState` + `gui.rs`): `[ui]`
+  stores `sidebar_open`, `voice_open`, `tabs` (all open session names incl.
+  background tabs), `active` (focused session name) and `zoomed`. Every
+  layout/focus/panel change persists it, and `eframe::App::on_exit` persists
+  once more on exit. With no CLI sessions, `GuiApp::new` calls
+  `restore_state(layout, ui.tabs, ui.active, ui.zoomed)`: resolves each name
+  to a profile, a local shell (`local`/`local<N>`, reserving the `next_id`
+  range) or a tmux-attached tab (`profile:tmux` → `tmux::attach_profile`),
+  rebuilds the split tree (`PaneLayout::from_saved`), applies focus (moving
+  it into the layout if needed) and zoom. Ctrl+Shift+R reloads the same state
+  from config.
+- Shell presets (`gui.rs` editor, `pty.rs`): local profiles pick a preset key
+  (`cmd`/`powershell`/`pwsh`/`bash`/`wsl`/`custom`) shown in a combo box;
+  custom values use a free-text command line. `pty::command_builder` splits
+  the line honouring quotes, maps shorthands (`bash` → `bash.exe`), resolves
+  executables via process `PATH`/`PATHEXT` and well-known Git Bash install
+  paths (portable-pty's own Windows search uses registry PATH), so Git Bash
+  starts even when its `bin` is not on PATH (`tests/local_bash.rs` E2E).
+- Voice mode (`src/voice.rs` + `gui.rs`): desktop-local STT/TTS. TTS uses
+  Windows SAPI through a queued worker (`TtsService`): priority items jump the
+  queue (approval/input detection), `stop` kills the current utterance,
+  voices are listed from installed SAPI voices, rate is configurable. The
+  response processor (`clean_for_speech`, `speakable_new_output`) strips ANSI,
+  skips code fences, diffs, stack traces, prompts, paths and logs, and offers
+  Off / Summary / Full modes. Auto-read speaks new lines of the active session
+  after 700 ms of output quiescence; each session tracks hashes of lines
+  already considered, primed on startup and on session switch so stale output
+  is never read. STT spawns a System.Speech dictation process (`SttSession`)
+  whose recognized phrases stream into the transcript; F9 hold = push-to-talk
+  (450 ms release grace), held or typed transcript is sent to the active
+  terminal with `\r`, and destructive commands require confirmation first.
+  Voice events (Ready / Transcript / Error / Ended) are polled per frame.
+  `friendly_stt_error` maps the missing-device exception
+  (`SetInputToDefaultAudioDevice` / "Cannot find the requested data item") to
+  an actionable "No microphone detected" message, shown wrapped in the panel.
+  Setting `DECKTERM_STT_WAV` (via `SttSession::start_from_wav`) switches the
+  same PowerShell recognizer to `SetInputToWaveFile` and ends after the file;
+  the E2E unit test synthesizes speech with SAPI TTS and asserts the dictation
+  engine returns the words.
+
+## Known limitations / roadmap
+
+- Local PTY (Windows ConPTY) sessions (`--local` / `local = true`); round-trip
+  is covered by an integration test (`tests/local_session.rs`).
+- Double-width glyphs (CJK) render; the cell to their right is not drawn, so
+  spacing can be off by one in CJK-heavy output. Vietnamese/ASCII are exact.
+- The mux daemon currently spawns local ConPTY sessions on attach; reattaching
+  shows the live screen (scrollback is per-attachment).
+- The mux daemon's local shells (leader `c`/split while attached) always use
+  the platform default (cmd.exe); `--shell` configures direct sessions only.
+- SSH is verified end-to-end by `tests/ssh_echo.rs`: a local russh server
+  exercises key exchange, host-key TOFU, password auth, PTY + shell, and byte
+  echo — the same client path used against a real EC2 host.
+- Host certificates are accepted with a fingerprint (not pinned to a
+  `@cert-authority`); plain host keys are fully pinned.
+- Application-keypad mode is not tracked (crossterm does not report numeric
+  keypad distinctly on Windows).

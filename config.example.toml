@@ -1,0 +1,39 @@
+# deckterm configuration — SSH session profiles.
+# Default location:
+#   Windows: %APPDATA%\deckterm\config.toml
+#   Linux:   ~/.config/deckterm/config.toml
+# Override with: deckterm --config PATH
+#
+# Open a session:      deckterm <name>
+# Open several tabs:   deckterm <name> <name2> ...
+
+[[profiles]]
+name = "prod"
+host = "ec2-12-34-56-78.compute.amazonaws.com"
+user = "ubuntu"
+port = 22
+
+# Authenticate with a private key (recommended — your EC2 .pem file):
+key = "C:/Users/you/.ssh/prod.pem"
+
+# ... or a password (less secure). If both are omitted, deckterm prompts on stdin.
+# password = "secret"
+
+# Optional: run a command instead of a login shell, e.g. launch a coding agent:
+# command = "claude"
+# command = "codex"
+
+# Local sessions: set local = true and pick the shell (defaults to cmd.exe).
+# [[profiles]]
+# name = "local-pwsh"
+# host = "local"
+# local = true
+# shell = "pwsh"            # or "powershell", "wsl -d Ubuntu", "C:/Program Files/Git/bin/bash.exe"
+
+# Add more sessions; open several at once as tabs:
+# [[profiles]]
+# name = "staging"
+# host = "ec2-98-76-54-32.compute.amazonaws.com"
+# user = "ec2-user"
+# key = "C:/Users/you/.ssh/staging.pem"
+# command = "codex"
