@@ -61,7 +61,9 @@ combining marks render correctly.
   paths/arguments supported). `bash` resolves Git Bash even when its `bin`
   folder is not on PATH (well-known install paths are checked).
 - Terminal text selection & clipboard: drag with the mouse to select text
-  (translucent highlight); releasing copies it automatically. `Ctrl+C` /
+  (translucent highlight), double-click to select a word or path, triple-click
+  to select the visible line; releasing copies automatically and shows a
+  status-bar confirmation. `Ctrl+C` /
   `Ctrl+Shift+C` / `Ctrl+Insert` copies a selection (with no selection `Ctrl+C`
   still sends SIGINT); `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` pastes into
   the active terminal (honours bracketed paste; newlines are normalized);
@@ -124,7 +126,10 @@ combining marks render correctly.
 - Settings dialog (`Ctrl+,`, Tools menu, palette): Dark/Light theme, default
   terminal font size, monitoring interval/alerts, global environment variables,
   reusable command templates (palette: `Template: …`), AI endpoint/model/key,
-  and MCP server list — persisted under `[settings]`.
+  and MCP server list — persisted under `[settings]`. Theme and font size
+  preview live, Save writes and confirms in the status bar, Cancel/Esc/X
+  restores the saved values without writing, invalid env/MCP entries jump to
+  the owning tab, and saving preserves per-pane font overrides.
 - Credentials at rest: SSH passwords and stored AI API keys are encrypted with
   Windows DPAPI (`dpapi:<base64>`) on Windows, or AES-256-GCM (`file:<base64>`)
   with a mode-0600 per-user key on Unix; legacy plaintext values still load and
@@ -187,9 +192,11 @@ combining marks render correctly.
   (`Import SSH config hosts…`), and connects through `ProxyJump` bastions.
   Command palette also exports the active session log to Downloads
   (`DECKTERM_EXPORT_DIR` override).
-- Tabs can be reordered by dragging; light theme now also switches the custom
-  sidebar/terminal surfaces; wide CJK glyphs are scaled to two-cell width;
-  DEC keypad mode is tracked.
+- Tabs can be reordered by dragging, middle-clicked to close, and the focused
+  tab is scrolled into view automatically; sidebar search has a clear button
+  and Enter opens the first match (`Esc` clears); light theme also switches the
+  custom sidebar/terminal surfaces; wide CJK glyphs are scaled to two-cell
+  width; DEC keypad mode is tracked.
 - Mux authentication: the daemon requires a shared token (`DECKTERM_MUX_TOKEN`
   or generated token file); unauthenticated/wrong-token clients are rejected.
 - Tunnels: remote `-R` forwarding verified end-to-end; MCP HTTP and SSE
@@ -211,10 +218,19 @@ combining marks render correctly.
   `http`/`sse` servers (e.g. Authorization bearer), persisted monitor history
   (`<config>.monitor.json`) and Windows toast notifications for new approvals
   and threshold alerts.
-- **Reliability**: atomic config/state writes (`temp + rename`), automatic
-  `.bak` recovery when `config.toml` is corrupt, schema version/migration,
-  single log file (`<config>.log`) for session/persistence errors, and
-  portable mode keeping every state file beside `deckterm.exe`.
+ - **Reliability**: atomic config/state writes (`temp + rename`), automatic
+   `.bak` recovery when `config.toml` is corrupt, schema version/migration,
+   single log file (`<config>.log`) for session/persistence errors, and
+   portable mode keeping every state file beside `deckterm.exe`.
+ - **Performance with many sessions**: O(1) session-id lookup index; background
+   session output no longer forces immediate full repaints; ANSI/CRLF output
+   retention is cleaned directly into the search buffer (no per-chunk
+   intermediate strings) with batched compaction; search results are cached by
+   output version and ASCII search avoids per-line lowercase allocations;
+   terminal painting caches the sRGB linearization table, resolves each cell's
+   colors once per row, and batches ASCII cells with the same style into single
+   egui text runs; voice auto-read only rescans after new output; the mux daemon
+   batches replay-buffer compaction and broadcasts under one lock.
 - **SSH resilience**: 30 s keepalive, automatic reconnect with backoff for
   tmux-command sessions, `Disconnected` status, and a ⟳ Reconnect button on
   every SSH pane header. Tools → **Known hosts** lists pinned keys and lets
@@ -308,18 +324,24 @@ deckterm --attach --port 12345
 | `Ctrl+Shift+U`              | toggle Voice panel                  |
 | `F9` (hold)                 | push-to-talk dictation → transcript → send |
 | `F1`                        | keyboard shortcuts overlay          |
-| drag in terminal            | select text (auto-copies on release) |
+| drag / double-click / triple-click | select text / word or path / line (auto-copies on release) |
+| `Enter` in sidebar search   | open the first matching saved session |
 | `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+Insert` | copy selection; else SIGINT |
 | `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` | paste clipboard |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous session          |
 | `Ctrl+1` … `Ctrl+9`         | jump to session                     |
 | `Ctrl+Shift+N` / `Ctrl+Shift+T` | new local shell session        |
-| `Ctrl+Shift+W`              | close active session                |
+| `Ctrl+Shift+W` / middle-click tab | close active session / close that tab |
 | `Ctrl+Shift+D`              | split focused pane side-by-side      |
 | `Ctrl+Shift+E`              | split focused pane stacked           |
 | `Alt+Enter`                 | toggle zoom of the focused pane      |
 | `Ctrl+Shift+R`              | restore saved workspace layout       |
 | `Ctrl+Shift+H`              | command history overlay (Command Center) |
+| `Ctrl+,`                    | Settings (tabs: Appearance, Terminal, Monitoring, Templates, AI, MCP) |
+| `Ctrl+Shift+F`              | search terminal output               |
+| `Ctrl+Shift+A`              | AI assistant                         |
+| `Ctrl+Shift+Y`              | Approval Center                      |
+| `Ctrl+=` / `Ctrl+-`         | per-pane terminal font size          |
 | mouse wheel over terminal   | scroll back through history         |
 
 ## Keys (TUI, `--tui`)

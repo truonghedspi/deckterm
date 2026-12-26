@@ -77,6 +77,9 @@ fn b64_decode(s: &str) -> Result<Vec<u8>> {
 
 /// Retained output replay (bytes) per daemon session for reattaching UIs.
 pub const REPLAY_BUFFER_BYTES: usize = 200_000;
+/// Allow a little growth before compacting the replay buffer, avoiding a full
+/// buffer memmove on every output chunk.
+const REPLAY_TRIM_SLACK: usize = 32 * 1024;
 
 struct SessionHandles {
     name: String,
@@ -109,10 +112,8 @@ impl Default for MuxState {
 }
 
 impl MuxState {
-    fn broadcast(&self, msg: ServerMsg) {
-        for c in &self.clients {
-            let _ = c.send(msg.clone());
-        }
+    fn broadcast(&mut self, msg: ServerMsg) {
+        self.clients.retain(|c| c.send(msg.clone()).is_ok());
     }
 }
 
@@ -228,12 +229,12 @@ pub async fn run_daemon_with_shell(addr: SocketAddr, default_shell: Option<Strin
         let state = state.clone();
         tokio::spawn(async move {
             while let Some((id, msg)) = out_rx.recv().await {
+                let mut s = state.lock().await;
                 let server = match msg {
                     SessionMsg::Output(data) => {
-                        let mut s = state.lock().await;
                         if let Some(h) = s.sessions.get_mut(&id) {
                             h.buffer.extend_from_slice(&data);
-                            if h.buffer.len() > REPLAY_BUFFER_BYTES {
+                            if h.buffer.len() > REPLAY_BUFFER_BYTES + REPLAY_TRIM_SLACK {
                                 let excess = h.buffer.len() - REPLAY_BUFFER_BYTES;
                                 h.buffer.drain(..excess);
                             }
@@ -244,12 +245,11 @@ pub async fn run_daemon_with_shell(addr: SocketAddr, default_shell: Option<Strin
                         }
                     }
                     SessionMsg::Status(status) => ServerMsg::Status { id, status },
-                    SessionMsg::Closed => ServerMsg::Closed { id },
+                    SessionMsg::Closed => {
+                        s.sessions.remove(&id);
+                        ServerMsg::Closed { id }
+                    }
                 };
-                let mut s = state.lock().await;
-                if matches!(server, ServerMsg::Closed { .. }) {
-                    s.sessions.remove(&id);
-                }
                 s.broadcast(server);
             }
         });

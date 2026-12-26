@@ -268,15 +268,23 @@ fn resolve_color(c: vt100::Color, default: Color32) -> Color32 {
 }
 
 fn srgb_luminance(c: Color32) -> f32 {
-    fn linear(v: u8) -> f32 {
-        let s = v as f32 / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    // Per-cell contrast checks (light terminal palette adaptation) happen for
+    // every visible cell on every repaint. Precompute the expensive powf()
+    // sRGB transfer curve once and make each check three table lookups.
+    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = i as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    0.2126 * linear[c.r() as usize]
+        + 0.7152 * linear[c.g() as usize]
+        + 0.0722 * linear[c.b() as usize]
 }
 
 fn contrast_ratio(a: Color32, b: Color32) -> f32 {
@@ -355,6 +363,10 @@ struct GuiSession {
     voice_primed: bool,
     /// ANSI-stripped output retained for Ctrl+Shift+F search.
     output_text: String,
+    /// Increments whenever retained output changes (search cache key).
+    output_version: u64,
+    /// Last output timestamp scanned by voice auto-read.
+    voice_output_at: Option<Instant>,
     /// Shell-integration marker scanner + state (cwd, phase, exit code).
     osc: OscScanner,
     shell_state: ShellState,
@@ -1107,6 +1119,63 @@ impl SettingsTab {
     }
 }
 
+/// Validate user-editable settings before writing `config.toml`. Returns the
+/// tab that owns the first invalid field so the dialog can jump straight there.
+fn validate_settings(s: &AppSettings) -> Option<(SettingsTab, String)> {
+    for e in &s.env {
+        let name = e.name.trim();
+        if !name.is_empty() && !AppSettings::valid_env_name(name) {
+            return Some((
+                SettingsTab::Terminal,
+                format!("Invalid environment variable name '{name}'"),
+            ));
+        }
+    }
+    let mut seen_mcp = std::collections::HashSet::new();
+    for (i, m) in s.mcp_servers.iter().enumerate() {
+        let name = m.name.trim();
+        let label = if name.is_empty() {
+            format!("MCP server #{}", i + 1)
+        } else {
+            format!("MCP server '{name}'")
+        };
+        if name.is_empty() {
+            return Some((SettingsTab::Mcp, format!("{label}: name is required")));
+        }
+        if !seen_mcp.insert(name.to_ascii_lowercase()) {
+            return Some((SettingsTab::Mcp, format!("{label}: duplicate name")));
+        }
+        let transport = if m.transport.trim().is_empty() {
+            "stdio"
+        } else {
+            m.transport.trim()
+        };
+        match transport {
+            "stdio" => {
+                if m.command.trim().is_empty() {
+                    return Some((SettingsTab::Mcp, format!("{label}: command is required")));
+                }
+            }
+            "http" | "sse" => {
+                let url = m.url.trim();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Some((
+                        SettingsTab::Mcp,
+                        format!("{label}: URL must start with http:// or https://"),
+                    ));
+                }
+            }
+            other => {
+                return Some((
+                    SettingsTab::Mcp,
+                    format!("{label}: unsupported transport '{other}'"),
+                ));
+            }
+        }
+    }
+    None
+}
+
 struct ToolsUi {
     settings_open: bool,
     settings_draft: AppSettings,
@@ -1115,6 +1184,10 @@ struct ToolsUi {
     search_open: bool,
     search_query: String,
     search_selected: usize,
+    search_cache_session: Option<usize>,
+    search_cache_query: String,
+    search_cache_version: u64,
+    search_cache_hits: Vec<search::SearchHit>,
     files_open: bool,
     files_profile: Option<usize>,
     files_path: String,
@@ -1218,6 +1291,10 @@ impl Default for ToolsUi {
             search_open: false,
             search_query: String::new(),
             search_selected: 0,
+            search_cache_session: None,
+            search_cache_query: String::new(),
+            search_cache_version: u64::MAX,
+            search_cache_hits: Vec::new(),
             files_open: false,
             files_profile: None,
             files_path: "/".into(),
@@ -1554,6 +1631,8 @@ pub struct GuiApp {
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
     out_rx: mpsc::UnboundedReceiver<(usize, SessionMsg)>,
     sessions: Vec<GuiSession>,
+    /// Session id → index in `sessions` for O(1) lookup in message/render hot paths.
+    session_index: HashMap<usize, usize>,
     active: Option<usize>,
     next_id: usize,
     profiles: Vec<Profile>,
@@ -1597,6 +1676,9 @@ pub struct GuiApp {
     shortcuts_open: bool,
     /// Application settings (theme, font size, env, templates, AI, MCP).
     settings: AppSettings,
+    /// Theme currently installed into the egui context (avoid re-styling and
+    /// forcing an immediate repaint on every frame).
+    applied_theme: AppTheme,
     /// Saved port-forwarding tunnels.
     tunnels: Vec<TunnelConfig>,
     /// Running tunnel stop senders keyed by tunnel name.
@@ -1607,6 +1689,10 @@ pub struct GuiApp {
     tools: ToolsUi,
     /// Transient status-bar notice (import result, log export path).
     notice: Option<(String, Instant)>,
+    /// Last active session scrolled into view in the tab strip.
+    last_tab_scroll_active: Option<usize>,
+    /// Last visible input/output activity; drives the adaptive poll cadence.
+    last_activity: Instant,
     /// Sidebar width in points (persisted).
     sidebar_width: f32,
     /// Error log written beside the config file.
@@ -1630,12 +1716,14 @@ impl GuiApp {
         let history_path = config::state_path(&cfg_path, "history.toml");
         let history = CommandHistory::load(&history_path);
         let stored = Config::load(&cfg_path).unwrap_or_default();
+        let initial_theme = stored.settings.theme;
         let font_sizes = ui_state.font_sizes.clone();
         let mut app = Self {
             rt,
             out_tx,
             out_rx,
             sessions: Vec::new(),
+            session_index: HashMap::new(),
             active: None,
             next_id: 0,
             profiles,
@@ -1663,11 +1751,14 @@ impl GuiApp {
             pane_geoms: HashMap::new(),
             shortcuts_open: false,
             settings: stored.settings,
+            applied_theme: initial_theme,
             tunnels: stored.tunnels,
             tunnel_stops: HashMap::new(),
             font_sizes,
             tools: ToolsUi::default(),
             notice: None,
+            last_tab_scroll_active: None,
+            last_activity: Instant::now(),
             sidebar_width: ui_state.sidebar_width.unwrap_or(252.0).clamp(200.0, 460.0),
             log_path,
         };
@@ -1715,6 +1806,7 @@ impl GuiApp {
         if !self.sessions.iter().any(|s| s.id == id) {
             return;
         }
+        self.last_activity = Instant::now();
         let mut changed = false;
         if let Some(layout) = self.layout.clone() {
             if layout.contains(id) {
@@ -1971,6 +2063,8 @@ impl GuiApp {
             }
         }
         self.next_id = self.next_id.max(id + 1);
+        let session_pos = self.sessions.len();
+        self.session_index.insert(id, session_pos);
         self.sessions.push(GuiSession {
             id,
             name,
@@ -1987,6 +2081,8 @@ impl GuiApp {
             spoken_seen: HashSet::new(),
             voice_primed: false,
             output_text: String::new(),
+            output_version: 0,
+            voice_output_at: None,
             osc: OscScanner::new(),
             shell_state: ShellState::default(),
             font_size,
@@ -2117,8 +2213,12 @@ impl GuiApp {
             s.closed = false;
             s.scroll = 0;
             s.output_text.clear();
+            s.output_version = s.output_version.wrapping_add(1);
             s.osc = OscScanner::default();
             s.shell_state = ShellState::default();
+            s.voice_primed = false;
+            s.voice_output_at = None;
+            s.spoken_seen.clear();
         }
         self.notice = Some((
             format!("Reconnecting {}", self.sessions[idx].name),
@@ -2126,15 +2226,38 @@ impl GuiApp {
         ));
     }
 
-    fn close_session(&mut self, id: usize) {
-        if let Some(s) = self.sessions.iter().find(|s| s.id == id) {
-            let _ = s.close_tx.send(());
+    fn session_pos(&self, id: usize) -> Option<usize> {
+        self.session_index.get(&id).copied()
+    }
+
+    fn rebuild_session_index(&mut self) {
+        self.session_index.clear();
+        self.session_index.reserve(self.sessions.len());
+        for (i, s) in self.sessions.iter().enumerate() {
+            self.session_index.insert(s.id, i);
         }
+    }
+
+    /// Whether `id` is currently drawn in one of the visible panes (respecting
+    /// zoom). Background tab output should not force immediate full repaints.
+    fn is_session_visible(&self, id: usize) -> bool {
+        let Some(layout) = &self.layout else {
+            return false;
+        };
+        layout.contains(id) && (!self.zoomed || self.active == Some(id))
+    }
+
+    fn close_session(&mut self, id: usize) {
+        if let Some(idx) = self.session_pos(id) {
+            let _ = self.sessions[idx].close_tx.send(());
+        }
+        self.session_index.remove(&id);
         if self.selection.is_some_and(|sel| sel.session == id) {
             self.selection = None;
         }
         self.pane_geoms.remove(&id);
         self.sessions.retain(|s| s.id != id);
+        self.rebuild_session_index();
         if let Some(layout) = &self.layout {
             if layout.contains(id) {
                 self.layout = layout.remove_leaf(id);
@@ -2176,6 +2299,37 @@ impl GuiApp {
             }
         }
         let _ = self.persist_profiles();
+    }
+
+    /// Persist a validated Settings draft. Existing per-pane font overrides are
+    /// preserved; sessions without an override move to the new default size.
+    fn apply_settings_draft(&mut self, draft: AppSettings) -> Result<(), String> {
+        let old = self.settings.clone();
+        self.settings = draft;
+        if let Err(e) = self.persist_profiles() {
+            self.settings = old;
+            return Err(e);
+        }
+        for s in &mut self.sessions {
+            if !self.font_sizes.contains_key(&s.name) {
+                s.font_size = self.settings.font_size;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancel Settings, discarding the live theme/font preview and reloading the
+    /// saved values.
+    fn cancel_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.tools.settings_open {
+            return;
+        }
+        self.tools.settings_open = false;
+        self.tools.settings_error = None;
+        self.tools.settings_draft = self.settings.clone();
+        configure_style(ctx, self.settings.theme);
+        self.applied_theme = self.settings.theme;
+        ctx.request_repaint();
     }
 
     fn persist_profiles(&mut self) -> Result<(), String> {
@@ -2480,13 +2634,18 @@ impl GuiApp {
     // ---- update / panels ---------------------------------------------------
 
     fn drain_messages(&mut self) -> bool {
-        let mut any = false;
+        // Only output for a *visible* pane needs an immediate repaint. Status
+        // changes update the tab strip, so they always repaint. Background
+        // output is parsed at the regular polling cadence instead of forcing
+        // the UI into 60 fps when many sessions are busy.
+        let mut needs_repaint = false;
         let mut errors: Vec<String> = Vec::new();
         while let Ok((id, msg)) = self.out_rx.try_recv() {
-            any = true;
-            let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else {
+            let visible = self.is_session_visible(id);
+            let Some(idx) = self.session_pos(id) else {
                 continue;
             };
+            let s = &mut self.sessions[idx];
             match msg {
                 SessionMsg::Output(bytes) => {
                     // Track DEC application keypad mode (ESC = / ESC >).
@@ -2506,25 +2665,32 @@ impl GuiApp {
                     for ev in &events {
                         s.shell_state.apply(ev);
                     }
-                    let text = String::from_utf8_lossy(&bytes);
-                    let stripped = voice::strip_ansi(&text);
-                    search::push_capped(&mut s.output_text, &search::clean_output_text(&stripped));
+                    search::push_terminal_output(&mut s.output_text, &bytes);
+                    s.output_version = s.output_version.wrapping_add(1);
                     s.parser.process(&bytes);
                     s.last_output = Instant::now();
+                    if visible {
+                        self.last_activity = Instant::now();
+                        needs_repaint = true;
+                    }
                 }
                 SessionMsg::Status(st) => {
                     if st.starts_with("error") {
                         errors.push(format!("session {id} ({name}): {st}", name = s.name));
                     }
                     s.status = st;
+                    needs_repaint = true;
                 }
-                SessionMsg::Closed => s.closed = true,
+                SessionMsg::Closed => {
+                    s.closed = true;
+                    needs_repaint = true;
+                }
             }
         }
         for line in errors {
             self.log_error(&line);
         }
-        any
+        needs_repaint
     }
 
     /// Let Windows/macOS IME compose text for the active terminal when no
@@ -2762,6 +2928,7 @@ impl GuiApp {
                         "New local shell session (tab)",
                     ),
                     ("Ctrl+Shift+W", "Close focused session"),
+                    ("Middle-click tab", "Close that session"),
                     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous session"),
                     ("Ctrl+1 … Ctrl+9", "Jump to session position"),
                     ("Ctrl+B", "Show / hide sidebar"),
@@ -2786,7 +2953,10 @@ impl GuiApp {
             (
                 "Terminal & clipboard",
                 &[
-                    ("Drag mouse", "Select text — copies to clipboard on release"),
+                    (
+                        "Drag / double / triple-click",
+                        "Select text / word / line — copies on release",
+                    ),
                     (
                         "Ctrl+C / Ctrl+Shift+C / Ctrl+Insert",
                         "Copy selection; with no selection sends SIGINT (^C)",
@@ -2808,11 +2978,11 @@ impl GuiApp {
                         "Toggle Voice panel (auto-read, reading mode)",
                     ),
                     (
-                        "Click [sessions] / tabs",
-                        "Open the sessions panel / focus a tab",
+                        "Enter in sidebar search",
+                        "Open the first matching saved session",
                     ),
                     ("F1", "Toggle this shortcuts panel"),
-                    ("Esc", "Close this panel or any dialog"),
+                    ("Esc", "Close this panel or cancel the open dialog"),
                 ],
             ),
             (
@@ -2905,7 +3075,8 @@ impl GuiApp {
     /// Text of the current terminal selection (if any).
     fn selection_text(&self) -> Option<String> {
         let sel = self.selection?;
-        let s = self.sessions.iter().find(|s| s.id == sel.session)?;
+        let idx = self.session_pos(sel.session)?;
+        let s = self.sessions.get(idx)?;
         selection_text(s.parser.screen(), sel.anchor, sel.head)
     }
 
@@ -2925,21 +3096,57 @@ impl GuiApp {
         {
             return;
         }
-        let (pos, down, pressed, released) = ctx.input(|i| {
+        let (pos, down, pressed, released, double, triple) = ctx.input(|i| {
             (
                 i.pointer.interact_pos(),
                 i.pointer.primary_down(),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary),
+                i.pointer
+                    .button_triple_clicked(egui::PointerButton::Primary),
             )
         });
+        let hit = pos.and_then(|p| {
+            self.pane_geoms
+                .iter()
+                .find(|(_, g)| g.rect.contains(p))
+                .map(|(&id, &g)| (id, g.cell_at(p)))
+        });
+        if double || triple {
+            if let Some((session, cell)) = hit {
+                let bounds = self.session_pos(session).and_then(|idx| {
+                    let s = &self.sessions[idx];
+                    if triple {
+                        row_bounds_at(s.parser.screen(), cell.row, cell.col)
+                    } else {
+                        word_bounds_at(s.parser.screen(), cell.row, cell.col)
+                    }
+                });
+                match bounds {
+                    Some((anchor, head)) => {
+                        self.selection = Some(Selection {
+                            session,
+                            anchor,
+                            head,
+                        });
+                        if let Some(text) = self.selection_text() {
+                            let count = text.chars().count();
+                            ctx.copy_text(text);
+                            self.notice = Some((
+                                format!("Copied {count} character(s) to clipboard"),
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                    None => self.selection = None,
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
         if pressed {
-            let hit = pos.and_then(|p| {
-                self.pane_geoms
-                    .iter()
-                    .find(|(_, g)| g.rect.contains(p))
-                    .map(|(&id, &g)| (id, g.cell_at(p)))
-            });
             self.selection = hit.map(|(session, cell)| Selection {
                 session,
                 anchor: cell,
@@ -2962,7 +3169,12 @@ impl GuiApp {
                 if sel.anchor == sel.head {
                     self.selection = None;
                 } else if let Some(text) = self.selection_text() {
+                    let count = text.chars().count();
                     ctx.copy_text(text);
+                    self.notice = Some((
+                        format!("Copied {count} character(s) to clipboard"),
+                        Instant::now(),
+                    ));
                 }
             }
         }
@@ -2986,15 +3198,15 @@ impl GuiApp {
         let Some(id) = self.active else {
             return;
         };
-        let Some((app_cursor, bracketed_paste)) =
-            self.sessions.iter().find(|s| s.id == id).map(|s| {
-                (
-                    s.parser.screen().application_cursor(),
-                    s.parser.screen().bracketed_paste(),
-                )
-            })
-        else {
+        let Some(idx) = self.session_pos(id) else {
             return;
+        };
+        let (app_cursor, bracketed_paste) = {
+            let s = &self.sessions[idx];
+            (
+                s.parser.screen().application_cursor(),
+                s.parser.screen().bracketed_paste(),
+            )
         };
         let events = ctx.input(|i| i.events.clone());
         if events.is_empty() {
@@ -3092,12 +3304,7 @@ impl GuiApp {
             }
         }
         if !new_commands.is_empty() {
-            let session_name = self
-                .sessions
-                .iter()
-                .find(|s| s.id == id)
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
+            let session_name = self.sessions[idx].name.clone();
             for cmd in new_commands {
                 self.record_history(cmd, &session_name);
             }
@@ -3106,11 +3313,12 @@ impl GuiApp {
             return;
         }
         self.selection = None;
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+        if let Some(s) = self.sessions.get_mut(idx) {
             s.scroll = 0;
             s.parser.screen_mut().set_scrollback(0);
             let _ = s.in_tx.send(bytes);
         }
+        self.last_activity = Instant::now();
     }
 
     fn spawn_tool<T: Send + 'static>(
@@ -4005,7 +4213,9 @@ impl GuiApp {
         let Some(id) = self.active else {
             return;
         };
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+        if let Some(idx) = self.session_pos(id)
+            && let Some(s) = self.sessions.get_mut(idx)
+        {
             s.font_size = AppSettings::clamped_font_size(s.font_size + delta);
             self.font_sizes.insert(s.name.clone(), s.font_size);
             self.persist_quiet();
@@ -4149,13 +4359,14 @@ impl GuiApp {
 
     /// Move a session tab by `delta` positions (drag reorder / Alt+Shift+arrows).
     fn reorder_tab(&mut self, id: usize, delta: isize) {
-        let Some(from) = self.sessions.iter().position(|s| s.id == id) else {
+        let Some(from) = self.session_pos(id) else {
             return;
         };
         let to = (from as isize + delta).clamp(0, self.sessions.len() as isize - 1) as usize;
         if to != from {
             let item = self.sessions.remove(from);
             self.sessions.insert(to, item);
+            self.rebuild_session_index();
             self.persist_quiet();
         }
     }
@@ -4277,10 +4488,10 @@ impl GuiApp {
                 }
                 UiAction::ExportSessionLog => {
                     let Some(id) = self.active else { continue };
-                    let Some(sess) = self.sessions.iter().find(|s| s.id == id) else {
+                    let Some(idx) = self.session_pos(id) else {
                         continue;
                     };
-                    let text = search::clean_output_text(&sess.output_text);
+                    let sess = &self.sessions[idx];
                     let stamp = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -4309,7 +4520,7 @@ impl GuiApp {
                                 .to_path_buf()
                         });
                     let path = dir.join(format!("deckterm-{safe}-{stamp}.log"));
-                    match std::fs::write(&path, text.as_bytes()) {
+                    match std::fs::write(&path, sess.output_text.as_bytes()) {
                         Ok(()) => {
                             self.notice = Some((
                                 format!("Session log exported: {}", path.display()),
@@ -4419,11 +4630,14 @@ impl GuiApp {
         }
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(b'\r');
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+        if let Some(idx) = self.session_pos(id)
+            && let Some(s) = self.sessions.get_mut(idx)
+        {
             s.scroll = 0;
             s.parser.screen_mut().set_scrollback(0);
             let _ = s.in_tx.send(bytes);
         }
+        self.last_activity = Instant::now();
     }
 
     /// Per-frame voice pipeline: voice list, dictation events, push-to-talk
@@ -4501,14 +4715,16 @@ impl GuiApp {
         let active = self.active;
         if active != self.voice.last_active {
             self.voice.last_active = active;
-            if let Some(id) = active {
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                    let screen = s.parser.screen().contents();
-                    if !screen.trim().is_empty() {
-                        voice::prime_seen(&screen, &mut s.spoken_seen);
-                        s.voice_primed = true;
-                    }
+            if let Some(id) = active
+                && let Some(idx) = self.session_pos(id)
+            {
+                let s = &mut self.sessions[idx];
+                let screen = s.parser.screen().contents();
+                if !screen.trim().is_empty() {
+                    voice::prime_seen(&screen, &mut s.spoken_seen);
+                    s.voice_primed = true;
                 }
+                s.voice_output_at = Some(s.last_output);
             }
         }
 
@@ -4518,22 +4734,31 @@ impl GuiApp {
         let muted = self.voice.muted;
         let auto_read = self.voice.auto_read;
         if auto_read && mode != ReadingMode::Off {
-            let speech = if let Some(id) = active {
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+            let speech = if let Some(id) = active
+                && let Some(idx) = self.session_pos(id)
+            {
+                let s = &mut self.sessions[idx];
+                if !s.voice_primed {
+                    // Prime on the first non-empty screen so the shell
+                    // banner / startup output is never read aloud.
                     let screen = s.parser.screen().contents();
-                    if !s.voice_primed {
-                        // Prime on the first non-empty screen so the shell
-                        // banner / startup output is never read aloud.
-                        if !screen.trim().is_empty() {
-                            voice::prime_seen(&screen, &mut s.spoken_seen);
-                            s.voice_primed = true;
-                        }
-                        None
-                    } else if !s.closed && s.last_output.elapsed() >= Duration::from_millis(700) {
-                        voice::speakable_new_output(&screen, &mut s.spoken_seen, mode)
-                    } else {
-                        None
+                    if !screen.trim().is_empty() {
+                        voice::prime_seen(&screen, &mut s.spoken_seen);
+                        s.voice_primed = true;
                     }
+                    s.voice_output_at = Some(s.last_output);
+                    None
+                } else if !s.closed
+                    && s.voice_output_at != Some(s.last_output)
+                    && s.last_output.elapsed() >= Duration::from_millis(700)
+                {
+                    // Only rescan the grid once per output burst after it has
+                    // gone quiet; an idle terminal no longer allocates a full
+                    // screen string every frame.
+                    let screen = s.parser.screen().contents();
+                    let speech = voice::speakable_new_output(&screen, &mut s.spoken_seen, mode);
+                    s.voice_output_at = Some(s.last_output);
+                    speech
                 } else {
                     None
                 }
@@ -4734,27 +4959,29 @@ impl GuiApp {
     }
 
     fn show_sidebar(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
-        let profiles = self.profiles.clone();
-        let workspaces = self.workspaces.clone();
-        let open: Vec<bool> = profiles
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                self.sessions
-                    .iter()
-                    .any(|s| s.profile_idx == Some(i) && !s.closed)
-            })
-            .collect();
-        let active_prof: Vec<bool> = profiles
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                self.sessions
-                    .iter()
-                    .any(|s| s.profile_idx == Some(i) && Some(s.id) == self.active)
-            })
-            .collect();
-        let query = self.filter.trim().to_lowercase();
+        // Borrow profiles/workspaces directly and keep the small filter string
+        // locally during the frame; cloning all saved sessions/workspaces every
+        // repaint was expensive with many profiles.
+        let mut filter = std::mem::take(&mut self.filter);
+        let profiles = &self.profiles;
+        let workspaces = &self.workspaces;
+        // One pass over open sessions instead of scanning all sessions once per
+        // saved profile (and twice for active/open flags).
+        let mut open_profiles: HashSet<usize> = HashSet::new();
+        let mut active_profile: Option<usize> = None;
+        for s in &self.sessions {
+            if !s.closed
+                && let Some(pi) = s.profile_idx
+            {
+                open_profiles.insert(pi);
+            }
+            if Some(s.id) == self.active {
+                active_profile = s.profile_idx;
+            }
+        }
+        let mut query = filter.trim().to_lowercase();
+        let mut filter_id: Option<egui::Id> = None;
+        let mut submit_filter = false;
         let sidebar_open = self.sidebar_open;
         let active_count = self.sessions.iter().filter(|s| !s.closed).count();
         let sidebar_width = self.sidebar_width;
@@ -4780,7 +5007,7 @@ impl GuiApp {
                                 .color(text_color()),
                         );
                         ui.label(
-                            RichText::new("terminal workspace · v0.2")
+                            RichText::new("terminal workspace · v0.3")
                                 .size(10.0)
                                 .color(text_faint()),
                         );
@@ -4806,13 +5033,44 @@ impl GuiApp {
                 ui.horizontal(|ui| {
                     let palette_btn_w = 26.0;
                     let search_icon_w = 18.0;
-                    let w = (ui.available_width() - palette_btn_w - search_icon_w - 12.0).max(60.0);
+                    let clear_w = if filter.is_empty() { 0.0 } else { 24.0 };
+                    let w = (ui.available_width() - palette_btn_w - search_icon_w - clear_w - 12.0)
+                        .max(60.0);
                     icons::icon(ui, Icon::Search, 14.0, text_faint());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut filter)
                             .hint_text("Search sessions…")
                             .desired_width(w),
                     );
+                    filter_id = Some(resp.id);
+                    if resp.has_focus() {
+                        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_filter = true;
+                        }
+                        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !filter.is_empty() {
+                            filter.clear();
+                            resp.surrender_focus();
+                            ctx.request_repaint();
+                        }
+                    }
+                    if resp.changed() {
+                        query = filter.trim().to_lowercase();
+                    }
+                    if !filter.is_empty()
+                        && icons::icon_button(
+                            ui,
+                            Icon::Close,
+                            20.0,
+                            "Clear search",
+                            text_dim(),
+                            row_hover(),
+                        )
+                        .clicked()
+                    {
+                        filter.clear();
+                        query.clear();
+                        ctx.request_repaint();
+                    }
                     if icons::icon_button(
                         ui,
                         Icon::Command,
@@ -4919,7 +5177,25 @@ impl GuiApp {
                 }
                 ui.add_space(10.0);
 
-                // Section header: SESSIONS + active count.
+                let matches = |p: &Profile| {
+                    query.is_empty()
+                        || p.name.to_lowercase().contains(&query)
+                        || p.host.to_lowercase().contains(&query)
+                        || p.user.to_lowercase().contains(&query)
+                        || shell_label(p).to_lowercase().contains(&query)
+                };
+                let shown = profiles.iter().filter(|p| matches(p)).count();
+                if submit_filter
+                    && let Some((i, _)) = profiles.iter().enumerate().find(|(_, p)| matches(p))
+                {
+                    actions.push(UiAction::OpenProfile(i));
+                    if let Some(id) = filter_id {
+                        ui.memory_mut(|m| m.surrender_focus(id));
+                    }
+                    ctx.request_repaint();
+                }
+
+                // Section header: SESSIONS + active count / filter result count.
                 ui.horizontal(|ui| {
                     icons::icon(ui, Icon::Terminal, 12.0, text_faint());
                     ui.label(
@@ -4929,23 +5205,15 @@ impl GuiApp {
                             .color(text_faint()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{active_count} Active"))
-                                .size(10.5)
-                                .color(text_faint()),
-                        );
+                        let count = if query.is_empty() {
+                            format!("{active_count} Active")
+                        } else {
+                            format!("{shown} / {}", profiles.len())
+                        };
+                        ui.label(RichText::new(count).size(10.5).color(text_faint()));
                     });
                 });
                 ui.add_space(4.0);
-
-                let matches = |p: &Profile| {
-                    query.is_empty()
-                        || p.name.to_lowercase().contains(&query)
-                        || p.host.to_lowercase().contains(&query)
-                        || p.user.to_lowercase().contains(&query)
-                        || shell_label(p).to_lowercase().contains(&query)
-                };
-                let shown = profiles.iter().filter(|p| matches(p)).count();
 
                 let footer_h = 70.0;
                 let list_h = (ui.available_height() - footer_h).max(80.0);
@@ -4969,8 +5237,8 @@ impl GuiApp {
                             draw_session_row(
                                 ui,
                                 p,
-                                open.get(i).copied().unwrap_or(false),
-                                active_prof.get(i).copied().unwrap_or(false),
+                                open_profiles.contains(&i),
+                                active_profile == Some(i),
                                 i,
                                 actions,
                             );
@@ -4978,6 +5246,9 @@ impl GuiApp {
                         if !profiles.is_empty() && shown == 0 {
                             ui.add_space(12.0);
                             ui.label(RichText::new("No matches.").color(text_dim()));
+                            if ui.small_button("Clear search").clicked() {
+                                filter.clear();
+                            }
                         }
                     });
 
@@ -5015,6 +5286,7 @@ impl GuiApp {
                     );
                 });
             });
+        self.filter = filter;
         if let Some(resp) = sidebar_resp {
             let new_w = resp.response.rect.width().clamp(200.0, 460.0);
             if (new_w - self.sidebar_width).abs() > 1.0
@@ -5027,22 +5299,11 @@ impl GuiApp {
     }
 
     fn show_tabs(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
-        let tabs: Vec<(usize, String, bool, bool, bool, bool, bool)> = self
-            .sessions
-            .iter()
-            .map(|s| {
-                (
-                    s.id,
-                    s.name.clone(),
-                    Some(s.id) == self.active,
-                    s.closed,
-                    s.status.starts_with("error"),
-                    s.status == "running",
-                    s.detail.starts_with("SSH"),
-                )
-            })
-            .collect();
         let open_count = self.sessions.iter().filter(|s| !s.closed).count();
+        let active = self.active;
+        let scroll_active = self.last_tab_scroll_active != active;
+        self.last_tab_scroll_active = active;
+        let sessions = &self.sessions;
         let sidebar_open = self.sidebar_open;
         let voice_open = self.voice.open;
         let voice_busy = self.voice.listening || self.voice.tts.is_speaking();
@@ -5174,28 +5435,40 @@ impl GuiApp {
                 // Row 2: session chips.
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (id, name, selected, closed, error, running, is_ssh) in &tabs {
-                            let dot_color = if *closed {
+                        for (id, name, selected, closed, error, running, is_ssh) in
+                            sessions.iter().map(|s| {
+                                (
+                                    s.id,
+                                    s.name.as_str(),
+                                    Some(s.id) == active,
+                                    s.closed,
+                                    s.status.starts_with("error"),
+                                    s.status == "running",
+                                    s.detail.starts_with("SSH"),
+                                )
+                            })
+                        {
+                            let dot_color = if closed {
                                 text_dim()
-                            } else if *error {
+                            } else if error {
                                 red_color()
-                            } else if *running {
-                                if *selected { Color32::WHITE } else { green_color() }
+                            } else if running {
+                                if selected { Color32::WHITE } else { green_color() }
                             } else {
                                 orange_color()
                             };
-                            let label_color = if *selected {
+                            let label_color = if selected {
                                 Color32::WHITE
-                            } else if *closed {
+                            } else if closed {
                                 text_dim()
                             } else {
                                 text_color()
                             };
-                            let fill = if *selected { accent_color() } else { card_bg() };
+                            let fill = if selected { accent_color() } else { card_bg() };
                             // Custom-drawn pill with click + drag sense so tabs
                             // can be reordered by dragging them.
                             let galley = ui.painter().layout_no_wrap(
-                                name.clone(),
+                                name.to_string(),
                                 FontId::proportional(13.0),
                                 label_color,
                             );
@@ -5209,7 +5482,10 @@ impl GuiApp {
                                 Vec2::new(width, 28.0),
                                 egui::Sense::click_and_drag(),
                             );
-                            let fill = if resp.hovered() && !*selected {
+                            if selected && scroll_active {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            let fill = if resp.hovered() && !selected {
                                 row_active()
                             } else {
                                 fill
@@ -5221,7 +5497,7 @@ impl GuiApp {
                                 3.2,
                                 dot_color,
                             );
-                            let ic = if *is_ssh { Icon::Server } else { Icon::Terminal };
+                            let ic = if is_ssh { Icon::Server } else { Icon::Terminal };
                             icons::paint(
                                 ui.painter(),
                                 Rect::from_center_size(
@@ -5230,7 +5506,7 @@ impl GuiApp {
                                 ),
                                 ic,
                                 13.0,
-                                if *selected { Color32::WHITE } else { text_dim() },
+                                if selected { Color32::WHITE } else { text_dim() },
                             );
                             ui.painter().galley(
                                 Pos2::new(
@@ -5240,30 +5516,32 @@ impl GuiApp {
                                 galley,
                                 label_color,
                             );
-                            if resp.clicked() {
-                                actions.push(UiAction::FocusTab(*id));
+                            if resp.clicked_by(egui::PointerButton::Middle) {
+                                actions.push(UiAction::CloseTab(id));
+                            } else if resp.clicked() {
+                                actions.push(UiAction::FocusTab(id));
                             }
                             if resp.drag_stopped() {
                                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                    drag_stop = Some((*id, pos));
+                                    drag_stop = Some((id, pos));
                                 }
                             }
                             if resp.dragged() {
                                 let pos = ui.input(|i| i.pointer.interact_pos()).unwrap_or(rect.center());
                                 ui.painter().circle_filled(pos, 3.0, accent_color());
                             }
-                            tab_rects.push((*id, rect));
+                            tab_rects.push((id, rect));
                             if icons::icon_button(
                                 ui,
                                 Icon::Close,
                                 20.0,
                                 "Close session (Ctrl+Shift+W)",
-                                if *selected { Color32::WHITE } else { text_dim() },
+                                if selected { Color32::WHITE } else { text_dim() },
                                 row_active(),
                             )
                             .clicked()
                             {
-                                actions.push(UiAction::CloseTab(*id));
+                                actions.push(UiAction::CloseTab(id));
                             }
                             ui.add_space(5.0);
                         }
@@ -5284,7 +5562,7 @@ impl GuiApp {
                 });
             });
         if let Some((id, pos)) = drag_stop {
-            let from = tabs.iter().position(|(tid, ..)| *tid == id);
+            let from = sessions.iter().position(|s| s.id == id);
             let target = tab_rects
                 .iter()
                 .enumerate()
@@ -5310,7 +5588,8 @@ impl GuiApp {
         let open_count = self.sessions.iter().filter(|s| !s.closed).count();
         let detail = self
             .active
-            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .and_then(|id| self.session_pos(id))
+            .and_then(|idx| self.sessions.get(idx))
             .map(|s| match s.shell_state.status_suffix() {
                 Some(extra) => format!("{} · {}", s.detail, extra),
                 None => s.detail.clone(),
@@ -5414,7 +5693,8 @@ impl GuiApp {
 
     fn records_active_info(&self) -> Option<(String, String, usize, bool)> {
         let id = self.active?;
-        let s = self.sessions.iter().find(|s| s.id == id)?;
+        let idx = self.session_pos(id)?;
+        let s = self.sessions.get(idx)?;
         let status = if s.closed {
             "closed".to_string()
         } else {
@@ -5591,7 +5871,7 @@ impl GuiApp {
         zoomed: bool,
         actions: &mut Vec<UiAction>,
     ) {
-        let Some(idx) = self.sessions.iter().position(|s| s.id == id) else {
+        let Some(idx) = self.session_pos(id) else {
             return;
         };
         let settings_open = self.tools.settings_open;
@@ -5822,7 +6102,7 @@ impl GuiApp {
             String::new()
         };
 
-        let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else {
+        let Some(s) = self.sessions.get_mut(idx) else {
             return;
         };
 
@@ -6175,7 +6455,8 @@ impl GuiApp {
         let open = self.voice.open;
         let target = self
             .active
-            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .and_then(|id| self.session_pos(id))
+            .and_then(|idx| self.sessions.get(idx))
             .map(|s| format!("{} · {}", s.name, s.detail))
             .unwrap_or_else(|| "No active session".into());
         let mut start_req = false;
@@ -7098,7 +7379,48 @@ impl GuiApp {
     }
 
     /// Command palette (Ctrl+K): fuzzy search over sessions and actions.
+    /// Close the topmost tool dialog on Escape. Settings needs special handling
+    /// because its draft previews live; nested editors close before their host.
+    fn handle_dialog_escape(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        if self.tools.tunnel_editor.is_some() {
+            self.tools.tunnel_editor = None;
+        } else if self.tools.files_editor.is_some() {
+            self.tools.files_editor = None;
+        } else if self.tools.mcp_open {
+            self.tools.mcp_open = false;
+        } else if self.tools.ai_open {
+            self.tools.ai_open = false;
+        } else if self.tools.approvals_open {
+            self.tools.approvals_open = false;
+        } else if self.tools.agents_open {
+            self.tools.agents_open = false;
+        } else if self.tools.sso_open {
+            self.tools.sso_open = false;
+        } else if self.tools.ec2_open {
+            self.tools.ec2_open = false;
+        } else if self.tools.known_hosts_open {
+            self.tools.known_hosts_open = false;
+        } else if self.tools.monitor_open {
+            self.tools.monitor_open = false;
+        } else if self.tools.tunnels_open {
+            self.tools.tunnels_open = false;
+        } else if self.tools.files_open {
+            self.tools.files_open = false;
+        } else if self.tools.search_open {
+            self.tools.search_open = false;
+        } else if self.tools.settings_open {
+            self.cancel_settings_dialog(ctx);
+        } else {
+            return;
+        }
+        ctx.request_repaint();
+    }
+
     fn show_tool_dialogs(&mut self, ctx: &egui::Context) {
+        self.handle_dialog_escape(ctx);
         self.show_settings_dialog(ctx);
         self.show_search_dialog(ctx);
         self.show_files_dialog(ctx);
@@ -7121,7 +7443,6 @@ impl GuiApp {
         let mut draft = std::mem::take(&mut self.tools.settings_draft);
         let mut save = false;
         let mut cancel = false;
-        let mut validate_error: Option<String> = None;
         let mut active_tab = self.tools.settings_tab;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -7166,6 +7487,7 @@ impl GuiApp {
                                     // Preview the new theme immediately; Save keeps it,
                                     // Cancel / closing reloads the saved theme.
                                     configure_style(ctx, draft.theme);
+                                    self.applied_theme = draft.theme;
                                 }
                             });
                             ui.label(
@@ -7573,49 +7895,42 @@ impl GuiApp {
                     if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
                         cancel = true;
                     }
-                    if let Some(e) = &validate_error {
-                        ui.colored_label(red_color(), e);
-                    }
                 });
-                if save {
-                    for e in &draft.env {
-                        if !e.name.trim().is_empty() && !AppSettings::valid_env_name(&e.name) {
-                            validate_error = Some(format!("Invalid env var name '{}'", e.name));
-                            active_tab = SettingsTab::Terminal;
-                            save = false;
-                        }
-                    }
-                }
             });
         self.tools.settings_tab = active_tab;
-        if cancel {
-            open = false;
-        }
-        if save && validate_error.is_none() {
+        if save {
+            self.tools.settings_error = None;
+            if let Some((tab, msg)) = validate_settings(&draft) {
+                self.tools.settings_tab = tab;
+                self.tools.settings_draft = draft;
+                self.tools.settings_error = Some(msg);
+                ctx.request_repaint();
+                return;
+            }
             draft.font_size = AppSettings::clamped_font_size(draft.font_size);
             draft.scrollback_lines = AppSettings::clamped_scrollback(draft.scrollback_lines);
-            self.settings = draft;
-            for s in &mut self.sessions {
-                s.font_size = self.settings.font_size;
-            }
-            self.font_sizes.clear();
-            self.tools.settings_open = false;
-            self.tools.settings_error = None;
-            configure_style(ctx, self.settings.theme);
-            self.persist_quiet();
-        } else {
-            self.tools.settings_draft = draft;
-            if validate_error.is_some() {
-                self.tools.settings_error = validate_error;
-            }
-            if !open {
-                self.tools.settings_open = false;
-                if cancel {
+            match self.apply_settings_draft(draft.clone()) {
+                Ok(()) => {
+                    self.tools.settings_open = false;
                     self.tools.settings_error = None;
+                    self.tools.settings_draft = self.settings.clone();
+                    configure_style(ctx, self.settings.theme);
+                    self.applied_theme = self.settings.theme;
+                    self.notice = Some(("Settings saved".into(), Instant::now()));
+                    ctx.request_repaint();
+                    return;
                 }
-                // Discard the live theme preview and reload the saved theme.
-                configure_style(ctx, self.settings.theme);
+                Err(e) => {
+                    self.tools.settings_draft = draft;
+                    self.tools.settings_error = Some(format!("Could not save settings: {e}"));
+                    ctx.request_repaint();
+                    return;
+                }
             }
+        }
+        self.tools.settings_draft = draft;
+        if cancel || !open {
+            self.cancel_settings_dialog(ctx);
         }
     }
 
@@ -7627,17 +7942,30 @@ impl GuiApp {
             self.tools.search_open = false;
             return;
         }
-        let active_text = self
-            .active
-            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            .map(|s| s.output_text.clone())
-            .unwrap_or_default();
+        let active_id = self.active;
+        let active_version = active_id
+            .and_then(|id| self.session_pos(id))
+            .map(|idx| self.sessions[idx].output_version)
+            .unwrap_or(0);
+        let query = self.tools.search_query.clone();
+        if self.tools.search_cache_session != active_id
+            || self.tools.search_cache_version != active_version
+            || self.tools.search_cache_query != query
+        {
+            let hits = active_id
+                .and_then(|id| self.session_pos(id))
+                .map(|idx| search::search_lines(&self.sessions[idx].output_text, &query, 300))
+                .unwrap_or_default();
+            self.tools.search_cache_session = active_id;
+            self.tools.search_cache_version = active_version;
+            self.tools.search_cache_query = query.clone();
+            self.tools.search_cache_hits = hits;
+        }
+        let hits = std::mem::take(&mut self.tools.search_cache_hits);
         let mut open = true;
         let mut close_clicked = false;
         let mut copy: Option<String> = None;
         let mut jump_line: Option<usize> = None;
-        let query = self.tools.search_query.clone();
-        let hits = search::search_lines(&active_text, &query, 300);
         let selected = self.tools.search_selected;
         egui::Window::new("Search terminal output")
             .open(&mut open)
@@ -7704,6 +8032,7 @@ impl GuiApp {
                     );
                 });
             });
+        self.tools.search_cache_hits = hits;
         if close_clicked {
             open = false;
         }
@@ -7722,7 +8051,10 @@ impl GuiApp {
     /// is visible in the viewport.
     fn jump_to_output_line(&mut self, line: usize) {
         let Some(id) = self.active else { return };
-        let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else {
+        let Some(idx) = self.session_pos(id) else {
+            return;
+        };
+        let Some(s) = self.sessions.get_mut(idx) else {
             return;
         };
         let total = s.output_text.lines().count().max(1);
@@ -9474,16 +9806,12 @@ impl eframe::App for GuiApp {
             self.tools.settings_open,
             self.tools.settings_draft.theme,
         );
-        configure_style(ctx, theme);
+        if self.applied_theme != theme {
+            configure_style(ctx, theme);
+            self.applied_theme = theme;
+        }
         let had_messages = self.drain_messages();
         self.poll_tools();
-        // Repaint immediately when a session produced output; otherwise poll
-        // at 20 fps instead of burning CPU at 60 fps on an idle terminal.
-        if had_messages {
-            ctx.request_repaint();
-        } else if self.sessions.iter().any(|s| !s.closed) {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
         // Keep timers (push-to-talk release, dictation, speech) responsive even
         // when no session is live.
         if self.voice.listening {
@@ -9524,6 +9852,22 @@ impl eframe::App for GuiApp {
         self.show_confirm_tmux_kill(ctx);
         self.show_shortcuts(ctx);
         self.show_tool_dialogs(ctx);
+        // Schedule the next frame after all UI actions: immediate for visible
+        // output, ~60 fps for 250 ms after input/output (snappy echo), 20 fps
+        // for the next 2 s, then 5 fps while everything is idle.
+        if had_messages {
+            ctx.request_repaint();
+        } else if self.sessions.iter().any(|s| !s.closed) {
+            let idle = self.last_activity.elapsed();
+            let delay = if idle < Duration::from_millis(250) {
+                16
+            } else if idle < Duration::from_secs(2) {
+                50
+            } else {
+                200
+            };
+            ctx.request_repaint_after(Duration::from_millis(delay));
+        }
         self.enable_terminal_ime(ctx);
     }
 
@@ -9569,6 +9913,103 @@ fn selection_text(screen: &vt100::Screen, a: CellPoint, b: CellPoint) -> Option<
     let text = screen.contents_between(start.row, start.col, end.row, end.col + 1);
     let text = text.trim_end().to_string();
     if text.is_empty() { None } else { Some(text) }
+}
+
+/// Characters treated as one word for terminal double-click selection.
+fn is_terminal_word_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+        || matches!(
+            ch,
+            '_' | '-' | '.' | '/' | '\\' | ':' | '@' | '~' | '+' | '%'
+        )
+}
+
+/// Visible glyph at a cell, skipping wide-character continuation columns.
+fn cell_visible_char(screen: &vt100::Screen, row: u16, col: u16) -> Option<char> {
+    let cell = screen.cell(row, col)?;
+    if cell.is_wide_continuation() {
+        return None;
+    }
+    cell.contents()
+        .chars()
+        .next()
+        .filter(|c| !c.is_whitespace())
+}
+
+/// Inclusive bounds of the word at `(row, col)` for double-click selection.
+fn word_bounds_at(screen: &vt100::Screen, row: u16, col: u16) -> Option<(CellPoint, CellPoint)> {
+    let cols = screen.size().1.get();
+    if row >= screen.size().0.get() || col >= cols {
+        return None;
+    }
+    let base = if screen
+        .cell(row, col)
+        .is_some_and(|c| c.is_wide_continuation())
+    {
+        col.saturating_sub(1)
+    } else {
+        col
+    };
+    if !cell_visible_char(screen, row, base).is_some_and(is_terminal_word_char) {
+        return None;
+    }
+    let mut start = base;
+    while start > 0 {
+        let prev = start - 1;
+        if screen
+            .cell(row, prev)
+            .is_some_and(|c| c.is_wide_continuation())
+        {
+            let base_prev = prev.saturating_sub(1);
+            match cell_visible_char(screen, row, base_prev) {
+                Some(c) if is_terminal_word_char(c) => start = base_prev,
+                _ => break,
+            }
+        } else {
+            match cell_visible_char(screen, row, prev) {
+                Some(c) if is_terminal_word_char(c) => start = prev,
+                _ => break,
+            }
+        }
+    }
+    let mut end = base;
+    while end + 1 < cols {
+        let next = end + 1;
+        if screen
+            .cell(row, next)
+            .is_some_and(|c| c.is_wide_continuation())
+        {
+            end = next;
+            continue;
+        }
+        match cell_visible_char(screen, row, next) {
+            Some(c) if is_terminal_word_char(c) => end = next,
+            _ => break,
+        }
+    }
+    if end <= start {
+        return None;
+    }
+    Some((CellPoint { row, col: start }, CellPoint { row, col: end }))
+}
+
+/// Inclusive bounds of the non-blank content on a visible row (triple-click).
+fn row_bounds_at(screen: &vt100::Screen, row: u16, col: u16) -> Option<(CellPoint, CellPoint)> {
+    let cols = screen.size().1.get();
+    if row >= screen.size().0.get() || col >= cols {
+        return None;
+    }
+    let has_glyph = |c: u16| {
+        screen
+            .cell(row, c)
+            .is_some_and(|cell| cell.is_wide_continuation() || !cell.contents().trim().is_empty())
+    };
+    let start = (0..cols).find(|&c| has_glyph(c))?;
+    let end = (0..cols).rev().find(|&c| has_glyph(c))?;
+    if end <= start {
+        return None;
+    }
+    Some((CellPoint { row, col: start }, CellPoint { row, col: end }))
 }
 
 /// Highlight visible occurrences of the search query on a terminal grid.
@@ -9646,6 +10087,46 @@ fn paint_selection(painter: &egui::Painter, rect: Rect, cell_w: f32, cell_h: f32
     }
 }
 
+/// Paint a run of ASCII cells sharing one style as a single text layout.
+/// Terminals are monospaced, so grouping cells avoids one string allocation,
+/// one layout-cache lookup and one shape per character per frame.
+#[allow(clippy::too_many_arguments)]
+fn paint_terminal_run(
+    painter: &egui::Painter,
+    origin: Pos2,
+    start_col: u16,
+    end_col: u16,
+    y_px: f32,
+    cell_w: f32,
+    cell_h: f32,
+    text: String,
+    font: &FontId,
+    color: Color32,
+    bold: bool,
+    underline: bool,
+) {
+    if text.is_empty() || end_col <= start_col || text.bytes().all(|b| b == b' ') {
+        return;
+    }
+    let x_px = origin.x + start_col as f32 * cell_w;
+    let pos = Pos2::new(x_px, y_px + cell_h * 0.5);
+    let galley = painter.layout_no_wrap(text, font.clone(), color);
+    let top = pos.y - galley.size().y * 0.5;
+    painter.galley(Pos2::new(x_px, top), galley.clone(), color);
+    if bold {
+        painter.galley(Pos2::new(x_px + 0.6, top), galley, color);
+    }
+    if underline {
+        painter.line_segment(
+            [
+                Pos2::new(x_px, y_px + cell_h - 1.0),
+                Pos2::new(origin.x + end_col as f32 * cell_w, y_px + cell_h - 1.0),
+            ],
+            Stroke::new(1.0_f32, color),
+        );
+    }
+}
+
 /// Draw a (possibly scrolled) vt100 screen into the egui painter.
 fn draw_screen(
     painter: &egui::Painter,
@@ -9660,35 +10141,42 @@ fn draw_screen(
     let rows = rows.get();
     let cols = cols.get();
     let origin = rect.min;
+    let default_bg = bg_color();
+    // Columns that intersect the pane; constant for every row.
+    let mut visible_cols = 0u16;
+    while visible_cols < cols && origin.x + visible_cols as f32 * cell_w < rect.right() {
+        visible_cols += 1;
+    }
+    // Resolve each cell's fg/bg once per row and reuse it for both background
+    // runs and glyph painting. With many panes this avoids 2-3 color lookups
+    // plus contrast adaptation per cell per frame.
+    let mut row_colors: Vec<(Color32, Color32)> =
+        vec![(Color32::TRANSPARENT, default_bg); visible_cols as usize];
 
-    // Backgrounds: coalesce horizontal runs that share a background color.
     for y in 0..rows {
         let y_px = origin.y + y as f32 * cell_h;
         if y_px >= rect.bottom() {
             break;
         }
-        let mut x = 0u16;
-        while x < cols {
-            let x_px = origin.x + x as f32 * cell_w;
-            if x_px >= rect.right() {
-                break;
-            }
-            let Some(cell) = screen.cell(y, x) else {
-                x += 1;
-                continue;
+        for x in 0..visible_cols {
+            row_colors[x as usize] = match screen.cell(y, x) {
+                Some(cell) => cell_colors(cell),
+                None => (Color32::TRANSPARENT, default_bg),
             };
-            let (_, bg) = cell_colors(cell);
-            if bg == bg_color() {
+        }
+
+        // Backgrounds: coalesce horizontal runs that share a background color.
+        let mut x = 0u16;
+        while x < visible_cols {
+            let bg = row_colors[x as usize].1;
+            if bg == default_bg {
                 x += 1;
                 continue;
             }
             let start = x;
             let mut end = x + 1;
-            while end < cols {
-                match screen.cell(y, end) {
-                    Some(c2) if cell_colors(c2).1 == bg => end += 1,
-                    _ => break,
-                }
+            while end < visible_cols && row_colors[end as usize].1 == bg {
+                end += 1;
             }
             let r = Rect::from_min_size(
                 Pos2::new(origin.x + start as f32 * cell_w, y_px),
@@ -9697,38 +10185,129 @@ fn draw_screen(
             painter.rect_filled(r, 0.0, bg);
             x = end;
         }
-    }
 
-    // Glyphs, cell by cell (empty/space cells only contribute background).
-    for y in 0..rows {
-        let y_px = origin.y + y as f32 * cell_h;
-        if y_px >= rect.bottom() {
-            break;
-        }
-        for x in 0..cols {
-            let x_px = origin.x + x as f32 * cell_w;
-            if x_px >= rect.right() {
-                break;
-            }
+        // Glyphs: batch contiguous ASCII cells that share a style into one
+        // text layout, falling back to cell-by-cell painting for wide/CJK and
+        // combining-mark glyphs that need special scaling.
+        let mut run_text = String::new();
+        let mut run_start = 0u16;
+        let mut run_end = 0u16;
+        let mut run_color = Color32::TRANSPARENT;
+        let mut run_bold = false;
+        let mut run_underline = false;
+
+        for x in 0..visible_cols {
             let Some(cell) = screen.cell(y, x) else {
+                if run_end > run_start {
+                    paint_terminal_run(
+                        painter,
+                        origin,
+                        run_start,
+                        run_end,
+                        y_px,
+                        cell_w,
+                        cell_h,
+                        std::mem::take(&mut run_text),
+                        font,
+                        run_color,
+                        run_bold,
+                        run_underline,
+                    );
+                }
+                run_start = 0;
+                run_end = 0;
                 continue;
             };
             if cell.is_wide_continuation() {
+                if run_end > run_start {
+                    paint_terminal_run(
+                        painter,
+                        origin,
+                        run_start,
+                        run_end,
+                        y_px,
+                        cell_w,
+                        cell_h,
+                        std::mem::take(&mut run_text),
+                        font,
+                        run_color,
+                        run_bold,
+                        run_underline,
+                    );
+                }
+                run_start = 0;
+                run_end = 0;
                 continue;
             }
             let contents = cell.contents();
-            if contents.is_empty() || contents == " " {
-                continue;
-            }
-            let (fg, _) = cell_colors(cell);
+            let (fg, _) = row_colors[x as usize];
             let color = if cell.dim() {
                 fg.gamma_multiply(0.6)
             } else {
                 fg
             };
+            let ascii = contents.is_empty()
+                || contents == " "
+                || (contents.len() == 1 && contents.as_bytes()[0].is_ascii());
+            if ascii {
+                let ch = contents.chars().next().unwrap_or(' ');
+                if run_end > run_start
+                    && (color != run_color
+                        || cell.bold() != run_bold
+                        || cell.underline() != run_underline)
+                {
+                    paint_terminal_run(
+                        painter,
+                        origin,
+                        run_start,
+                        run_end,
+                        y_px,
+                        cell_w,
+                        cell_h,
+                        std::mem::take(&mut run_text),
+                        font,
+                        run_color,
+                        run_bold,
+                        run_underline,
+                    );
+                    run_start = 0;
+                    run_end = 0;
+                }
+                if run_end == run_start {
+                    run_start = x;
+                    run_color = color;
+                    run_bold = cell.bold();
+                    run_underline = cell.underline();
+                }
+                run_text.push(ch);
+                run_end = x + 1;
+                continue;
+            }
+
+            // Non-ASCII/wide glyph: flush the current ASCII run first.
+            if run_end > run_start {
+                paint_terminal_run(
+                    painter,
+                    origin,
+                    run_start,
+                    run_end,
+                    y_px,
+                    cell_w,
+                    cell_h,
+                    std::mem::take(&mut run_text),
+                    font,
+                    run_color,
+                    run_bold,
+                    run_underline,
+                );
+                run_start = 0;
+                run_end = 0;
+            }
+            if contents.is_empty() || contents == " " {
+                continue;
+            }
+            let x_px = origin.x + x as f32 * cell_w;
             let pos = Pos2::new(x_px, y_px + cell_h * 0.5);
-            // Wide (CJK/etc.) glyphs are scaled down when the fallback font is
-            // wider than two cells, keeping subsequent columns aligned.
             let mut glyph_font = font.clone();
             if cell.is_wide() {
                 let probe = painter.layout_no_wrap(contents.to_string(), font.clone(), color);
@@ -9762,6 +10341,22 @@ fn draw_screen(
                     Stroke::new(1.0_f32, color),
                 );
             }
+        }
+        if run_end > run_start {
+            paint_terminal_run(
+                painter,
+                origin,
+                run_start,
+                run_end,
+                y_px,
+                cell_w,
+                cell_h,
+                std::mem::take(&mut run_text),
+                font,
+                run_color,
+                run_bold,
+                run_underline,
+            );
         }
     }
 
@@ -10386,6 +10981,171 @@ mod tests {
     }
 
     #[test]
+    fn settings_validation_preserves_font_overrides_and_cancel_reverts_preview() {
+        let mut draft = AppSettings::default();
+        draft.env.push(EnvVar {
+            name: "1BAD".into(),
+            value: "x".into(),
+        });
+        assert_eq!(
+            validate_settings(&draft).map(|(tab, _)| tab),
+            Some(SettingsTab::Terminal)
+        );
+        draft.env.clear();
+        draft.mcp_servers.push(McpServerConfig {
+            name: "srv".into(),
+            transport: "http".into(),
+            url: "example.com/mcp".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            validate_settings(&draft).map(|(tab, _)| tab),
+            Some(SettingsTab::Mcp)
+        );
+        draft.mcp_servers[0].url = "https://example.com/mcp".into();
+        assert!(validate_settings(&draft).is_none());
+        draft.mcp_servers.push(draft.mcp_servers[0].clone());
+        assert_eq!(
+            validate_settings(&draft).map(|(tab, _)| tab),
+            Some(SettingsTab::Mcp)
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-settings-polish.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            vec![local_spec(1, "ps"), local_spec(2, "ps2")],
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.change_active_font(2.0);
+        assert_eq!(app.sessions[0].font_size, 17.0);
+        let mut saved = AppSettings::default();
+        saved.font_size = 20.0;
+        saved.theme = AppTheme::Light;
+        app.apply_settings_draft(saved).unwrap();
+        assert_eq!(app.sessions[0].font_size, 17.0, "override preserved");
+        assert_eq!(app.sessions[1].font_size, 20.0, "new default applied");
+        let loaded = Config::load(&cfg).unwrap();
+        assert_eq!(loaded.settings.font_size, 20.0);
+        assert_eq!(loaded.settings.theme, AppTheme::Light);
+        assert_eq!(loaded.ui.font_sizes.get("ps").copied(), Some(17.0));
+
+        // Escape from Settings discards the draft preview and restores the
+        // saved theme; the same key closes a regular tool dialog.
+        app.settings.theme = AppTheme::Dark;
+        app.open_settings_dialog();
+        app.tools.settings_draft.theme = AppTheme::Light;
+        let ctx = egui::Context::default();
+        configure_style(&ctx, AppTheme::Light);
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc, |ctx| app.show_tool_dialogs(ctx));
+        assert!(!app.tools.settings_open);
+        assert_eq!(app.tools.settings_draft.theme, AppTheme::Dark);
+        assert!(!is_light_theme());
+        app.tools.mcp_open = true;
+        let esc = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(esc, |ctx| app.show_tool_dialogs(ctx));
+        assert!(!app.tools.mcp_open);
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn ascii_terminal_rows_batch_into_style_runs() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            100,
+        );
+        parser.process(b"plain ascii terminal row for batching\r\n");
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    draw_screen(
+                        ui.painter(),
+                        rect,
+                        parser.screen(),
+                        &FontId::monospace(15.0),
+                        8.0,
+                        18.0,
+                        true,
+                    );
+                });
+            },
+        );
+        let text_shapes = output
+            .shapes
+            .iter()
+            .filter(|cs| matches!(cs.shape, egui::Shape::Text(_)))
+            .count();
+        assert!(
+            (1..=3).contains(&text_shapes),
+            "one ASCII row should batch into few text shapes, got {text_shapes}"
+        );
+    }
+
+    #[test]
+    fn word_and_row_selection_bounds() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(4).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            100,
+        );
+        parser.process(b"echo hello_world /tmp/a.txt 123\r\n");
+        let screen = parser.screen();
+        let (a, b) = word_bounds_at(screen, 0, 7).expect("word bounds");
+        assert_eq!(selection_text(screen, a, b).as_deref(), Some("hello_world"));
+        let (a, b) = word_bounds_at(screen, 0, 22).expect("path bounds");
+        assert_eq!(selection_text(screen, a, b).as_deref(), Some("/tmp/a.txt"));
+        assert!(
+            word_bounds_at(screen, 0, 4).is_none(),
+            "space is not a word"
+        );
+        let (a, b) = row_bounds_at(screen, 0, 0).expect("row bounds");
+        assert_eq!(
+            selection_text(screen, a, b).as_deref(),
+            Some("echo hello_world /tmp/a.txt 123")
+        );
+    }
+
+    #[test]
     fn editor_validates_profile() {
         let mut ed = EditorState::new();
         assert!(ed.to_profile().is_err(), "empty name must fail");
@@ -10525,6 +11285,162 @@ mod tests {
                 env: Default::default(),
             }),
         }
+    }
+
+    fn fake_session(id: usize, name: &str) -> GuiSession {
+        let (in_tx, _in_rx) = mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = mpsc::unbounded_channel();
+        let parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(24).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            1_000,
+            term::QueryResponder::new(in_tx.clone()),
+        );
+        GuiSession {
+            id,
+            name: name.into(),
+            status: "running".into(),
+            detail: "Local · test".into(),
+            parser,
+            in_tx,
+            resize_tx,
+            close_tx,
+            closed: false,
+            scroll: 0,
+            profile_idx: None,
+            last_output: Instant::now(),
+            spoken_seen: HashSet::new(),
+            voice_primed: false,
+            output_text: String::new(),
+            output_version: 0,
+            voice_output_at: None,
+            osc: OscScanner::new(),
+            shell_state: ShellState::default(),
+            font_size: 15.0,
+            keypad_app: false,
+            keypad_pending_esc: false,
+        }
+    }
+
+    #[test]
+    fn session_index_and_background_output_repaint_policy() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-perfindex.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.sessions.push(fake_session(10, "visible"));
+        app.sessions.push(fake_session(20, "background"));
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(10));
+        app.active = Some(10);
+        assert_eq!(app.session_pos(10), Some(0));
+        assert_eq!(app.session_pos(20), Some(1));
+        assert!(app.is_session_visible(10));
+        assert!(!app.is_session_visible(20));
+
+        app.out_tx
+            .send((20, SessionMsg::Output(b"background line\r\n".to_vec())))
+            .unwrap();
+        assert!(
+            !app.drain_messages(),
+            "background output should wait for the regular poll cadence"
+        );
+        assert!(app.sessions[1].output_text.contains("background line"));
+        assert_eq!(app.sessions[1].output_version, 1);
+
+        app.out_tx
+            .send((
+                10,
+                SessionMsg::Output(b"\x1b[31mvisible\x1b[0m\r\n".to_vec()),
+            ))
+            .unwrap();
+        assert!(app.drain_messages(), "visible output repaints immediately");
+        assert!(app.sessions[0].output_text.contains("visible"));
+        assert!(!app.sessions[0].output_text.contains("\x1b"));
+
+        // Reordering and closing keep id → index lookups accurate.
+        app.reorder_tab(20, -1);
+        assert_eq!(app.session_pos(20), Some(0));
+        assert_eq!(app.session_pos(10), Some(1));
+        app.close_session(10);
+        assert_eq!(app.session_pos(10), None);
+        assert_eq!(app.session_pos(20), Some(0));
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn search_dialog_reuses_cached_hits_until_output_changes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-searchcache.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let mut session = fake_session(1, "s");
+        session.output_text.push_str("alpha\nneedle here\n");
+        session.output_version = 7;
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.active = Some(1);
+        app.tools.search_open = true;
+        app.tools.search_query = "needle".into();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_search_dialog(ctx);
+        });
+        assert_eq!(app.tools.search_cache_hits.len(), 1);
+        assert_eq!(app.tools.search_cache_version, 7);
+        // Same output version (and query) must reuse the cache even if the
+        // backing text is temporarily different.
+        app.sessions[0].output_text.clear();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_search_dialog(ctx);
+        });
+        assert_eq!(
+            app.tools.search_cache_hits.len(),
+            1,
+            "cache should be reused"
+        );
+        app.sessions[0].output_version += 1;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_search_dialog(ctx);
+        });
+        assert!(
+            app.tools.search_cache_hits.is_empty(),
+            "version invalidates cache"
+        );
+        let _ = std::fs::remove_file(&cfg);
     }
 
     #[test]
