@@ -105,9 +105,30 @@ pub struct Config {
     pub tunnels: Vec<crate::tunnel::TunnelConfig>,
 }
 
+/// Portable mode: if `portable.txt` or `deckterm.toml` sits next to the
+/// executable, config lives there instead of the per-user config directory.
+fn portable_path_in(dir: &Path) -> Option<PathBuf> {
+    (dir.join("portable.txt").exists() || dir.join("deckterm.toml").exists())
+        .then(|| dir.join("deckterm.toml"))
+}
+
 impl Config {
-    /// Default config path, platform aware.
+    /// Default config path, platform aware. Portable builds keep `deckterm.toml`
+    /// beside the executable; `DECKTERM_CONFIG` and `--config` override it.
     pub fn default_path() -> PathBuf {
+        if let Ok(p) = std::env::var("DECKTERM_CONFIG") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            if let Some(p) = portable_path_in(&dir) {
+                return p;
+            }
+        }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("deckterm")
@@ -226,6 +247,20 @@ mod tests {
         assert_eq!(loaded.profiles[0].name, "prod");
         let _ = cfg;
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn portable_path_detects_marker_or_config_next_to_binary() {
+        let dir = std::env::temp_dir().join(format!("deckterm-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(portable_path_in(&dir).is_none());
+        std::fs::write(dir.join("portable.txt"), "").unwrap();
+        assert_eq!(portable_path_in(&dir), Some(dir.join("deckterm.toml")));
+        std::fs::remove_file(dir.join("portable.txt")).unwrap();
+        std::fs::write(dir.join("deckterm.toml"), "").unwrap();
+        assert_eq!(portable_path_in(&dir), Some(dir.join("deckterm.toml")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

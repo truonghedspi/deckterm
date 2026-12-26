@@ -222,6 +222,15 @@ Requires the MSVC Rust toolchain (rustup default on Windows). No NASM, no
 OpenSSH, no C dependencies: the SSH crypto backend is `ring` and syntax
 highlighting uses `syntect`'s pure-Rust `fancy-regex` backend.
 
+### Portable build
+
+The GitHub release ships `deckterm-v0.1.0-windows-x64-portable.zip`: extract it
+anywhere and run `deckterm.exe`. Because `portable.txt` / `deckterm.toml` sit
+next to the executable, deckterm keeps its configuration and session state
+(`deckterm.toml`, `deckterm.history.toml`, `deckterm.ai.json`,
+`deckterm.approvals.json`, `deckterm.monitor.json`) in that folder instead of
+`%APPDATA%`. `DECKTERM_CONFIG` or `--config PATH` still override the location.
+
 ## Configure
 
 First run writes a starter template to:
