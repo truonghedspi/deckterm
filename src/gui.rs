@@ -119,7 +119,7 @@ fn fg_color() -> Color32 {
 fn bg_color() -> Color32 {
     pick(
         Color32::from_rgb(0x10, 0x17, 0x22),
-        Color32::from_rgb(0xfb, 0xfc, 0xfe),
+        Color32::from_rgb(0xed, 0xf1, 0xf5),
     )
 }
 fn accent_color() -> Color32 {
@@ -131,55 +131,55 @@ fn accent_color() -> Color32 {
 fn app_bg() -> Color32 {
     pick(
         Color32::from_rgb(0x0d, 0x11, 0x17),
-        Color32::from_rgb(0xf3, 0xf5, 0xf9),
+        Color32::from_rgb(0xe6, 0xeb, 0xf2),
     )
 }
 fn panel_bg() -> Color32 {
     pick(
         Color32::from_rgb(0x13, 0x1a, 0x24),
-        Color32::from_rgb(0xff, 0xff, 0xff),
+        Color32::from_rgb(0xf4, 0xf6, 0xf9),
     )
 }
 fn card_bg() -> Color32 {
     pick(
         Color32::from_rgb(0x15, 0x1e, 0x2b),
-        Color32::from_rgb(0xee, 0xf2, 0xf8),
+        Color32::from_rgb(0xe9, 0xee, 0xf5),
     )
 }
 fn border_color() -> Color32 {
     pick(
         Color32::from_rgb(0x1f, 0x29, 0x37),
-        Color32::from_rgb(0xc9, 0xd3, 0xe0),
+        Color32::from_rgb(0xb8, 0xc4, 0xd4),
     )
 }
 fn row_hover() -> Color32 {
     pick(
         Color32::from_rgb(0x1a, 0x24, 0x32),
-        Color32::from_rgb(0xe8, 0xee, 0xf7),
+        Color32::from_rgb(0xe2, 0xe8, 0xf0),
     )
 }
 fn row_active() -> Color32 {
     pick(
         Color32::from_rgb(0x1c, 0x2c, 0x45),
-        Color32::from_rgb(0xd8, 0xe5, 0xf6),
+        Color32::from_rgb(0xd0, 0xdd, 0xf0),
     )
 }
 fn text_color() -> Color32 {
     pick(
         Color32::from_rgb(0xe6, 0xed, 0xf3),
-        Color32::from_rgb(0x1c, 0x24, 0x30),
+        Color32::from_rgb(0x17, 0x20, 0x2b),
     )
 }
 fn text_dim() -> Color32 {
     pick(
         Color32::from_rgb(0x8b, 0x98, 0xaa),
-        Color32::from_rgb(0x55, 0x61, 0x70),
+        Color32::from_rgb(0x47, 0x55, 0x69),
     )
 }
 fn text_faint() -> Color32 {
     pick(
         Color32::from_rgb(0x5b, 0x67, 0x78),
-        Color32::from_rgb(0x7a, 0x87, 0x96),
+        Color32::from_rgb(0x64, 0x74, 0x8b),
     )
 }
 fn green_color() -> Color32 {
@@ -267,11 +267,67 @@ fn resolve_color(c: vt100::Color, default: Color32) -> Color32 {
     }
 }
 
+fn srgb_luminance(c: Color32) -> f32 {
+    fn linear(v: u8) -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = srgb_luminance(a);
+    let lb = srgb_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Light-theme terminals still receive dark-palette output from CLI tools
+/// (truecolor white, 256-color light grays, bright backgrounds). Keep those
+/// readable: soften near-white backgrounds and darken low-contrast glyphs.
+fn adapt_light_terminal_colors(fg: Color32, bg: Color32) -> (Color32, Color32) {
+    const MIN_CONTRAST: f32 = 4.5;
+    const DARK_TEXT: Color32 = Color32::from_rgb(0x17, 0x20, 0x2b);
+    const LIGHT_TEXT: Color32 = Color32::from_rgb(0xe6, 0xed, 0xf3);
+
+    let default_bg = bg_color();
+    let mut bg = bg;
+    if bg != default_bg && srgb_luminance(bg) > 0.82 {
+        bg = blend_color(bg, Color32::from_rgb(0xd7, 0xde, 0xe6), 0.75);
+    }
+    if contrast_ratio(fg, bg) >= MIN_CONTRAST {
+        return (fg, bg);
+    }
+    let target = if srgb_luminance(bg) > 0.35 {
+        DARK_TEXT
+    } else {
+        LIGHT_TEXT
+    };
+    for step in 1..=10 {
+        let candidate = blend_color(fg, target, step as f32 / 10.0);
+        if contrast_ratio(candidate, bg) >= MIN_CONTRAST {
+            return (candidate, bg);
+        }
+    }
+    (target, bg)
+}
+
 fn cell_colors(cell: &vt100::Cell) -> (Color32, Color32) {
     let mut fg = resolve_color(cell.fgcolor(), fg_color());
     let mut bg = resolve_color(cell.bgcolor(), bg_color());
     if cell.inverse() {
         std::mem::swap(&mut fg, &mut bg);
+    }
+    if is_light_theme() {
+        return adapt_light_terminal_colors(fg, bg);
     }
     (fg, bg)
 }
@@ -859,7 +915,7 @@ fn status_color(status: &str, error: bool) -> Color32 {
     } else if status == "running" {
         green_color()
     } else if status == "closed" {
-        Color32::from_rgb(0x8b, 0x98, 0xaa)
+        text_dim()
     } else {
         orange_color()
     }
@@ -1416,17 +1472,16 @@ fn configure_style(ctx: &egui::Context, theme: AppTheme) {
         egui::Visuals::dark()
     };
     if light {
-        visuals.panel_fill = Color32::from_rgb(0xf3, 0xf5, 0xf9);
-        visuals.window_fill = Color32::from_rgb(0xff, 0xff, 0xff);
-        visuals.extreme_bg_color = Color32::from_rgb(0xe8, 0xed, 0xf5);
-        visuals.faint_bg_color = Color32::from_rgb(0xe9, 0xee, 0xf6);
-        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xc9, 0xd3, 0xe0));
-        visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(0xc9, 0xd3, 0xe0));
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xe6, 0xeb, 0xf3);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xd8, 0xe2, 0xf0);
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0xc8, 0xd8, 0xef);
-        visuals.override_text_color = Some(Color32::from_rgb(0x1c, 0x24, 0x30));
+        visuals.panel_fill = app_bg();
+        visuals.window_fill = panel_bg();
+        visuals.extreme_bg_color = bg_color();
+        visuals.faint_bg_color = row_hover();
+        visuals.window_stroke = Stroke::new(1.0_f32, border_color());
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border_color());
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xdd, 0xe4, 0xee);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xd2, 0xdc, 0xe8);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0xc4, 0xd2, 0xe4);
+        visuals.override_text_color = Some(text_color());
     } else {
         visuals.panel_fill = app_bg();
         visuals.window_fill = card_bg();
@@ -9362,20 +9417,16 @@ impl GuiApp {
                                                     action_icon(it.action),
                                                     15.0,
                                                     if selected {
-                                                        Color32::WHITE
+                                                        text_color()
                                                     } else {
                                                         text_dim()
                                                     },
                                                 );
                                                 ui.add_space(2.0);
                                                 ui.label(
-                                                    RichText::new(&it.label).size(13.0).color(
-                                                        if selected {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            Color32::from_rgb(0xc9, 0xd3, 0xdf)
-                                                        },
-                                                    ),
+                                                    RichText::new(&it.label)
+                                                        .size(13.0)
+                                                        .color(text_color()),
                                                 );
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
@@ -9724,11 +9775,12 @@ fn draw_screen(
             ),
             Vec2::new(cell_w, cell_h),
         );
-        painter.rect_filled(
-            cr,
-            0.0,
-            Color32::from_rgba_unmultiplied(0xe6, 0xed, 0xf3, 150),
-        );
+        let cursor_fill = if is_light_theme() {
+            Color32::from_rgba_unmultiplied(0x17, 0x20, 0x2b, 90)
+        } else {
+            Color32::from_rgba_unmultiplied(0xe6, 0xed, 0xf3, 150)
+        };
+        painter.rect_filled(cr, 0.0, cursor_fill);
     }
 }
 
@@ -9781,11 +9833,7 @@ fn draw_session_row(
         },
     );
     let dot = Pos2::new(tile.right() - 2.0, tile.bottom() - 2.0);
-    let dot_color = if is_open {
-        green_color()
-    } else {
-        Color32::from_rgb(0x6b, 0x74, 0x84)
-    };
+    let dot_color = if is_open { green_color() } else { text_dim() };
     ui.painter()
         .circle_filled(dot, 4.4, if is_active { row_active() } else { panel_bg() });
     ui.painter().circle_filled(dot, 3.0, dot_color);
@@ -9794,11 +9842,7 @@ fn draw_session_row(
     let btn_area = 68.0;
     let max_chars = (((rect.right() - btn_area - text_left) / 7.6).floor() as usize).max(4);
     let name = truncate_chars(&p.name, max_chars);
-    let name_color = if is_active {
-        Color32::from_rgb(0xf5, 0xf8, 0xff)
-    } else {
-        Color32::from_rgb(0xd8, 0xdd, 0xe6)
-    };
+    let name_color = text_color();
     ui.painter().text(
         Pos2::new(text_left, rect.top() + 15.0),
         Align2::LEFT_CENTER,
@@ -9875,7 +9919,7 @@ fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &m
         Align2::LEFT_CENTER,
         truncate_chars(&ws.name, max_chars),
         FontId::proportional(12.5),
-        Color32::from_rgb(0xd8, 0xdd, 0xe6),
+        text_color(),
     );
     let sub = if ws.sessions.is_empty() {
         "no sessions".to_string()
@@ -9966,11 +10010,7 @@ fn draw_history_row(
         Align2::LEFT_CENTER,
         truncate_chars(&row.command.replace('\n', " "), max_cmd),
         FontId::monospace(11.5),
-        if selected {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(0xc9, 0xd3, 0xdf)
-        },
+        text_color(),
     );
     let meta = format!(
         "{} · {}",
@@ -10286,6 +10326,35 @@ mod tests {
         configure_style(&ctx, AppTheme::Dark);
         assert!(!is_light_theme());
         assert_eq!(idx_to_color(1), Color32::from_rgb(197, 15, 31));
+    }
+
+    #[test]
+    fn light_theme_adapts_terminal_colors_for_contrast() {
+        LIGHT_THEME.with(|c| c.set(true));
+        let bg = bg_color();
+        let (fg, out_bg) = adapt_light_terminal_colors(Color32::WHITE, bg);
+        assert!(contrast_ratio(fg, out_bg) >= 4.5);
+        assert_eq!(out_bg, bg, "default background must stay untouched");
+
+        // White on an explicit near-white background: both softened and dark.
+        let (fg, bg2) = adapt_light_terminal_colors(Color32::WHITE, Color32::WHITE);
+        assert!(contrast_ratio(fg, bg2) >= 4.5);
+        assert!(srgb_luminance(bg2) < 0.85);
+
+        // White text on an intentional dark strip stays white.
+        let dark = Color32::from_rgb(0x10, 0x10, 0x10);
+        let (fg, out_bg) = adapt_light_terminal_colors(Color32::WHITE, dark);
+        assert_eq!(fg, Color32::WHITE);
+        assert_eq!(out_bg, dark);
+
+        // Light-theme UI palette keeps readable dark text on soft surfaces.
+        assert!(
+            srgb_luminance(bg) < 0.88,
+            "light terminal bg should be soft"
+        );
+        assert!(contrast_ratio(text_color(), panel_bg()) >= 7.0);
+        assert!(contrast_ratio(text_dim(), panel_bg()) >= 4.5);
+        LIGHT_THEME.with(|c| c.set(false));
     }
 
     #[test]
