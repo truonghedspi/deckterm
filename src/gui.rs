@@ -10248,6 +10248,17 @@ mod tests {
     }
 
     #[test]
+    fn configure_style_preview_and_restore() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx, AppTheme::Light);
+        assert!(is_light_theme());
+        assert_eq!(idx_to_color(1), Color32::from_rgb(185, 28, 28));
+        configure_style(&ctx, AppTheme::Dark);
+        assert!(!is_light_theme());
+        assert_eq!(idx_to_color(1), Color32::from_rgb(197, 15, 31));
+    }
+
+    #[test]
     fn editor_validates_profile() {
         let mut ed = EditorState::new();
         assert!(ed.to_profile().is_err(), "empty name must fail");
