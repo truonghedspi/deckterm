@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use crate::agent::{self, AgentKind};
 use crate::ai::{self, ChatMessage};
 use crate::app::{SessionKind, SessionMsg, SessionSpec};
+use crate::attention::{self, AttentionDetector, AttentionKind, AttentionSignal, AttentionSource};
 use crate::aws_sso;
 use crate::config::{self, Config, Profile, UiState, Workspace};
 use crate::ec2;
@@ -38,7 +39,7 @@ use crate::{mux, pty, ssh, term};
 fn system_beep(freq_hz: u32, ms: u32) {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("powershell")
+        let _ = crate::process::hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -69,7 +70,7 @@ fn system_toast(title: &str, body: &str) {
             "$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime];              $doc = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new();              $doc.LoadXml('{}');              $toast = [Windows.UI.Notifications.ToastNotification]::new($doc);              try {{ [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('deckterm').Show($toast) }} catch {{}}",
             xml.replace('\'', "''")
         );
-        let _ = std::process::Command::new("powershell")
+        let _ = crate::process::hidden_command("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -201,6 +202,28 @@ fn attention_fg() -> Color32 {
         Color32::WHITE
     } else {
         Color32::from_rgb(0x1b, 0x14, 0x03)
+    }
+}
+fn attention_color(kind: AttentionKind) -> Color32 {
+    match kind {
+        AttentionKind::InputNeeded => orange_color(),
+        AttentionKind::Error => red_color(),
+        AttentionKind::Finished => green_color(),
+        AttentionKind::None => text_dim(),
+    }
+}
+fn attention_fg_for(kind: AttentionKind) -> Color32 {
+    if kind == AttentionKind::Error && !is_light_theme() {
+        Color32::from_rgb(0x1b, 0x0b, 0x0b)
+    } else {
+        attention_fg()
+    }
+}
+fn attention_mark(kind: AttentionKind) -> &'static str {
+    match kind {
+        AttentionKind::Finished => "✓",
+        AttentionKind::InputNeeded | AttentionKind::Error => "!",
+        AttentionKind::None => "",
     }
 }
 fn red_color() -> Color32 {
@@ -385,21 +408,23 @@ struct GuiSession {
     keypad_app: bool,
     /// Last byte was ESC while scanning for keypad mode (chunk boundary).
     keypad_pending_esc: bool,
-    /// A bash/agent turn has finished and the user has not reviewed it yet.
-    needs_attention: bool,
-    /// Whether the startup shell banner has been ignored once.
-    attention_primed: bool,
-    /// New output has arrived since the last attention scan.
-    attention_pending: bool,
-    /// The user has typed/sent into this session (startup output is ignored).
-    user_has_input: bool,
+    /// Smart background-attention state machine (see `attention` module).
+    attention: AttentionDetector,
+    /// Last `output_version` evaluated by the screen scanner.
+    attention_scanned_version: u64,
+    /// When to re-evaluate the same output version after its quiet window.
+    attention_recheck_at: Option<Instant>,
 }
 
 impl GuiSession {
-    fn acknowledge_attention(&mut self) {
-        self.needs_attention = false;
-        self.attention_pending = false;
-        self.attention_primed = true;
+    #[cfg(test)]
+    fn needs_attention(&self) -> bool {
+        self.attention.has_attention()
+    }
+
+    #[cfg(test)]
+    fn attention_kind(&self) -> AttentionKind {
+        self.attention.kind()
     }
 }
 
@@ -560,6 +585,10 @@ struct EditorState {
     shell_preset: String,
     local: bool,
     env: Vec<EnvVar>,
+    /// Free-form environment label for grouping (e.g. SIT, UAT, PROD).
+    environment: String,
+    /// Directory the session starts in (empty = default).
+    start_dir: String,
     error: Option<String>,
 }
 
@@ -578,6 +607,8 @@ impl EditorState {
             shell_preset: "cmd".into(),
             local: false,
             env: Vec::new(),
+            environment: String::new(),
+            start_dir: String::new(),
             error: None,
         }
     }
@@ -607,6 +638,8 @@ impl EditorState {
                     value: v.clone(),
                 })
                 .collect(),
+            environment: p.environment_label().unwrap_or("").to_string(),
+            start_dir: p.start_directory().unwrap_or("").to_string(),
             error: None,
         }
     }
@@ -668,6 +701,8 @@ impl EditorState {
                 .filter(|e| AppSettings::valid_env_name(&e.name))
                 .map(|e| (e.name.trim().to_string(), e.value.clone()))
                 .collect(),
+            environment: opt(&self.environment),
+            start_dir: opt(&self.start_dir),
         })
     }
 }
@@ -822,12 +857,14 @@ fn layout_icon(preset: LayoutPreset) -> Icon {
 fn action_icon(action: UiAction) -> Icon {
     match action {
         UiAction::OpenProfile(_) => Icon::Terminal,
+        UiAction::ToggleEnv(_) => Icon::ChevronDown,
         UiAction::EditProfile(_) | UiAction::EditWorkspace(_) => Icon::Edit,
         UiAction::DeleteProfile(_) | UiAction::DeleteWorkspace(_) => Icon::Trash,
         UiAction::NewProfile | UiAction::NewTab => Icon::Plus,
         UiAction::FocusTab(_) => Icon::Terminal,
         UiAction::CloseTab(_) => Icon::Close,
         UiAction::ClearAttention(_) => Icon::Bell,
+        UiAction::SnoozeAttention(_) => Icon::Clock,
         UiAction::ToggleSidebar => Icon::Sidebar,
         UiAction::OpenPalette | UiAction::OpenSearch => Icon::Search,
         UiAction::ToggleVoice => Icon::Mic,
@@ -908,8 +945,11 @@ enum UiAction {
     DeleteProfile(usize),
     NewProfile,
     NewTab,
+    /// Expand/collapse a sidebar environment group (`env_key(label)`).
+    ToggleEnv(u64),
     FocusTab(usize),
     ClearAttention(usize),
+    SnoozeAttention(usize),
     CloseTab(usize),
     ToggleSidebar,
     OpenPalette,
@@ -945,7 +985,10 @@ enum UiAction {
     OpenTunnel(usize),
     ImportSshConfig,
     ExportSessionLog,
-    ReorderTab { id: usize, delta: isize },
+    ReorderTab {
+        id: usize,
+        delta: isize,
+    },
     ReconnectSession(usize),
     LayoutPreset(LayoutPreset),
 }
@@ -1068,9 +1111,15 @@ async fn load_agent_state(profile: &Profile, repo: &str) -> Result<AgentLoad, St
             .unwrap_or_default()
     };
     let mut log_usage = HashMap::new();
+    let mut log_attention = HashMap::new();
     for kind in [agent::AgentKind::Claude, agent::AgentKind::Codex] {
-        if let Ok(Some(u)) = agent::usage_from_logs(profile, kind).await {
-            log_usage.insert(kind.key().to_string(), u);
+        if let Ok((usage, attention)) = agent::log_state(profile, kind).await {
+            if let Some(u) = usage {
+                log_usage.insert(kind.key().to_string(), u);
+            }
+            if let Some(a) = attention {
+                log_attention.insert(kind.key().to_string(), a);
+            }
         }
     }
     Ok(AgentLoad {
@@ -1078,6 +1127,7 @@ async fn load_agent_state(profile: &Profile, repo: &str) -> Result<AgentLoad, St
         captures,
         worktrees,
         log_usage,
+        log_attention,
     })
 }
 
@@ -1087,6 +1137,7 @@ struct AgentLoad {
     captures: HashMap<String, String>,
     worktrees: Vec<agent::Worktree>,
     log_usage: HashMap<String, agent::AgentUsage>,
+    log_attention: HashMap<String, AttentionSignal>,
 }
 
 /// Working copy of a port-forwarding rule in the tunnel editor.
@@ -1120,6 +1171,7 @@ enum SettingsTab {
     #[default]
     Appearance,
     Terminal,
+    Attention,
     Monitoring,
     Templates,
     Ai,
@@ -1127,9 +1179,10 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 6] = [
+    const ALL: [SettingsTab; 7] = [
         SettingsTab::Appearance,
         SettingsTab::Terminal,
+        SettingsTab::Attention,
         SettingsTab::Monitoring,
         SettingsTab::Templates,
         SettingsTab::Ai,
@@ -1140,6 +1193,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Appearance => "Appearance",
             SettingsTab::Terminal => "Terminal",
+            SettingsTab::Attention => "Attention",
             SettingsTab::Monitoring => "Monitoring",
             SettingsTab::Templates => "Templates",
             SettingsTab::Ai => "AI assistant",
@@ -1655,6 +1709,16 @@ impl PaneGeom {
     }
 }
 
+/// Newly raised attention transition waiting to be delivered to sound/toast/
+/// speech channels by the update loop (kept separate so detector unit tests
+/// never spawn OS helpers).
+#[derive(Debug, Clone)]
+struct AttentionNotice {
+    name: String,
+    kind: AttentionKind,
+    reason: String,
+}
+
 pub struct GuiApp {
     rt: tokio::runtime::Runtime,
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
@@ -1695,6 +1759,8 @@ pub struct GuiApp {
     /// Project workspaces grouping saved sessions.
     workspaces: Vec<Workspace>,
     workspace_editor: Option<WorkspaceEditor>,
+    /// Collapsed environment groups in the sidebar (keyed by [`env_key`]).
+    collapsed_envs: HashSet<u64>,
     /// Remote tmux session manager dialog.
     tmux_ui: TmuxUi,
     /// Terminal mouse text selection (drag to select, auto-copy on release).
@@ -1726,6 +1792,8 @@ pub struct GuiApp {
     sidebar_width: f32,
     /// Error log written beside the config file.
     log_path: PathBuf,
+    /// Attention transitions awaiting notification delivery.
+    pending_attention_notices: Vec<AttentionNotice>,
 }
 
 impl GuiApp {
@@ -1775,6 +1843,7 @@ impl GuiApp {
             typing: LineTracker::default(),
             workspaces,
             workspace_editor: None,
+            collapsed_envs: HashSet::new(),
             tmux_ui: TmuxUi::new(),
             selection: None,
             pane_geoms: HashMap::new(),
@@ -1790,6 +1859,7 @@ impl GuiApp {
             last_activity: Instant::now(),
             sidebar_width: ui_state.sidebar_width.unwrap_or(252.0).clamp(200.0, 460.0),
             log_path,
+            pending_attention_notices: Vec::new(),
         };
         app.voice.open = ui_state.voice_open.unwrap_or(true);
         app.tools.ai_history = ai::load_history(&config::state_path(&app.cfg_path, "ai.json"));
@@ -1835,7 +1905,7 @@ impl GuiApp {
         let Some(idx) = self.session_pos(id) else {
             return;
         };
-        self.sessions[idx].acknowledge_attention();
+        self.sessions[idx].attention.on_focus();
         self.last_activity = Instant::now();
         let mut changed = false;
         if let Some(layout) = self.layout.clone() {
@@ -1868,39 +1938,123 @@ impl GuiApp {
 
     fn clear_attention(&mut self, id: usize) {
         if let Some(idx) = self.session_pos(id) {
-            self.sessions[idx].acknowledge_attention();
+            self.sessions[idx].attention.acknowledge();
         }
     }
 
-    /// Detect terminals that finished producing output and still need review.
-    /// All sessions are scanned, not only the active pane, so background agent
-    /// tabs get an actionable badge; the initial shell banner is primed once
-    /// and never marked.
-    fn update_attention(&mut self) -> bool {
-        const QUIET: Duration = Duration::from_millis(700);
-        let now = Instant::now();
-        let mut changed = false;
-        for s in &mut self.sessions {
-            if s.closed {
-                continue;
-            }
-            if !s.attention_primed {
-                if s.output_version > 0 && now.saturating_duration_since(s.last_output) >= QUIET {
-                    s.attention_primed = true;
-                    s.attention_pending = false;
+    /// Mute notifications for this session until the user submits new input.
+    fn snooze_attention(&mut self, id: usize) {
+        if let Some(idx) = self.session_pos(id) {
+            self.sessions[idx].attention.snooze();
+        }
+    }
+
+    /// Deliver queued attention transitions to optional OS cues (beep, toast,
+    /// spoken summary). The badge itself is already visible in the UI.
+    fn flush_attention_notices(&mut self) {
+        let notices = std::mem::take(&mut self.pending_attention_notices);
+        if notices.is_empty() {
+            return;
+        }
+        let cfg = self.settings.attention.clone();
+        for n in notices {
+            if n.kind.is_urgent() {
+                if !cfg.notify_input {
+                    continue;
                 }
-                continue;
+                if cfg.beep_input {
+                    system_beep(880, 140);
+                }
+                if cfg.toast_input {
+                    system_toast(
+                        &format!("deckterm — {}", n.name),
+                        &format!("{}: {}", n.kind.label(), n.reason),
+                    );
+                }
+                if cfg.speak_input {
+                    let voice = self.voice.selected_voice.clone();
+                    self.voice.tts.speak(
+                        format!("{}: {}. {}", n.kind.label(), n.name, n.reason),
+                        true,
+                        &voice,
+                        self.voice.rate,
+                    );
+                }
+            } else if n.kind == AttentionKind::Finished && cfg.notify_finished {
+                if cfg.beep_finished {
+                    system_beep(660, 110);
+                }
+                if cfg.toast_finished {
+                    system_toast(
+                        &format!("deckterm — {}", n.name),
+                        &format!("Finished: {}", n.reason),
+                    );
+                }
             }
-            if s.attention_pending
-                && s.user_has_input
-                && now.saturating_duration_since(s.last_output) >= QUIET
-            {
-                s.attention_pending = false;
-                if !s.needs_attention {
-                    s.needs_attention = true;
+        }
+    }
+
+    /// Evaluate smart, evidence-based attention for background sessions.
+    /// Strong signals (OSC 133 exit, notifications, bell) are processed when
+    /// output arrives; this pass evaluates the screen only after a quiet
+    /// debounce and only when a new output version has arrived. Focused
+    /// sessions are never badged.
+    fn update_attention(&mut self) -> bool {
+        let now = Instant::now();
+        let active = self.active;
+        let cfg = &self.settings.attention;
+        let mut changed = false;
+        let mut notices: Vec<AttentionNotice> = Vec::new();
+        for s in &mut self.sessions {
+            if Some(s.id) == active {
+                if s.attention.has_attention() {
+                    s.attention.on_focus();
                     changed = true;
                 }
+                continue;
             }
+            if s.closed || s.attention.snoozed() || !cfg.enabled {
+                continue;
+            }
+            let Some(last) = s.attention.last_output() else {
+                continue;
+            };
+            if s.attention_scanned_version == s.output_version {
+                continue;
+            }
+            if s.attention_recheck_at.is_some_and(|at| now < at) {
+                continue;
+            }
+            let quiet = now.saturating_duration_since(last);
+            let scan_delay = Duration::from_millis(cfg.debounce_ms.min(cfg.quiet_ms).max(50));
+            if quiet < scan_delay {
+                continue;
+            }
+            let snap = attention::snapshot_screen(s.parser.screen_mut());
+            let outcome = s.attention.on_screen(now, cfg, &snap);
+            if let Some(sig) = outcome.fired {
+                notices.push(AttentionNotice {
+                    name: s.name.clone(),
+                    kind: sig.kind,
+                    reason: sig.reason,
+                });
+                changed = true;
+            }
+            if outcome.pending {
+                let quiet_window = Duration::from_millis(cfg.quiet_ms.max(100));
+                let wait = if quiet < quiet_window {
+                    quiet_window - quiet + Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(50)
+                };
+                s.attention_recheck_at = Some(now + wait);
+            } else {
+                s.attention_scanned_version = s.output_version;
+                s.attention_recheck_at = None;
+            }
+        }
+        if !notices.is_empty() {
+            self.pending_attention_notices.extend(notices);
         }
         changed
     }
@@ -2110,6 +2264,7 @@ impl GuiApp {
                         id,
                         p.shell.clone(),
                         env,
+                        p.start_directory().map(str::to_string),
                         self.out_tx.clone(),
                         in_rx,
                         resize_rx,
@@ -2157,10 +2312,9 @@ impl GuiApp {
             font_size,
             keypad_app: false,
             keypad_pending_esc: false,
-            needs_attention: false,
-            attention_primed: false,
-            attention_pending: false,
-            user_has_input: false,
+            attention: AttentionDetector::new(),
+            attention_scanned_version: 0,
+            attention_recheck_at: None,
         });
         id
     }
@@ -2177,7 +2331,23 @@ impl GuiApp {
             shell: self.default_shell.clone(),
             local: true,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         }
+    }
+
+    /// Distinct environment labels already used by saved sessions, in
+    /// first-seen order (editor suggestions + sidebar grouping).
+    fn known_environments(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in &self.profiles {
+            if let Some(e) = p.environment_label() {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+                    out.push(e.to_string());
+                }
+            }
+        }
+        out
     }
 
     /// Open (or focus) the session for saved profile `idx`.
@@ -2292,10 +2462,9 @@ impl GuiApp {
             s.voice_primed = false;
             s.voice_output_at = None;
             s.spoken_seen.clear();
-            s.needs_attention = false;
-            s.attention_primed = false;
-            s.attention_pending = false;
-            s.user_has_input = false;
+            s.attention.reset();
+            s.attention_scanned_version = 0;
+            s.attention_recheck_at = None;
             s.last_output = Instant::now();
         }
         self.notice = Some((
@@ -2718,8 +2887,12 @@ impl GuiApp {
         // the UI into 60 fps when many sessions are busy.
         let mut needs_repaint = false;
         let mut errors: Vec<String> = Vec::new();
+        let mut notices: Vec<AttentionNotice> = Vec::new();
+        let attention_enabled = self.settings.attention.enabled;
+        let min_command_ms = self.settings.attention.min_command_ms;
         while let Ok((id, msg)) = self.out_rx.try_recv() {
             let visible = self.is_session_visible(id);
+            let focused = self.active == Some(id);
             let Some(idx) = self.session_pos(id) else {
                 continue;
             };
@@ -2747,8 +2920,24 @@ impl GuiApp {
                     s.output_version = s.output_version.wrapping_add(1);
                     s.parser.process(&bytes);
                     s.last_output = Instant::now();
-                    if s.attention_primed && !s.closed {
-                        s.attention_pending = true;
+                    s.attention_recheck_at = None;
+                    if focused && s.attention.has_attention() {
+                        s.attention.on_focus();
+                        needs_repaint = true;
+                    }
+                    let now = Instant::now();
+                    let fired = if attention_enabled {
+                        s.attention.on_output(now, &events, focused, min_command_ms)
+                    } else {
+                        None
+                    };
+                    if let Some(sig) = fired {
+                        notices.push(AttentionNotice {
+                            name: s.name.clone(),
+                            kind: sig.kind,
+                            reason: sig.reason,
+                        });
+                        needs_repaint = true;
                     }
                     if visible {
                         self.last_activity = Instant::now();
@@ -2758,24 +2947,49 @@ impl GuiApp {
                 SessionMsg::Status(st) => {
                     if st.starts_with("error") {
                         errors.push(format!("session {id} ({name}): {st}", name = s.name));
-                        s.needs_attention = true;
-                        s.attention_pending = false;
-                        s.attention_primed = true;
+                        let sig = AttentionSignal {
+                            kind: AttentionKind::Error,
+                            source: AttentionSource::Error,
+                            reason: st.clone(),
+                            strong: true,
+                        };
+                        if let Some(fired) = s.attention.force(Instant::now(), sig, focused) {
+                            notices.push(AttentionNotice {
+                                name: s.name.clone(),
+                                kind: fired.kind,
+                                reason: fired.reason,
+                            });
+                        }
                     }
                     s.status = st;
                     needs_repaint = true;
                 }
                 SessionMsg::Closed => {
                     s.closed = true;
-                    s.needs_attention = true;
-                    s.attention_pending = false;
-                    s.attention_primed = true;
+                    let sig = AttentionSignal {
+                        kind: AttentionKind::Finished,
+                        source: AttentionSource::Closed,
+                        reason: "Terminal closed".into(),
+                        strong: true,
+                    };
+                    if let Some(fired) = s.attention.force(Instant::now(), sig, focused) {
+                        notices.push(AttentionNotice {
+                            name: s.name.clone(),
+                            kind: fired.kind,
+                            reason: fired.reason,
+                        });
+                    }
+                    s.attention_recheck_at = None;
                     needs_repaint = true;
                 }
             }
         }
         for line in errors {
             self.log_error(&line);
+        }
+        if !notices.is_empty() {
+            self.pending_attention_notices.extend(notices);
+            needs_repaint = true;
         }
         needs_repaint
     }
@@ -3062,7 +3276,7 @@ impl GuiApp {
                     ("F9 (hold)", "Push-to-talk dictation → active terminal"),
                     (
                         "Ctrl+Shift+U",
-                        "Toggle Voice panel (auto-read, reading mode)",
+                        "Toggle Voice panel (experimental · auto-read, reading mode)",
                     ),
                     (
                         "Enter in sidebar search",
@@ -3400,16 +3614,16 @@ impl GuiApp {
             return;
         }
         self.selection = None;
+        let now = Instant::now();
         if let Some(s) = self.sessions.get_mut(idx) {
             s.scroll = 0;
             s.parser.screen_mut().set_scrollback(0);
             let _ = s.in_tx.send(bytes);
-            s.needs_attention = false;
-            s.attention_pending = false;
-            s.attention_primed = true;
-            s.user_has_input = true;
+            s.attention.on_focus();
+            s.attention.on_user_input(now);
+            s.attention_recheck_at = None;
         }
-        self.last_activity = Instant::now();
+        self.last_activity = now;
     }
 
     fn spawn_tool<T: Send + 'static>(
@@ -4201,6 +4415,15 @@ impl GuiApp {
                             self.push_approval(&format!("Agent {session}"), prompt, None);
                         }
                     }
+                    for (kind, sig) in &load.log_attention {
+                        if sig.kind == AttentionKind::InputNeeded {
+                            self.push_approval(
+                                &format!("Agent transcript ({kind})"),
+                                sig.reason.clone(),
+                                None,
+                            );
+                        }
+                    }
                     self.tools.agent_sessions = load.sessions;
                     self.tools.agent_captures = load.captures;
                     self.tools.agent_worktrees = load.worktrees;
@@ -4473,9 +4696,15 @@ impl GuiApp {
                 }
                 UiAction::DeleteProfile(i) => self.confirm_delete = Some(i),
                 UiAction::NewProfile => self.editor = Some(EditorState::new()),
+                UiAction::ToggleEnv(key) => {
+                    if !self.collapsed_envs.remove(&key) {
+                        self.collapsed_envs.insert(key);
+                    }
+                }
                 UiAction::NewTab => self.new_local(),
                 UiAction::FocusTab(id) => self.focus_session(id),
                 UiAction::ClearAttention(id) => self.clear_attention(id),
+                UiAction::SnoozeAttention(id) => self.snooze_attention(id),
                 UiAction::CloseTab(id) => self.close_session(id),
                 UiAction::ToggleSidebar => {
                     self.sidebar_open = !self.sidebar_open;
@@ -4727,18 +4956,17 @@ impl GuiApp {
         }
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(b'\r');
+        let now = Instant::now();
         if let Some(idx) = self.session_pos(id)
             && let Some(s) = self.sessions.get_mut(idx)
         {
             s.scroll = 0;
             s.parser.screen_mut().set_scrollback(0);
             let _ = s.in_tx.send(bytes);
-            s.needs_attention = false;
-            s.attention_pending = false;
-            s.attention_primed = true;
-            s.user_has_input = true;
+            s.attention.on_user_input(now);
+            s.attention_recheck_at = None;
         }
-        self.last_activity = Instant::now();
+        self.last_activity = now;
     }
 
     /// Per-frame voice pipeline: voice list, dictation events, push-to-talk
@@ -5064,12 +5292,13 @@ impl GuiApp {
         // locally during the frame; cloning all saved sessions/workspaces every
         // repaint was expensive with many profiles.
         let mut filter = std::mem::take(&mut self.filter);
+        let collapsed_envs = std::mem::take(&mut self.collapsed_envs);
         let profiles = &self.profiles;
         let workspaces = &self.workspaces;
         // One pass over open sessions instead of scanning all sessions once per
         // saved profile (and twice for active/open flags).
         let mut open_profiles: HashSet<usize> = HashSet::new();
-        let mut attention_profiles: HashSet<usize> = HashSet::new();
+        let mut attention_profiles: HashMap<usize, AttentionKind> = HashMap::new();
         let mut active_profile: Option<usize> = None;
         for s in &self.sessions {
             if !s.closed
@@ -5077,11 +5306,18 @@ impl GuiApp {
             {
                 open_profiles.insert(pi);
             }
-            if s.needs_attention
-                && !s.closed
+            let kind = s.attention.kind();
+            if kind.has_badge()
                 && let Some(pi) = s.profile_idx
             {
-                attention_profiles.insert(pi);
+                attention_profiles
+                    .entry(pi)
+                    .and_modify(|k| {
+                        if kind > *k {
+                            *k = kind;
+                        }
+                    })
+                    .or_insert(kind);
             }
             if Some(s.id) == self.active {
                 active_profile = s.profile_idx;
@@ -5250,50 +5486,14 @@ impl GuiApp {
                 });
                 ui.add_space(10.0);
 
-                // Workspaces (project groupings).
-                ui.horizontal(|ui| {
-                    icons::icon(ui, Icon::Folder, 12.0, text_faint());
-                    ui.label(
-                        RichText::new("WORKSPACES")
-                            .size(10.5)
-                            .strong()
-                            .color(text_faint()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::label_button(
-                            ui,
-                            icons::LabelButton::new(Icon::Plus, "Workspace", text_dim())
-                                .height(20.0)
-                                .icon_size(11.0)
-                                .text_size(10.5)
-                                .frame(false),
-                        )
-                        .on_hover_text("Group saved sessions into a project")
-                        .clicked()
-                        {
-                            actions.push(UiAction::NewWorkspace);
-                        }
-                    });
-                });
-                ui.add_space(2.0);
-                for (i, ws) in workspaces.iter().enumerate() {
-                    draw_workspace_row(ui, ws, i, actions);
-                }
-                if workspaces.is_empty() {
-                    ui.label(
-                        RichText::new("Group sessions into a project workspace.")
-                            .size(10.5)
-                            .color(text_faint()),
-                    );
-                }
-                ui.add_space(10.0);
-
                 let matches = |p: &Profile| {
                     query.is_empty()
                         || p.name.to_lowercase().contains(&query)
                         || p.host.to_lowercase().contains(&query)
                         || p.user.to_lowercase().contains(&query)
                         || shell_label(p).to_lowercase().contains(&query)
+                        || p.environment_label()
+                            .is_some_and(|e| e.to_lowercase().contains(&query))
                 };
                 let shown = profiles.iter().filter(|p| matches(p)).count();
                 if submit_filter
@@ -5306,61 +5506,127 @@ impl GuiApp {
                     ctx.request_repaint();
                 }
 
-                // Section header: SESSIONS + active count / filter result count.
-                ui.horizontal(|ui| {
-                    icons::icon(ui, Icon::Terminal, 12.0, text_faint());
-                    ui.label(
-                        RichText::new("SESSIONS")
-                            .size(10.5)
-                            .strong()
-                            .color(text_faint()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let count = if query.is_empty() {
-                            format!("{active_count} Active")
-                        } else {
-                            format!("{shown} / {}", profiles.len())
-                        };
-                        ui.label(RichText::new(count).size(10.5).color(text_faint()));
-                    });
-                });
-                ui.add_space(4.0);
-
                 let footer_h = 70.0;
                 let list_h = (ui.available_height() - footer_h).max(80.0);
                 egui::ScrollArea::vertical()
                     .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // ---- Environments: saved sessions grouped by label ----
+                        ui.horizontal(|ui| {
+                            icons::icon(ui, Icon::Layers, 12.0, text_faint());
+                            ui.label(
+                                RichText::new("ENVIRONMENTS")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(text_faint()),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let count = if query.is_empty() {
+                                    format!("{active_count} Active")
+                                } else {
+                                    format!("{shown} / {}", profiles.len())
+                                };
+                                ui.label(RichText::new(count).size(10.5).color(text_faint()));
+                            });
+                        })
+                        .response
+                        .on_hover_text(
+                            "Saved sessions grouped by their Environment label. \
+                             Set it in the session editor (e.g. SIT, UAT, PROD).",
+                        );
+                        ui.add_space(3.0);
+
                         if profiles.is_empty() {
-                            ui.add_space(12.0);
+                            ui.add_space(6.0);
                             ui.label(RichText::new("No saved sessions yet.").color(text_dim()));
                             ui.label(
                                 RichText::new("Click “+ New session” to create one.")
                                     .color(text_faint())
                                     .size(12.0),
                             );
-                        }
-                        for (i, p) in profiles.iter().enumerate() {
-                            if !matches(p) {
-                                continue;
-                            }
-                            draw_session_row(
-                                ui,
-                                p,
-                                open_profiles.contains(&i),
-                                active_profile == Some(i),
-                                attention_profiles.contains(&i),
-                                i,
-                                actions,
-                            );
-                        }
-                        if !profiles.is_empty() && shown == 0 {
-                            ui.add_space(12.0);
+                        } else if shown == 0 {
+                            ui.add_space(6.0);
                             ui.label(RichText::new("No matches.").color(text_dim()));
                             if ui.small_button("Clear search").clicked() {
                                 filter.clear();
                             }
+                        } else {
+                            let groups = group_profiles_by_environment(profiles, |p| matches(p));
+                            for group in &groups {
+                                let key = env_key(group.name.as_deref());
+                                // A search shows every matching group expanded.
+                                let collapsed = query.is_empty() && collapsed_envs.contains(&key);
+                                draw_env_header(
+                                    ui,
+                                    group.name.as_deref(),
+                                    group.indices.len(),
+                                    collapsed,
+                                    actions,
+                                );
+                                if !collapsed {
+                                    for &i in &group.indices {
+                                        let p = &profiles[i];
+                                        draw_session_row(
+                                            ui,
+                                            p,
+                                            open_profiles.contains(&i),
+                                            active_profile == Some(i),
+                                            attention_profiles.get(&i).copied(),
+                                            i,
+                                            actions,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // ---- Workspace presets: launch several sessions together ----
+                        ui.horizontal(|ui| {
+                            icons::icon(ui, Icon::Play, 12.0, text_faint());
+                            ui.label(
+                                RichText::new("WORKSPACE PRESETS")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(text_faint()),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icons::label_button(
+                                    ui,
+                                    icons::LabelButton::new(Icon::Plus, "Preset", text_dim())
+                                        .height(20.0)
+                                        .icon_size(11.0)
+                                        .text_size(10.5)
+                                        .frame(false),
+                                )
+                                .on_hover_text(
+                                    "Create a preset that opens several sessions together in split panes",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::NewWorkspace);
+                                }
+                            });
+                        })
+                        .response
+                        .on_hover_text(
+                            "A workspace preset is a one-click launch: it opens the chosen \
+                             sessions side by side. It does not group or move saved sessions — \
+                             use each session's Environment for grouping.",
+                        );
+                        ui.add_space(2.0);
+                        for (i, ws) in workspaces.iter().enumerate() {
+                            draw_workspace_row(ui, ws, i, actions);
+                        }
+                        if workspaces.is_empty() {
+                            ui.label(
+                                RichText::new("None yet — launch several sessions at once.")
+                                    .size(10.5)
+                                    .color(text_faint()),
+                            );
                         }
                     });
 
@@ -5399,6 +5665,7 @@ impl GuiApp {
                 });
             });
         self.filter = filter;
+        self.collapsed_envs = collapsed_envs;
         if let Some(resp) = sidebar_resp {
             let new_w = resp.response.rect.width().clamp(200.0, 460.0);
             if (new_w - self.sidebar_width).abs() > 1.0
@@ -5419,8 +5686,31 @@ impl GuiApp {
         let sidebar_open = self.sidebar_open;
         let voice_open = self.voice.open;
         let voice_busy = self.voice.listening || self.voice.tts.is_speaking();
-        let attention_count = sessions.iter().filter(|s| s.needs_attention).count();
-        let attention_id = sessions.iter().find(|s| s.needs_attention).map(|s| s.id);
+        let attention_kinds: Vec<AttentionKind> = sessions
+            .iter()
+            .filter_map(|s| s.attention.has_attention().then_some(s.attention.kind()))
+            .collect();
+        let attention_count = attention_kinds.len();
+        let attention_kind = attention_kinds
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(AttentionKind::None);
+        let attention_top = sessions
+            .iter()
+            .filter(|s| s.attention.has_attention())
+            .max_by_key(|s| s.attention.kind());
+        let attention_id = attention_top.map(|s| s.id);
+        let attention_reason = attention_top
+            .map(|s| {
+                format!(
+                    "{} — {} ({})",
+                    s.name,
+                    s.attention.reason(),
+                    s.attention.source_label()
+                )
+            })
+            .unwrap_or_default();
         let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
         let mut drag_stop: Option<(usize, Pos2)> = None;
         egui::TopBottomPanel::top("tabs_bar")
@@ -5460,23 +5750,27 @@ impl GuiApp {
                     );
                     if let Some(attn_id) = attention_id {
                         let label = if attention_count > 1 {
-                            format!("Action needed ({attention_count})")
+                            format!("{} ({})", attention_kind.label(), attention_count)
                         } else {
-                            "Action needed".to_string()
+                            attention_kind.label().to_string()
                         };
                         if icons::label_button(
                             ui,
-                            icons::LabelButton::new(Icon::Bell, &label, attention_fg())
-                                .fill(orange_color())
-                                .height(24.0)
-                                .icon_size(13.0)
-                                .text_size(11.5)
-                                .strong()
-                                .rounding(12.0),
+                            icons::LabelButton::new(
+                                Icon::Bell,
+                                &label,
+                                attention_fg_for(attention_kind),
+                            )
+                            .fill(attention_color(attention_kind))
+                            .height(24.0)
+                            .icon_size(13.0)
+                            .text_size(11.5)
+                            .strong()
+                            .rounding(12.0),
                         )
-                        .on_hover_text(
-                            "A terminal stopped / needs review — click to open and clear",
-                        )
+                        .on_hover_text(format!(
+                            "{attention_reason} — click to open and clear"
+                        ))
                         .clicked()
                         {
                             actions.push(UiAction::FocusTab(attn_id));
@@ -5561,7 +5855,7 @@ impl GuiApp {
                         }
                         if icons::label_button(ui, voice_btn)
                             .on_hover_text(
-                                "Voice panel (Ctrl+Shift+U) · hold F9 to talk · auto-read responses",
+                                "Voice panel (experimental · Ctrl+Shift+U) · hold F9 to talk · auto-read responses",
                             )
                             .clicked()
                         {
@@ -5573,22 +5867,37 @@ impl GuiApp {
                 // Row 2: session chips.
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (id, name, selected, closed, error, running, is_ssh, attention) in
-                            sessions.iter().map(|s| {
-                                (
-                                    s.id,
-                                    s.name.as_str(),
-                                    Some(s.id) == active,
-                                    s.closed,
-                                    s.status.starts_with("error"),
-                                    s.status == "running",
-                                    s.detail.starts_with("SSH"),
-                                    s.needs_attention,
-                                )
-                            })
+                        for (
+                            id,
+                            name,
+                            selected,
+                            closed,
+                            error,
+                            running,
+                            is_ssh,
+                            attention,
+                            attention_reason,
+                        ) in sessions.iter().map(|s| {
+                            (
+                                s.id,
+                                s.name.as_str(),
+                                Some(s.id) == active,
+                                s.closed,
+                                s.status.starts_with("error"),
+                                s.status == "running",
+                                s.detail.starts_with("SSH"),
+                                s.attention.kind(),
+                                s.attention.reason(),
+                            )
+                        })
                         {
-                            let dot_color = if attention {
-                                if selected { Color32::WHITE } else { orange_color() }
+                            let has_attention = attention.has_badge();
+                            let dot_color = if has_attention {
+                                if selected {
+                                    Color32::WHITE
+                                } else {
+                                    attention_color(attention)
+                                }
                             } else if closed {
                                 text_dim()
                             } else if error {
@@ -5618,7 +5927,7 @@ impl GuiApp {
                             let icon_w = 14.0;
                             let gap = 6.0;
                             let pad_r = 12.0;
-                            let attn_w = if attention { 16.0 } else { 0.0 };
+                            let attn_w = if has_attention { 16.0 } else { 0.0 };
                             let width = pad_l
                                 + dot_w
                                 + gap
@@ -5664,25 +5973,35 @@ impl GuiApp {
                                 galley,
                                 label_color,
                             );
-                            if attention {
+                            if has_attention {
                                 let badge_c = Pos2::new(label_x + label_w + 12.0, cy);
                                 ui.painter().circle_filled(
                                     badge_c,
                                     6.5,
-                                    if selected { Color32::WHITE } else { orange_color() },
+                                    if selected {
+                                        Color32::WHITE
+                                    } else {
+                                        attention_color(attention)
+                                    },
                                 );
                                 ui.painter().text(
                                     badge_c,
                                     Align2::CENTER_CENTER,
-                                    "!",
+                                    attention_mark(attention),
                                     FontId::proportional(10.5),
-                                    if selected { accent_color() } else { attention_fg() },
+                                    if selected {
+                                        accent_color()
+                                    } else {
+                                        attention_fg_for(attention)
+                                    },
                                 );
                             }
-                            let resp = if attention {
-                                resp.on_hover_text(
-                                    "Output stopped — click to open and clear",
-                                )
+                            let resp = if has_attention {
+                                resp.on_hover_text(format!(
+                                    "{} — {} — click to open and clear",
+                                    attention.label(),
+                                    attention_reason
+                                ))
                             } else {
                                 resp
                             };
@@ -6046,7 +6365,7 @@ impl GuiApp {
         };
         let settings_open = self.tools.settings_open;
         let draft_font = self.tools.settings_draft.font_size;
-        let (name, stat, closed, detail, font_size, attention) = {
+        let (name, stat, closed, detail, font_size, attention, attention_reason) = {
             let s = &self.sessions[idx];
             (
                 s.name.clone(),
@@ -6054,9 +6373,11 @@ impl GuiApp {
                 s.closed,
                 s.detail.clone(),
                 effective_pane_font_size(s.font_size, settings_open, draft_font),
-                s.needs_attention,
+                s.attention.kind(),
+                format!("{} ({})", s.attention.reason(), s.attention.source_label()),
             )
         };
+        let has_attention = attention.has_badge();
         let painter_all = ui.painter_at(full);
         painter_all.rect_filled(full, 0.0, bg_color());
         let header_h = if full.height() > 80.0 { 34.0 } else { 0.0 };
@@ -6098,33 +6419,34 @@ impl GuiApp {
             let title_w = galley.size().x;
             painter_all.galley(title_pos, galley, text_color());
             let (lifecycle_text, lifecycle_color) = status_badge(&stat, closed);
-            let toolbar_reserve = if detail.starts_with("SSH") {
+            let toolbar_reserve = (if detail.starts_with("SSH") {
                 142.0
             } else {
                 116.0
-            };
+            }) + if has_attention { 26.0 } else { 0.0 };
             let badge_left = title_pos.x + title_w + 10.0;
             let max_badge_right = header.right() - toolbar_reserve;
             let (mut badge_text, mut badge_color) = (lifecycle_text, lifecycle_color);
             let mut compact_attention = false;
-            if attention {
-                badge_color = orange_color();
+            if has_attention {
+                badge_color = attention_color(attention);
+                let label = attention.label();
                 let full = painter_all.layout_no_wrap(
-                    "Action needed".to_string(),
+                    label.to_string(),
                     FontId::proportional(10.0),
                     badge_color,
                 );
                 let full_w = 30.0 + full.size().x;
                 if badge_left + full_w <= max_badge_right {
-                    badge_text = "Action needed".into();
+                    badge_text = label.into();
                 } else {
-                    badge_text = "!".into();
+                    badge_text = attention_mark(attention).into();
                     compact_attention = true;
                 }
             }
             let badge_w = if compact_attention {
                 22.0
-            } else if attention {
+            } else if has_attention {
                 30.0 + painter_all
                     .layout_no_wrap(badge_text.clone(), FontId::proportional(10.0), badge_color)
                     .size()
@@ -6138,7 +6460,7 @@ impl GuiApp {
             );
             let mut attention_hovered = false;
             let mut attention_clicked = false;
-            if attention {
+            if has_attention {
                 let resp = ui.interact(
                     badge_rect,
                     ui.id().with(("pane_attention", id)),
@@ -6146,22 +6468,22 @@ impl GuiApp {
                 );
                 attention_hovered = resp.hovered();
                 attention_clicked = resp.clicked();
-                resp.on_hover_text("Output stopped — click to review and clear");
+                resp.on_hover_text(format!(
+                    "{} — {} — click to clear; clock button snoozes until next input",
+                    attention.label(),
+                    attention_reason
+                ));
                 if attention_hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    badge_color = orange_color();
+                    badge_color = attention_color(attention);
                 }
             }
-            let badge_fill = if attention && attention_hovered {
-                if is_light_theme() {
-                    Color32::from_rgb(0x9a, 0x47, 0x08)
-                } else {
-                    Color32::from_rgb(0xff, 0xd2, 0x5f)
-                }
+            let badge_fill = if has_attention && attention_hovered {
+                attention_color(attention)
             } else {
                 badge_color.gamma_multiply(0.16)
             };
-            let badge_stroke = if attention && attention_hovered {
+            let badge_stroke = if has_attention && attention_hovered {
                 badge_color
             } else {
                 badge_color.gamma_multiply(0.55)
@@ -6176,17 +6498,17 @@ impl GuiApp {
                 painter_all.text(
                     badge_rect.center(),
                     Align2::CENTER_CENTER,
-                    "!",
+                    attention_mark(attention),
                     FontId::proportional(10.5),
                     if attention_hovered {
-                        attention_fg()
+                        attention_fg_for(attention)
                     } else {
                         badge_color
                     },
                 );
             } else {
-                let text_color = if attention && attention_hovered {
-                    attention_fg()
+                let text_color = if has_attention && attention_hovered {
+                    attention_fg_for(attention)
                 } else {
                     badge_color
                 };
@@ -6242,6 +6564,16 @@ impl GuiApp {
                         Icon::Refresh,
                         "Reconnect SSH session",
                         UiAction::ReconnectSession(id),
+                    ),
+                );
+            }
+            if has_attention {
+                defs.insert(
+                    0,
+                    (
+                        Icon::Clock,
+                        "Snooze notifications until next input",
+                        UiAction::SnoozeAttention(id),
                     ),
                 );
             }
@@ -6326,7 +6658,7 @@ impl GuiApp {
         if clicked_here {
             if !focused {
                 actions.push(UiAction::FocusPane(id));
-            } else if attention {
+            } else if has_attention {
                 actions.push(UiAction::ClearAttention(id));
             }
             ui.ctx().memory_mut(|m| m.stop_text_input());
@@ -6453,6 +6785,7 @@ impl GuiApp {
             return;
         }
         let mut action: Option<EditorAction> = None;
+        let known_envs = self.known_environments();
         {
             let ed = self.editor.as_mut().unwrap();
             let title = if ed.idx.is_some() {
@@ -6508,6 +6841,49 @@ impl GuiApp {
                                 egui::TextEdit::singleline(&mut ed.command).desired_width(w),
                             );
                             ui.end_row();
+                            ui.label("Environment");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ed.environment)
+                                        .hint_text("Group label — e.g. SIT, UAT, PROD")
+                                        .desired_width(170.0),
+                                );
+                                if !known_envs.is_empty() {
+                                    egui::ComboBox::from_id_salt("editor_env_pick")
+                                        .width(100.0)
+                                        .selected_text("Existing…")
+                                        .show_ui(ui, |ui| {
+                                            for e in &known_envs {
+                                                if ui
+                                                    .selectable_label(
+                                                        ed.environment.eq_ignore_ascii_case(e),
+                                                        e,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    ed.environment = e.clone();
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Start folder");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ed.start_dir)
+                                    .hint_text(if ed.local {
+                                        "Local path — C:/projects/app or ~/app"
+                                    } else {
+                                        "Remote path — /srv/app or ~/app (or C:/…) "
+                                    })
+                                    .desired_width(w),
+                            )
+                            .on_hover_text(
+                                "Folder the session opens in. Local: shell working directory. \
+                                 Remote: cd before the shell / `-c` for tmux new-session; \
+                                 Windows remote paths use `pushd`.",
+                            );
+                            ui.end_row();
                             ui.label("Local");
                             ui.checkbox(&mut ed.local, "run a local shell instead of SSH");
                             ui.end_row();
@@ -6543,7 +6919,7 @@ impl GuiApp {
                                     ui.end_row();
                                 }
                             }
-                            ui.label("Environment");
+                            ui.label("Env vars");
                             ui.vertical(|ui| {
                                 let mut remove_env = None;
                                 for (ei, e) in ed.env.iter_mut().enumerate() {
@@ -6737,6 +7113,23 @@ impl GuiApp {
                 ui.horizontal(|ui| {
                     icons::icon(ui, Icon::Mic, 19.0, accent_color());
                     ui.label(RichText::new("Voice").size(17.0).strong().color(text_color()));
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(0xfb, 0xbf, 0x24, 36))
+                        .rounding(9.0)
+                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("EXPERIMENTAL")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(orange_color()),
+                            );
+                        })
+                        .response
+                        .on_hover_text(
+                            "Voice mode is experimental: dictation and speech playback \
+                             can be unstable on some systems.",
+                        );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::icon_button(
                             ui,
@@ -6753,7 +7146,7 @@ impl GuiApp {
                     });
                 });
                 ui.label(
-                    RichText::new("TermFlow Voice · neural EN/VI · local fallback")
+                    RichText::new("Experimental · neural EN/VI · local fallback")
                         .size(10.5)
                         .color(text_faint()),
                 );
@@ -7305,9 +7698,9 @@ impl GuiApp {
         {
             let ed = self.workspace_editor.as_mut().unwrap();
             let title = if ed.idx.is_some() {
-                "Edit workspace"
+                "Edit workspace preset"
             } else {
-                "New workspace"
+                "New workspace preset"
             };
             egui::Window::new(title)
                 .collapsible(false)
@@ -7315,15 +7708,25 @@ impl GuiApp {
                 .default_width(430.0)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("Project name");
+                    ui.label(
+                        RichText::new(
+                            "A workspace preset is a one-click launch: it opens the selected \
+                             sessions side by side in split panes. It does not group sessions — \
+                             set each session's Environment (SIT, UAT, PROD, …) for that.",
+                        )
+                        .size(11.0)
+                        .color(text_dim()),
+                    );
+                    ui.add_space(6.0);
+                    ui.label("Preset name");
                     ui.add(
                         egui::TextEdit::singleline(&mut ed.name)
-                            .hint_text("e.g. Stock Analysis")
+                            .hint_text("e.g. Morning dev stack")
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("SESSIONS (opened together as a split layout)")
+                        RichText::new("SESSIONS TO OPEN TOGETHER")
                             .size(10.5)
                             .strong()
                             .color(text_faint()),
@@ -7344,7 +7747,12 @@ impl GuiApp {
                             for (i, p) in profiles.iter().enumerate() {
                                 ui.checkbox(
                                     &mut ed.selected[i],
-                                    format!("{} · {}", p.name, shell_label(p)),
+                                    format!(
+                                        "{} · {} · {}",
+                                        p.name,
+                                        p.environment_label().unwrap_or("no environment"),
+                                        shell_label(p)
+                                    ),
                                 );
                             }
                         });
@@ -7860,6 +8268,113 @@ impl GuiApp {
                                 );
                             }
                         }
+                        SettingsTab::Attention => {
+                            ui.label(
+                                RichText::new("Background attention detection")
+                                    .strong()
+                                    .color(accent_color()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Strong evidence (OSC 133 command exit, terminal notifications/bell, approval prompts, closed/error) and a real shell prompt on the cursor row raise a badge. Silence alone never does. Focused terminals are never badged.",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut draft.attention.enabled,
+                                "Enable prompt/screen attention detection",
+                            );
+                            egui::Grid::new("settings_attention_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 8.0])
+                                .show(ui, |ui| {
+                                    ui.label("Prompt debounce (ms)");
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.attention.debounce_ms)
+                                            .range(50..=2_000),
+                                    );
+                                    ui.end_row();
+                                    ui.label("Quiet time before Finished (ms)");
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.attention.quiet_ms)
+                                            .range(100..=5_000),
+                                    );
+                                    ui.end_row();
+                                    ui.label("Ignore fast OSC completions under (ms)");
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut draft.attention.min_command_ms,
+                                        )
+                                        .range(0..=60_000),
+                                    );
+                                    ui.end_row();
+                                });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Notifications (background sessions)")
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.checkbox(
+                                &mut draft.attention.notify_input,
+                                "Notify for Needs input / Error",
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut draft.attention.beep_input, "Beep");
+                                ui.checkbox(&mut draft.attention.toast_input, "Toast");
+                                ui.checkbox(&mut draft.attention.speak_input, "Speak");
+                            });
+                            ui.checkbox(
+                                &mut draft.attention.notify_finished,
+                                "Notify when a background command finishes",
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut draft.attention.beep_finished, "Beep");
+                                ui.checkbox(&mut draft.attention.toast_finished, "Toast");
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Custom input-needed patterns")
+                                    .strong()
+                                    .color(text_color()),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Case-insensitive substrings added to the built-in approval/question patterns.",
+                                )
+                                .size(10.0)
+                                .color(text_faint()),
+                            );
+                            let mut remove_pat = None;
+                            for (i, p) in draft.attention.custom_input_patterns.iter_mut().enumerate()
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(p)
+                                            .hint_text("e.g. deploy to production?")
+                                            .desired_width(430.0),
+                                    );
+                                    if ui.small_button("×").clicked() {
+                                        remove_pat = Some(i);
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove_pat {
+                                draft.attention.custom_input_patterns.remove(i);
+                            }
+                            if ui.small_button("+ Add pattern").clicked() {
+                                draft.attention.custom_input_patterns.push(String::new());
+                            }
+                            if draft.attention.custom_input_patterns.is_empty() {
+                                ui.label(
+                                    RichText::new("Using built-in patterns only.")
+                                        .size(10.5)
+                                        .color(text_faint()),
+                                );
+                            }
+                        }
                         SettingsTab::Monitoring => {
                             ui.label(
                                 RichText::new("Monitoring thresholds")
@@ -8187,6 +8702,7 @@ impl GuiApp {
             }
             draft.font_size = AppSettings::clamped_font_size(draft.font_size);
             draft.scrollback_lines = AppSettings::clamped_scrollback(draft.scrollback_lines);
+            draft.attention = draft.attention.clamped();
             match self.apply_settings_draft(draft.clone()) {
                 Ok(()) => {
                     self.tools.settings_open = false;
@@ -10107,6 +10623,7 @@ impl eframe::App for GuiApp {
         if self.update_attention() {
             ctx.request_repaint();
         }
+        self.flush_attention_notices();
         self.handle_shortcuts(ctx);
         self.handle_terminal_mouse(ctx);
         self.handle_input(ctx);
@@ -10662,6 +11179,167 @@ fn draw_screen(
     }
 }
 
+/// One environment group in the sidebar: all kept profiles sharing a label.
+struct EnvGroup {
+    name: Option<String>,
+    indices: Vec<usize>,
+}
+
+/// Group saved sessions by their Environment label, preserving first-seen
+/// order and putting the ungrouped bucket last.
+fn group_profiles_by_environment(
+    profiles: &[Profile],
+    keep: impl Fn(&Profile) -> bool,
+) -> Vec<EnvGroup> {
+    let mut groups: Vec<EnvGroup> = Vec::new();
+    for (i, p) in profiles.iter().enumerate() {
+        if !keep(p) {
+            continue;
+        }
+        let key = p.environment_label().map(str::to_string);
+        let pos = match groups.iter().position(|g| g.name == key) {
+            Some(pos) => pos,
+            None => {
+                groups.push(EnvGroup {
+                    name: key,
+                    indices: Vec::new(),
+                });
+                groups.len() - 1
+            }
+        };
+        groups[pos].indices.push(i);
+    }
+    if let Some(pos) = groups.iter().position(|g| g.name.is_none())
+        && pos + 1 != groups.len()
+    {
+        let ungrouped = groups.remove(pos);
+        groups.push(ungrouped);
+    }
+    groups
+}
+
+/// Stable key for an environment group's collapsed state (`None` =
+/// ungrouped). Labels are non-empty after trimming, so the sentinel cannot
+/// collide with a real label.
+fn env_key(name: Option<&str>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.unwrap_or("\0ungrouped").as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Colour for an environment chip. Well-known environment names get an
+/// intuitive colour (PROD red, UAT amber, SIT purple, DEV green, staging
+/// cyan); any other user-chosen label hashes into the same palette.
+fn env_color(name: &str) -> Color32 {
+    let low = name.to_ascii_lowercase();
+    let palette = |i: u64| match i % 6 {
+        0 => accent_color(),
+        1 => pick(
+            Color32::from_rgb(0xa7, 0x8b, 0xfa),
+            Color32::from_rgb(0x6d, 0x28, 0xd9),
+        ),
+        2 => green_color(),
+        3 => orange_color(),
+        4 => red_color(),
+        _ => pick(
+            Color32::from_rgb(0x22, 0xd3, 0xee),
+            Color32::from_rgb(0x0e, 0x74, 0x90),
+        ),
+    };
+    if low.contains("prod") {
+        palette(4)
+    } else if low.contains("uat") || low.contains("qa") {
+        palette(3)
+    } else if low.contains("sit") {
+        palette(1)
+    } else if low.contains("dev") || low.contains("local") {
+        palette(2)
+    } else if low.contains("stag") {
+        palette(5)
+    } else {
+        palette(env_key(Some(name)))
+    }
+}
+
+/// One collapsible environment header in the sidebar: chevron, coloured label
+/// chip (or "No environment"), and the number of sessions in the group.
+fn draw_env_header(
+    ui: &mut egui::Ui,
+    name: Option<&str>,
+    count: usize,
+    collapsed: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let row_h = 28.0;
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::click());
+    if ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, 6.0, row_hover());
+    }
+    let chev = if collapsed {
+        Icon::ChevronRight
+    } else {
+        Icon::ChevronDown
+    };
+    let chev_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + 15.0, rect.center().y),
+        Vec2::splat(14.0),
+    );
+    icons::paint(ui.painter(), chev_rect, chev, 12.0, text_faint());
+    let text_left = rect.left() + 28.0;
+    match name {
+        Some(env) => {
+            let col = env_color(env);
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(env.to_string(), FontId::proportional(11.5), col);
+            let chip = Rect::from_min_size(
+                Pos2::new(text_left, rect.center().y - 9.0),
+                Vec2::new(galley.size().x + 14.0, 18.0),
+            );
+            ui.painter().rect_filled(
+                chip,
+                9.0,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34),
+            );
+            ui.painter().with_clip_rect(chip).galley(
+                Pos2::new(chip.left() + 7.0, rect.center().y - galley.size().y / 2.0),
+                galley,
+                col,
+            );
+        }
+        None => {
+            ui.painter().text(
+                Pos2::new(text_left, rect.center().y),
+                Align2::LEFT_CENTER,
+                "No environment",
+                FontId::proportional(11.5),
+                text_faint(),
+            );
+        }
+    }
+    if count > 1 {
+        ui.painter().text(
+            Pos2::new(rect.right() - 4.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            FontId::proportional(10.5),
+            text_faint(),
+        );
+    }
+    let resp = resp.on_hover_text(match name {
+        Some(env) => format!("{env} — click to collapse or expand"),
+        None => "Sessions without an Environment label — click to collapse or expand".into(),
+    });
+    if resp.clicked() {
+        actions.push(UiAction::ToggleEnv(env_key(name)));
+    }
+    ui.add_space(1.0);
+}
+
 /// One saved-session row in the sidebar: status dot, name, subtitle (host or
 /// local shell), and Edit / × action buttons.
 fn draw_session_row(
@@ -10669,7 +11347,7 @@ fn draw_session_row(
     p: &Profile,
     is_open: bool,
     is_active: bool,
-    needs_attention: bool,
+    attention: Option<AttentionKind>,
     idx: usize,
     actions: &mut Vec<UiAction>,
 ) {
@@ -10712,8 +11390,8 @@ fn draw_session_row(
         },
     );
     let dot = Pos2::new(tile.right() - 2.0, tile.bottom() - 2.0);
-    let dot_color = if needs_attention {
-        orange_color()
+    let dot_color = if let Some(kind) = attention {
+        attention_color(kind)
     } else if is_open {
         green_color()
     } else {
@@ -10736,8 +11414,8 @@ fn draw_session_row(
         name_color,
     );
 
-    let sub = if needs_attention {
-        format!("Action needed · {}", shell_label(p))
+    let sub = if let Some(kind) = attention {
+        format!("{} · {}", kind.label(), shell_label(p))
     } else {
         shell_label(p)
     };
@@ -10748,11 +11426,7 @@ fn draw_session_row(
         Align2::LEFT_CENTER,
         &sub,
         FontId::proportional(10.5),
-        if needs_attention {
-            orange_color()
-        } else {
-            text_dim()
-        },
+        attention.map(attention_color).unwrap_or_else(text_dim),
     );
 
     let by = rect.center().y - 11.0;
@@ -10803,7 +11477,7 @@ fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &m
         Vec2::splat(20.0),
     );
     ui.painter().rect_filled(tile, 6.0, row_active());
-    icons::paint(ui.painter(), tile, Icon::Folder, 13.0, orange_color());
+    icons::paint(ui.painter(), tile, Icon::Play, 13.0, green_color());
     let text_left = rect.left() + 34.0;
     let btn_area = 62.0;
     let max_chars = (((rect.right() - btn_area - text_left) / 7.2).floor() as usize).max(4);
@@ -10815,13 +11489,9 @@ fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &m
         text_color(),
     );
     let sub = if ws.sessions.is_empty() {
-        "no sessions".to_string()
+        "edit to pick sessions".to_string()
     } else {
-        format!(
-            "{} sessions · {}",
-            ws.sessions.len(),
-            ws.sessions.join(", ")
-        )
+        format!("opens {} · {}", ws.sessions.len(), ws.sessions.join(", "))
     };
     let max_sub = (((rect.right() - btn_area - text_left) / 6.0).floor() as usize).max(4);
     ui.painter().text(
@@ -10854,6 +11524,8 @@ fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &m
     );
     let del_clicked = del.clicked();
     let edit_clicked = edit.clicked();
+    let resp =
+        resp.on_hover_text("Open all sessions in this preset together (side-by-side split layout)");
     if del_clicked {
         actions.push(UiAction::DeleteWorkspace(idx));
     } else if edit_clicked {
@@ -11486,6 +12158,8 @@ mod tests {
             shell: shell.map(str::to_string),
             local,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         }
     }
 
@@ -11581,6 +12255,8 @@ mod tests {
                 shell: None,
                 local: true,
                 env: Default::default(),
+                environment: None,
+                start_dir: None,
             }),
         }
     }
@@ -11618,10 +12294,9 @@ mod tests {
             font_size: 15.0,
             keypad_app: false,
             keypad_pending_esc: false,
-            needs_attention: false,
-            attention_primed: false,
-            attention_pending: false,
-            user_has_input: false,
+            attention: AttentionDetector::new(),
+            attention_scanned_version: 0,
+            attention_recheck_at: None,
         }
     }
 
@@ -12612,7 +13287,7 @@ mod tests {
     }
 
     #[test]
-    fn stopped_terminal_marks_attention_and_click_clears_it() {
+    fn smart_attention_handles_prompts_strong_events_focus_and_snooze() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -12633,74 +13308,160 @@ mod tests {
             Vec::new(),
             UiState::default(),
         );
+        app.settings.attention.debounce_ms = 50;
+        app.settings.attention.quiet_ms = 100;
+        let settle = || std::thread::sleep(Duration::from_millis(160));
         let id = 7;
         app.sessions.push(fake_session(id, "agent"));
         app.rebuild_session_index();
         app.layout = Some(PaneLayout::leaf(id));
         app.active = Some(id);
 
-        // Startup banner: primed once, never flagged.
+        // Startup banner + prompt: never flagged, no user command yet.
         app.out_tx
-            .send((id, SessionMsg::Output(b"PowerShell banner\r\n".to_vec())))
+            .send((
+                id,
+                SessionMsg::Output(b"PowerShell banner\r\nPS C:\\>".to_vec()),
+            ))
             .unwrap();
         app.drain_messages();
-        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        settle();
         assert!(!app.update_attention());
-        assert!(app.sessions[0].attention_primed);
-        assert!(!app.sessions[0].needs_attention);
+        assert!(!app.sessions[0].needs_attention());
 
-        // More startup output (e.g. PowerShell printing its prompt in a
-        // second burst) is still ignored until the user interacts.
+        // Finishing a command in the focused terminal must NOT raise a badge.
+        app.sessions[0].attention.on_user_input(Instant::now());
         app.out_tx
-            .send((id, SessionMsg::Output(b"PS C:\\>".to_vec())))
+            .send((id, SessionMsg::Output(b"\r\ndone\r\nPS C:\\>".to_vec())))
             .unwrap();
         app.drain_messages();
-        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        settle();
         assert!(!app.update_attention());
-        assert!(!app.sessions[0].needs_attention);
+        assert!(!app.sessions[0].needs_attention());
+        assert_eq!(app.sessions[0].attention_kind(), AttentionKind::None);
 
-        // A finished command/work turn flags the background-ready state.
-        app.sessions[0].user_has_input = true;
+        // A background session: startup prompt ignored as well.
+        let bg_id = 8;
+        app.sessions.push(fake_session(bg_id, "agent-bg"));
+        app.rebuild_session_index();
         app.out_tx
-            .send((id, SessionMsg::Output(b"done\r\n".to_vec())))
+            .send((
+                bg_id,
+                SessionMsg::Output(b"PowerShell banner\r\nPS C:\\>".to_vec()),
+            ))
             .unwrap();
         app.drain_messages();
-        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        settle();
+        assert!(!app.update_attention());
+        assert!(!app.sessions[1].needs_attention());
+
+        // Strong OSC 133 exit in a background session badges immediately.
+        app.sessions[1].attention.on_user_input(Instant::now());
+        app.out_tx
+            .send((
+                bg_id,
+                SessionMsg::Output(b"working...\r\n\x1b]133;D;0\x07".to_vec()),
+            ))
+            .unwrap();
+        app.drain_messages();
+        assert!(app.sessions[1].needs_attention());
+        assert_eq!(app.sessions[1].attention_kind(), AttentionKind::Finished);
+        app.apply_actions(vec![UiAction::ClearAttention(bg_id)]);
+        assert!(!app.sessions[1].needs_attention());
+
+        // Prompt fallback in a background session badges after the quiet
+        // window, and focusing the tab clears it.
+        app.sessions[1].attention.on_user_input(Instant::now());
+        app.out_tx
+            .send((
+                bg_id,
+                SessionMsg::Output(b"echo hi\r\nhi\r\nPS C:\\>".to_vec()),
+            ))
+            .unwrap();
+        app.drain_messages();
+        settle();
         assert!(app.update_attention());
-        assert!(app.sessions[0].needs_attention);
-        assert!(!app.sessions[0].attention_pending);
-
-        // Clicking the tab (FocusTab) clears attention.
+        assert_eq!(app.sessions[1].attention_kind(), AttentionKind::Finished);
+        app.apply_actions(vec![UiAction::FocusTab(bg_id)]);
+        assert!(!app.sessions[1].needs_attention());
+        assert_eq!(app.active, Some(bg_id));
         app.apply_actions(vec![UiAction::FocusTab(id)]);
-        assert!(!app.sessions[0].needs_attention);
 
-        // Clicking the pane badge/terminal (ClearAttention) also clears it.
+        // Approval prompt in the background is classified as Needs input, not
+        // just Finished.
+        app.sessions[1].attention.on_user_input(Instant::now());
         app.out_tx
-            .send((id, SessionMsg::Output(b"more output\r\n".to_vec())))
+            .send((
+                bg_id,
+                SessionMsg::Output(b"Deploying...\r\nDo you want to proceed? [y/N]".to_vec()),
+            ))
             .unwrap();
         app.drain_messages();
-        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        settle();
         assert!(app.update_attention());
-        assert!(app.sessions[0].needs_attention);
-        app.apply_actions(vec![UiAction::ClearAttention(id)]);
-        assert!(!app.sessions[0].needs_attention);
+        assert_eq!(app.sessions[1].attention_kind(), AttentionKind::InputNeeded);
+        assert!(app.sessions[1].attention.reason().contains("proceed"));
+        app.apply_actions(vec![UiAction::ClearAttention(bg_id)]);
 
-        // A closed terminal raises attention and clicking clears it while the
-        // session stays visible with its Exited status.
-        app.out_tx.send((id, SessionMsg::Closed)).unwrap();
-        app.drain_messages();
-        assert!(app.sessions[0].closed);
-        assert!(app.sessions[0].needs_attention);
-        app.apply_actions(vec![UiAction::ClearAttention(id)]);
-        assert!(!app.sessions[0].needs_attention);
-        assert!(app.sessions[0].closed);
-
-        // Errors (failed connect/run) also surface as action-needed.
+        // Snooze suppresses notifications until the next user input.
+        app.sessions[1].attention.on_user_input(Instant::now());
         app.out_tx
-            .send((id, SessionMsg::Status("error: connection refused".into())))
+            .send((
+                bg_id,
+                SessionMsg::Output(b"Do you want to proceed? [y/N]".to_vec()),
+            ))
             .unwrap();
         app.drain_messages();
-        assert!(app.sessions[0].needs_attention);
+        settle();
+        assert!(app.update_attention());
+        app.apply_actions(vec![UiAction::SnoozeAttention(bg_id)]);
+        assert!(!app.sessions[1].needs_attention());
+        assert!(app.sessions[1].attention.snoozed());
+        app.out_tx
+            .send((
+                bg_id,
+                SessionMsg::Output(b"more output\r\nDo you want to proceed? [y/N]".to_vec()),
+            ))
+            .unwrap();
+        app.drain_messages();
+        settle();
+        assert!(!app.update_attention());
+        assert!(!app.sessions[1].needs_attention());
+        // New input clears snooze and a new completion can badge again.
+        app.sessions[1].attention.on_user_input(Instant::now());
+        app.out_tx
+            .send((bg_id, SessionMsg::Output(b"\x1b]133;D;0\x07".to_vec())))
+            .unwrap();
+        app.drain_messages();
+        assert!(app.sessions[1].needs_attention());
+        app.apply_actions(vec![UiAction::ClearAttention(bg_id)]);
+
+        // A closed background terminal raises attention and remains Exited.
+        app.out_tx.send((bg_id, SessionMsg::Closed)).unwrap();
+        app.drain_messages();
+        assert!(app.sessions[1].closed);
+        assert!(app.sessions[1].needs_attention());
+        app.apply_actions(vec![UiAction::ClearAttention(bg_id)]);
+        assert!(!app.sessions[1].needs_attention());
+        assert!(app.sessions[1].closed);
+
+        // Background errors surface as Error attention.
+        app.out_tx
+            .send((
+                bg_id,
+                SessionMsg::Status("error: connection refused".into()),
+            ))
+            .unwrap();
+        app.drain_messages();
+        assert_eq!(app.sessions[1].attention_kind(), AttentionKind::Error);
+        app.apply_actions(vec![UiAction::ClearAttention(bg_id)]);
+
+        // An error in the focused terminal must not badge.
+        app.out_tx
+            .send((id, SessionMsg::Status("error: local".into())))
+            .unwrap();
+        app.drain_messages();
+        assert!(!app.sessions[0].needs_attention());
 
         for ext in ["toml", "history.toml"] {
             let _ = std::fs::remove_file(config::state_path(&cfg, ext));
@@ -12745,5 +13506,99 @@ mod tests {
         for ext in ["toml", "approvals.json", "history.toml"] {
             let _ = std::fs::remove_file(config::state_path(&cfg, ext));
         }
+    }
+
+    #[test]
+    fn groups_sessions_by_environment_user_defined_labels() {
+        let mut a = profile(None, true);
+        a.name = "prod-web".into();
+        a.environment = Some("PROD".into());
+        let mut b = profile(None, true);
+        b.name = "sit-api".into();
+        b.environment = Some("  SIT ".into());
+        let mut c = profile(None, true);
+        c.name = "scratch".into();
+        let mut d = profile(None, true);
+        d.name = "uat-api".into();
+        d.environment = Some("UAT".into());
+        let mut e = profile(None, true);
+        e.name = "prod-db".into();
+        e.environment = Some("PROD".into());
+        let mut f = profile(None, true);
+        f.name = "edge".into();
+        f.environment = Some("Edge-Lab".into());
+        let ps = vec![a, b, c, d, e, f];
+        let groups = group_profiles_by_environment(&ps, |_| true);
+        let names: Vec<Option<&str>> = groups.iter().map(|g| g.name.as_deref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("PROD"),
+                Some("SIT"),
+                Some("UAT"),
+                Some("Edge-Lab"),
+                None
+            ]
+        );
+        assert_eq!(groups[0].indices, vec![0, 4]);
+        assert_eq!(groups[4].indices, vec![2]);
+        // Filtering drops empty groups and keeps only matching sessions.
+        let filtered = group_profiles_by_environment(&ps, |p| p.name.contains("api"));
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].name.as_deref(), Some("SIT"));
+        assert_eq!(filtered[0].indices, vec![1]);
+        // Well-known labels get intuitive colours; custom labels are stable.
+        assert_eq!(env_color("PROD"), red_color());
+        assert_eq!(env_color("UAT"), orange_color());
+        assert_eq!(env_color("SIT"), env_color("SIT"));
+        assert_eq!(env_color("Edge-Lab"), env_color("Edge-Lab"));
+        assert_ne!(env_key(Some("PROD")), env_key(None));
+    }
+
+    #[test]
+    fn editor_roundtrips_environment_and_start_dir() {
+        let mut ed = EditorState::new();
+        ed.name = "web".into();
+        ed.host = "h".into();
+        ed.environment = "  UAT ".into();
+        ed.start_dir = " /srv/app ".into();
+        let p = ed.to_profile().unwrap();
+        assert_eq!(p.environment.as_deref(), Some("UAT"));
+        assert_eq!(p.start_dir.as_deref(), Some("/srv/app"));
+        let back = EditorState::from_profile(0, &p);
+        assert_eq!(back.environment, "UAT");
+        assert_eq!(back.start_dir, "/srv/app");
+        ed.environment = "   ".into();
+        ed.start_dir = String::new();
+        let p = ed.to_profile().unwrap();
+        assert!(p.environment.is_none());
+        assert!(p.start_dir.is_none());
+
+        // known_environments lists distinct labels in first-seen order.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-envs.toml",
+            std::process::id()
+        ));
+        let mut a = profile(None, true);
+        a.environment = Some("PROD".into());
+        let mut b = profile(None, true);
+        b.environment = Some("prod".into());
+        let mut c = profile(None, true);
+        c.environment = Some("SIT".into());
+        let app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            vec![a, b, c],
+            cfg,
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        assert_eq!(app.known_environments(), vec!["PROD", "SIT"]);
     }
 }

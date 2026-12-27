@@ -170,6 +170,8 @@ fn jump_target(spec: &str, base: &Profile) -> Option<Profile> {
             shell: None,
             local: false,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         });
     }
     if let Some(h) = resolve_alias(spec) {
@@ -250,6 +252,8 @@ pub fn import_from_path(path: &Path, existing: &[Profile]) -> Result<Vec<Profile
             shell: None,
             local: false,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         });
     }
     Ok(out)
@@ -312,6 +316,8 @@ Host *
             shell: None,
             local: false,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         };
         let j = jump_target("ec2-user@203.0.113.5:2200", &base).unwrap();
         assert_eq!(j.host, "203.0.113.5");

@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use crate::attention::{self, AttentionSignal};
 use crate::config::Profile;
 use crate::ssh;
 use crate::tmux;
@@ -182,25 +183,10 @@ pub fn pending_approval(capture: &str) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    let markers = [
-        "do you want to",
-        "would you like",
-        "allow this",
-        "approve this",
-        "requires approval",
-        "permission required",
-        "proceed?",
-        "continue?",
-        "(y/n)",
-        "[y/n]",
-        "(yes/no)",
-        "[yes/no]",
-        "❯ 1. yes",
-    ];
     let low_lines: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
     let idx = low_lines
         .iter()
-        .rposition(|l| markers.iter().any(|m| l.contains(m)))?;
+        .rposition(|l| attention::detect_input_needed(std::slice::from_ref(l), &[]).is_some())?;
     // If the matching prompt is very old (more than 8 lines before the end),
     // it was likely answered already; treat as no pending approval.
     if lines.len() - 1 - idx > 8 {
@@ -521,12 +507,8 @@ pub fn parse_codex_jsonl(text: &str) -> AgentUsage {
     u
 }
 
-/// Read the newest Claude/Codex session transcript from the SSH host and
-/// parse token/cost usage. Returns None when no transcript is present.
-pub async fn usage_from_logs(
-    profile: &Profile,
-    kind: AgentKind,
-) -> Result<Option<AgentUsage>, String> {
+/// Fetch the newest Claude/Codex transcript tail from the SSH host.
+async fn fetch_log_transcript(profile: &Profile, kind: AgentKind) -> Result<String, String> {
     let cmd = match kind {
         AgentKind::Claude => {
             "f=$(ls -t \"$HOME\"/.claude/projects/*/*.jsonl 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 3000 \"$f\" || true"
@@ -538,18 +520,35 @@ pub async fn usage_from_logs(
     let out = ssh::exec(profile, cmd)
         .await
         .map_err(|e| format!("SSH exec failed: {e:#}"))?;
-    if out.stdout.trim().is_empty() {
-        return Ok(None);
+    Ok(out.stdout)
+}
+
+/// Read the newest Claude/Codex transcript and return both token usage and
+/// the latest explicit attention event (turn complete / approval request).
+pub async fn log_state(
+    profile: &Profile,
+    kind: AgentKind,
+) -> Result<(Option<AgentUsage>, Option<AttentionSignal>), String> {
+    let text = fetch_log_transcript(profile, kind).await?;
+    if text.trim().is_empty() {
+        return Ok((None, None));
     }
     let usage = match kind {
-        AgentKind::Claude => parse_claude_jsonl(&out.stdout),
-        AgentKind::Codex => parse_codex_jsonl(&out.stdout),
+        AgentKind::Claude => parse_claude_jsonl(&text),
+        AgentKind::Codex => parse_codex_jsonl(&text),
     };
-    if usage.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(usage))
-    }
+    let usage = if usage.is_empty() { None } else { Some(usage) };
+    let attention = attention::parse_agent_jsonl_attention(&text);
+    Ok((usage, attention))
+}
+
+/// Read the newest Claude/Codex session transcript from the SSH host and
+/// parse token/cost usage. Returns None when no transcript is present.
+pub async fn usage_from_logs(
+    profile: &Profile,
+    kind: AgentKind,
+) -> Result<Option<AgentUsage>, String> {
+    Ok(log_state(profile, kind).await?.0)
 }
 
 /// Infer the agent kind from a tmux session name (`agent-claude-*` / `agent-codex-*`).

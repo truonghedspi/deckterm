@@ -23,6 +23,10 @@ pub enum ShellEvent {
     Cwd(String),
     Phase(ShellPhase),
     Exit(i32),
+    /// Desktop notification via OSC 9 / 777 / 99.
+    Notification(String),
+    /// Terminal bell outside an OSC sequence.
+    Bell,
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +79,8 @@ impl OscScanner {
                     self.saw_esc = false;
                 }
                 self.saw_bel = false;
+            } else if b == 0x07 {
+                events.push(ShellEvent::Bell);
             }
         }
         events
@@ -127,6 +133,46 @@ pub fn parse_osc(payload: &str) -> Option<ShellEvent> {
             }
         }
     }
+    // ConEmu / Windows Terminal / iTerm style desktop notification.
+    // OSC 9;4;... is a Windows Terminal progress report, not a notification.
+    if let Some(rest) = payload.strip_prefix("9;") {
+        if !rest.starts_with("4;") {
+            let text = rest.trim();
+            if !text.is_empty() {
+                return Some(ShellEvent::Notification(text.to_string()));
+            }
+        }
+    }
+    // rxvt-unicode: OSC 777 ; notify ; title ; body
+    if let Some(rest) = payload.strip_prefix("777;") {
+        let parts: Vec<&str> = rest.splitn(3, ';').collect();
+        let text = if parts.first() == Some(&"notify") {
+            match parts.as_slice() {
+                [_, title, body] if !title.trim().is_empty() && !body.trim().is_empty() => {
+                    format!("{}: {}", title.trim(), body.trim())
+                }
+                [_, title, body] => {
+                    let t = title.trim();
+                    let b = body.trim();
+                    if !b.is_empty() { b } else { t }.to_string()
+                }
+                [_, body] => body.trim().to_string(),
+                _ => String::new(),
+            }
+        } else {
+            rest.trim().to_string()
+        };
+        if !text.is_empty() {
+            return Some(ShellEvent::Notification(text));
+        }
+    }
+    // Kitty notifications: OSC 99 ; payload (metadata is optional).
+    if let Some(rest) = payload.strip_prefix("99;") {
+        let text = rest.trim();
+        if !text.is_empty() {
+            return Some(ShellEvent::Notification(text.to_string()));
+        }
+    }
     None
 }
 
@@ -163,6 +209,7 @@ impl ShellState {
             ShellEvent::Cwd(p) => self.cwd = Some(p.clone()),
             ShellEvent::Phase(p) => self.phase = Some(*p),
             ShellEvent::Exit(code) => self.last_exit = Some(*code),
+            ShellEvent::Notification(_) | ShellEvent::Bell => {}
         }
     }
 
@@ -206,6 +253,21 @@ mod tests {
             Some(ShellEvent::Cwd("/home/me/my proj".into()))
         );
         assert_eq!(parse_osc("0;window title"), None);
+        assert_eq!(
+            parse_osc("9;Build finished"),
+            Some(ShellEvent::Notification("Build finished".into()))
+        );
+        assert_eq!(parse_osc("9;4;1;50"), None);
+        assert_eq!(
+            parse_osc("777;notify;Agent;Do you want to proceed?"),
+            Some(ShellEvent::Notification(
+                "Agent: Do you want to proceed?".into()
+            ))
+        );
+        assert_eq!(
+            parse_osc("99;Approval required"),
+            Some(ShellEvent::Notification("Approval required".into()))
+        );
     }
 
     #[test]
@@ -225,6 +287,15 @@ mod tests {
         let mut sc = OscScanner::new();
         assert!(sc.feed(b"\x1b]133;").is_empty());
         assert_eq!(sc.feed(b"D;13\x1b\\"), vec![ShellEvent::Exit(13)]);
+    }
+
+    #[test]
+    fn bell_outside_osc_is_reported_and_osc_bel_terminator_is_not() {
+        let mut sc = OscScanner::new();
+        assert_eq!(
+            sc.feed(b"hello\x07\x1b]133;D;0\x07world\x07"),
+            vec![ShellEvent::Bell, ShellEvent::Exit(0), ShellEvent::Bell,]
+        );
     }
 
     #[test]

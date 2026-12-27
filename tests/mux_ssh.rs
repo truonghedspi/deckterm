@@ -115,6 +115,8 @@ async fn mux_daemon_serves_ssh_session() {
         shell: None,
         local: false,
         env: Default::default(),
+        environment: None,
+        start_dir: None,
     };
     let addr_str = mux_addr.to_string();
     let (id, name) = mux::new_session(&addr_str, Some(profile)).await.unwrap();

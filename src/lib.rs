@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod ai;
 pub mod app;
+pub mod attention;
 pub mod aws_sig;
 pub mod aws_sso;
 pub mod config;
@@ -16,6 +17,7 @@ pub mod layout;
 pub mod mcp;
 pub mod monitor;
 pub mod mux;
+pub mod process;
 pub mod pty;
 pub mod rag;
 pub mod search;

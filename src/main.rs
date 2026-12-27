@@ -354,6 +354,8 @@ fn direct_specs(
             shell,
             local: true,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         });
     }
 

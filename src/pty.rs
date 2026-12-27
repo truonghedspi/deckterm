@@ -2,7 +2,7 @@
 //! machine, rendered through the same vt100 + ratatui pipeline as SSH sessions.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -20,14 +20,16 @@ pub async fn run(
     in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u32, u32)>,
 ) {
-    run_with_env(id, shell, Vec::new(), out_tx, in_rx, resize_rx).await;
+    run_with_env(id, shell, Vec::new(), None, out_tx, in_rx, resize_rx).await;
 }
 
-/// Run a local shell with extra environment variables.
+/// Run a local shell with extra environment variables and an optional start
+/// directory (expanded `~`; ignored when the folder does not exist).
 pub async fn run_with_env(
     id: usize,
     shell: Option<String>,
     env: Vec<(String, String)>,
+    start_dir: Option<String>,
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
     mut in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut resize_rx: mpsc::UnboundedReceiver<(u32, u32)>,
@@ -36,6 +38,7 @@ pub async fn run_with_env(
         id,
         shell.as_deref(),
         &env,
+        start_dir.as_deref(),
         &out_tx,
         &mut in_rx,
         &mut resize_rx,
@@ -56,6 +59,7 @@ async fn run_inner(
     id: usize,
     shell: Option<&str>,
     env: &[(String, String)],
+    start_dir: Option<&str>,
     out_tx: &mpsc::UnboundedSender<(usize, SessionMsg)>,
     in_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: &mut mpsc::UnboundedReceiver<(u32, u32)>,
@@ -66,7 +70,7 @@ async fn run_inner(
         .context("opening local pty")?;
     let portable_pty::PtyPair { slave, master } = pair;
 
-    let cmd = command_builder(shell, env)?;
+    let cmd = command_builder(shell, env, start_dir)?;
     let mut child = slave.spawn_command(cmd).context("spawning local shell")?;
     drop(slave);
 
@@ -142,7 +146,11 @@ async fn run_inner(
 /// platform default (cmd.exe on Windows); otherwise the value is a command
 /// line whose first word is the program (path or name on PATH) and the rest
 /// are arguments, e.g. `"wsl -d Ubuntu"` or `"pwsh"`.
-fn command_builder(shell: Option<&str>, env: &[(String, String)]) -> Result<CommandBuilder> {
+fn command_builder(
+    shell: Option<&str>,
+    env: &[(String, String)],
+    start_dir: Option<&str>,
+) -> Result<CommandBuilder> {
     let mut cb = match shell.filter(|s| !s.trim().is_empty()) {
         None => CommandBuilder::new_default_prog(),
         Some(spec) => {
@@ -158,7 +166,72 @@ fn command_builder(shell: Option<&str>, env: &[(String, String)]) -> Result<Comm
             cb.env(k.trim(), v);
         }
     }
+    if let Some(dir) = start_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        if is_wsl_command(shell) && dir.starts_with('/') {
+            // POSIX path inside WSL: let wsl.exe chdir itself (`wsl --cd /path`).
+            cb.arg("--cd");
+            cb.arg(dir);
+        } else if let Some(path) = resolve_local_dir(dir) {
+            cb.cwd(path);
+        }
+    }
     Ok(cb)
+}
+
+/// Whether the local shell command launches WSL (`wsl`, `wsl.exe`,
+/// `C:\Windows\System32\wsl.exe`).
+fn is_wsl_command(shell: Option<&str>) -> bool {
+    let Some(spec) = shell.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let parts = split_command_line(spec);
+    parts
+        .first()
+        .map(|p| {
+            resolve_program(p)
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .starts_with("wsl")
+        })
+        .unwrap_or(false)
+}
+
+/// Expand a leading `~` (or `~/`, `~\`) to the current user's home folder.
+pub fn expand_home(dir: &str) -> String {
+    let trimmed = dir.trim();
+    if trimmed == "~" {
+        return home_dir().unwrap_or_else(|| trimmed.to_string());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = home_dir() {
+            return Path::new(&home).join(rest).to_string_lossy().into_owned();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn home_dir() -> Option<String> {
+    #[cfg(windows)]
+    let var = std::env::var("USERPROFILE");
+    #[cfg(not(windows))]
+    let var = std::env::var("HOME");
+    var.ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Resolve the start directory for a local session: expand `~` and accept it
+/// only when it exists and is a directory.
+pub fn resolve_local_dir(dir: &str) -> Option<PathBuf> {
+    let expanded = expand_home(dir);
+    if expanded.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(expanded);
+    path.is_dir().then_some(path)
 }
 
 /// Split a shell command line into arguments, honouring single/double quotes
@@ -294,7 +367,7 @@ mod tests {
 
     #[test]
     fn none_is_default_prog() {
-        assert!(command_builder(None, &[]).unwrap().is_default_prog());
+        assert!(command_builder(None, &[], None).unwrap().is_default_prog());
     }
 
     #[test]
@@ -325,5 +398,86 @@ mod tests {
                 "bash not resolved to an existing exe: {b}"
             );
         }
+    }
+
+    #[test]
+    fn start_directory_expands_home_and_only_uses_existing_dirs() {
+        let home = home_dir().expect("home directory env var");
+        assert_eq!(expand_home("~"), home);
+        assert!(expand_home("~/proj").starts_with(&home));
+        assert_eq!(expand_home("  /tmp/x  "), "/tmp/x");
+
+        let dir = std::env::temp_dir().join(format!("deckterm-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        assert_eq!(resolve_local_dir(&dir_str), Some(dir.clone()));
+        let missing = format!("{dir_str}-missing");
+        assert!(resolve_local_dir(&missing).is_none());
+
+        let expected = dir.clone().into_os_string();
+        let cb = command_builder(None, &[], Some(&dir_str)).unwrap();
+        assert_eq!(cb.get_cwd(), Some(&expected));
+        let cb = command_builder(None, &[], Some(&missing)).unwrap();
+        assert!(cb.get_cwd().is_none(), "missing folder is ignored");
+        let cb = command_builder(Some("powershell"), &[], Some(&dir_str)).unwrap();
+        assert_eq!(cb.get_cwd(), Some(&expected));
+        assert!(is_wsl_command(Some("wsl -d Ubuntu")));
+        assert!(!is_wsl_command(Some("cmd")));
+        assert!(!is_wsl_command(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_pty_spawns_in_start_directory() {
+        let dir = std::env::temp_dir().join(format!("deckterm-pty-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (_resize_tx, resize_rx) = mpsc::unbounded_channel();
+        // ConPTY asks for the cursor position (DSR) before relaying output;
+        // answer queries like the real terminal view does.
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(24).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            100,
+            crate::term::QueryResponder::new(in_tx.clone()),
+        );
+        let spec = if cfg!(windows) {
+            "cmd /c cd"
+        } else {
+            "sh -c pwd"
+        };
+        // Users type either `C:\work\app` or `C:/work/app`; both must work.
+        let as_typed = if cfg!(windows) {
+            dir.to_string_lossy().replace('\\', "/")
+        } else {
+            dir.to_string_lossy().into_owned()
+        };
+        tokio::spawn(run_with_env(
+            1,
+            Some(spec.to_string()),
+            Vec::new(),
+            Some(as_typed),
+            tx,
+            in_rx,
+            resize_rx,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some((_, SessionMsg::Output(b)))) => parser.process(&b),
+                Ok(Some((_, SessionMsg::Closed))) | Ok(None) | Err(_) => break,
+                Ok(Some(_)) => {}
+            }
+        }
+        let out = parser.screen().contents();
+        let expected = dir.to_string_lossy().to_lowercase();
+        assert!(
+            out.to_lowercase().contains(&expected),
+            "shell did not start in {expected}; screen: {out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -623,6 +623,146 @@ fn retryable_ssh_error(e: &anyhow::Error) -> bool {
     true
 }
 
+/// How a remote session should start, including its configured start
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteLaunch {
+    /// `Some(cmd)` = exec this command; `None` = request a login shell.
+    pub exec: Option<String>,
+    /// Input sent to the channel right after it opens (used for Windows
+    /// paths, where `pushd` works in both cmd.exe and PowerShell).
+    pub initial_input: Option<String>,
+}
+
+fn shell_quote_posix(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// POSIX `cd` target: keep a leading `~` or `~/` unquoted so the remote shell
+/// expands it, and quote the rest.
+fn posix_cd_target(dir: &str) -> String {
+    let dir = dir.trim();
+    if dir == "~" {
+        return "~".into();
+    }
+    if let Some(rest) = dir.strip_prefix("~/") {
+        if rest.is_empty() {
+            return "~".into();
+        }
+        return format!("~/{}", shell_quote_posix(rest));
+    }
+    shell_quote_posix(dir)
+}
+
+/// Windows drive path (`C:\...`, `C:/...`) or UNC (`\\server\share`).
+fn is_windows_remote_path(dir: &str) -> bool {
+    let b = dir.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || dir.starts_with("\\\\")
+}
+
+/// What to do with a tmux command when a start directory is configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TmuxDirInjection {
+    /// Not a `tmux new-session` / `tmux new` command.
+    NotTmux,
+    /// The command already specifies `-c`; leave it untouched.
+    AlreadySet,
+    /// The command with `-c <dir>` inserted after `new-session` / `new`.
+    Inserted(String),
+}
+
+/// Insert `-c <dir>` into a `tmux new-session` / `tmux new` command when it
+/// does not already carry `-c`.
+fn inject_tmux_c_dir(cmd: &str, quoted_dir: &str) -> TmuxDirInjection {
+    let mut toks: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (i, ch) in cmd.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                toks.push((s, i));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        toks.push((s, cmd.len()));
+    }
+    let Some(tmux_pos) = toks.iter().position(|&(a, b)| {
+        let t = &cmd[a..b];
+        t == "tmux" || t.ends_with("/tmux")
+    }) else {
+        return TmuxDirInjection::NotTmux;
+    };
+    let Some(&(a, b)) = toks.get(tmux_pos + 1) else {
+        return TmuxDirInjection::NotTmux;
+    };
+    let sub = &cmd[a..b];
+    if sub != "new-session" && sub != "new" {
+        return TmuxDirInjection::NotTmux;
+    }
+    if toks
+        .iter()
+        .skip(tmux_pos + 2)
+        .any(|&(x, y)| &cmd[x..y] == "-c")
+    {
+        return TmuxDirInjection::AlreadySet;
+    }
+    TmuxDirInjection::Inserted(format!("{} -c {quoted_dir}{}", &cmd[..b], &cmd[b..]))
+}
+
+/// Decide how to launch the remote channel for `profile`, honouring
+/// `start_dir`:
+/// - POSIX + plain shell: `cd <dir> && exec "${SHELL:-/bin/sh}" -l`
+/// - POSIX + tmux new/new-session: add `-c <dir>`
+/// - POSIX + other command: `cd <dir> && <command>`
+/// - Windows path: request the login shell and `pushd "<dir>"` (works in
+///   both cmd.exe and PowerShell); explicit commands follow the `pushd`.
+pub fn remote_launch(profile: &Profile) -> RemoteLaunch {
+    let command = profile
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let Some(dir) = profile.start_directory() else {
+        return RemoteLaunch {
+            exec: command.map(str::to_string),
+            initial_input: None,
+        };
+    };
+    if is_windows_remote_path(dir) {
+        let input = match command {
+            Some(cmd) => format!("pushd \"{dir}\"\r{cmd}\r"),
+            None => format!("pushd \"{dir}\"\r"),
+        };
+        return RemoteLaunch {
+            exec: None,
+            initial_input: Some(input),
+        };
+    }
+    let target = posix_cd_target(dir);
+    match command {
+        Some(cmd) => match inject_tmux_c_dir(cmd, &target) {
+            TmuxDirInjection::Inserted(with_c) => RemoteLaunch {
+                exec: Some(with_c),
+                initial_input: None,
+            },
+            TmuxDirInjection::AlreadySet => RemoteLaunch {
+                exec: Some(cmd.to_string()),
+                initial_input: None,
+            },
+            TmuxDirInjection::NotTmux => RemoteLaunch {
+                exec: Some(format!("cd {target} && {cmd}")),
+                initial_input: None,
+            },
+        },
+        None => RemoteLaunch {
+            exec: Some(format!("cd {target} && exec \"${{SHELL:-/bin/sh}}\" -l")),
+            initial_input: None,
+        },
+    }
+}
+
 /// Run one session to completion. Owns the SSH connection; ends when the
 /// remote channel closes, the UI drops its input/resize senders, or an error
 /// occurs. Sessions running a tmux command auto-reconnect with backoff while
@@ -766,9 +906,13 @@ async fn run_inner(
         }
     }
 
-    match &profile.command {
+    let launch = remote_launch(&profile);
+    match &launch.exec {
         Some(cmd) => channel.exec(true, cmd.clone()).await?,
         None => channel.request_shell(true).await?,
+    }
+    if let Some(input) = &launch.initial_input {
+        channel.data(input.as_bytes()).await?;
     }
 
     let _ = out_tx.send((id, SessionMsg::Status("running".into())));
@@ -953,5 +1097,107 @@ example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZha2U=
         // Non-matching host pattern contributes no CA.
         let none = cert_authorities_in(&known, "example.org", 22);
         assert!(none.is_empty());
+    }
+
+    fn launch_profile(command: Option<&str>, start_dir: Option<&str>) -> Profile {
+        Profile {
+            name: "p".into(),
+            host: "h".into(),
+            user: "u".into(),
+            port: 22,
+            key: None,
+            password: None,
+            command: command.map(str::to_string),
+            shell: None,
+            local: false,
+            env: Default::default(),
+            environment: None,
+            start_dir: start_dir.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn remote_launch_honours_start_dir_posix_tmux_and_windows() {
+        // Without start_dir the profile behaves as before.
+        let base = launch_profile(None, None);
+        assert_eq!(
+            remote_launch(&base),
+            RemoteLaunch {
+                exec: None,
+                initial_input: None
+            }
+        );
+        assert_eq!(
+            remote_launch(&launch_profile(Some("claude"), None))
+                .exec
+                .as_deref(),
+            Some("claude")
+        );
+
+        // POSIX plain shell: cd then re-exec the login shell.
+        let l = remote_launch(&launch_profile(None, Some("/srv/my app")));
+        assert_eq!(
+            l.exec.as_deref(),
+            Some("cd '/srv/my app' && exec \"${SHELL:-/bin/sh}\" -l")
+        );
+        assert!(l.initial_input.is_none());
+
+        // Quotes in the path and `~` expansion stay shell-safe.
+        let l = remote_launch(&launch_profile(None, Some("~/it's here")));
+        assert_eq!(
+            l.exec.as_deref(),
+            Some("cd ~/'it'\\''s here' && exec \"${SHELL:-/bin/sh}\" -l")
+        );
+        let l = remote_launch(&launch_profile(None, Some("~")));
+        assert_eq!(
+            l.exec.as_deref(),
+            Some("cd ~ && exec \"${SHELL:-/bin/sh}\" -l")
+        );
+
+        // Generic remote command gets a `cd` prefix.
+        let l = remote_launch(&launch_profile(Some("claude"), Some("/srv/app")));
+        assert_eq!(l.exec.as_deref(), Some("cd '/srv/app' && claude"));
+
+        // tmux new-session / new get `-c <dir>` instead of a cd prefix.
+        let l = remote_launch(&launch_profile(
+            Some("tmux new-session -A -s dev"),
+            Some("/srv/app"),
+        ));
+        assert_eq!(
+            l.exec.as_deref(),
+            Some("tmux new-session -c '/srv/app' -A -s dev")
+        );
+        let l = remote_launch(&launch_profile(Some("tmux new -s dev"), Some("/w")));
+        assert_eq!(l.exec.as_deref(), Some("tmux new -c '/w' -s dev"));
+        // An explicit `-c` in the command is left untouched.
+        let l = remote_launch(&launch_profile(
+            Some("tmux new-session -c /already -s dev"),
+            Some("/srv/app"),
+        ));
+        assert_eq!(
+            l.exec.as_deref(),
+            Some("tmux new-session -c /already -s dev")
+        );
+        // Non-new tmux commands still run after cd.
+        let l = remote_launch(&launch_profile(Some("tmux attach -t x"), Some("/w")));
+        assert_eq!(l.exec.as_deref(), Some("cd '/w' && tmux attach -t x"));
+
+        // Windows remote paths: request the shell and type `pushd` (works in
+        // cmd.exe and PowerShell alike).
+        let l = remote_launch(&launch_profile(None, Some(r"C:\Users\dev\app")));
+        assert!(l.exec.is_none());
+        assert_eq!(
+            l.initial_input.as_deref(),
+            Some("pushd \"C:\\Users\\dev\\app\"\r")
+        );
+        let l = remote_launch(&launch_profile(Some("claude"), Some("D:/work")));
+        assert!(l.exec.is_none());
+        assert_eq!(
+            l.initial_input.as_deref(),
+            Some("pushd \"D:/work\"\rclaude\r")
+        );
+        assert!(is_windows_remote_path(r"C:\x"));
+        assert!(is_windows_remote_path("C:/x"));
+        assert!(!is_windows_remote_path("/srv/x"));
     }
 }

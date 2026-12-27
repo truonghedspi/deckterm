@@ -495,6 +495,8 @@ fn profile(port: u16) -> Profile {
         shell: None,
         local: false,
         env: Default::default(),
+        environment: None,
+        start_dir: None,
     }
 }
 

@@ -210,6 +210,8 @@ impl ProfileEditor {
             shell: opt(&self.shell),
             local: self.local,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         })
     }
 }
@@ -436,6 +438,8 @@ impl App {
             shell: self.default_shell.clone(),
             local: true,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         }
     }
 
@@ -1835,6 +1839,8 @@ mod tests {
             shell: None,
             local: true,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         }
     }
 

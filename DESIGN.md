@@ -87,6 +87,24 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   (256/truecolor, bold/dim/underline/inverse, cursor, scrollback via wheel,
   resize forwarded to the PTY). `--tui` (and `--attach`) keep the
   in-terminal ratatui frontend (`app.rs`).
+- Smart background attention (`src/attention.rs` + `gui.rs`): per-session
+  `AttentionDetector` state machine replaces the old quiet timer. Strong
+  signals: OSC 133 `D` exit code, OSC 9/777/99 notifications, terminal BEL,
+  approval/question patterns (built-in + user custom), session error/closed.
+  Medium: a real shell prompt on the cursor row, outside the alternate screen,
+  cursor visible at line end, after `quiet_ms`. Silence/weak evidence alone
+  never badges. `AttentionKind` distinguishes `Finished`, `Error`,
+  `InputNeeded` (severity upgrades are monotonic); the focused session is
+  never badged, and a command that finishes while focused is acknowledged so
+  switching tabs later does not show a stale badge, while a command that runs
+  on in the background can still badge. Clicking the badge/tab/pane clears it;
+  the pane-header clock button snoozes until next user input. Badges show
+  kind-specific labels/colors and a tooltip with the detection reason. Agent
+  JSONL transcripts (Claude Code result/permission events, Codex
+  task_complete/approval events) are parsed by `parse_agent_jsonl_attention`
+  and surfaced in the Agents manager; tmux captures use the same prompt
+  patterns. Settings → Attention configures enable, debounce/quiet/min command
+  durations, beep/toast/speak cues, and custom patterns.
 - Split panes & workspace persistence (`src/workspace.rs` + `gui.rs`):
   `PaneLayout` is a resizable binary split tree over session ids
   (`SplitDir::Vertical` = side-by-side, `Horizontal` = stacked, ratio clamped
@@ -111,12 +129,36 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   history re-runs also record through `send_to_active`. The Command Center
   overlay (Ctrl+Shift+H) lists matching rows with favorite/delete buttons and
   re-runs via `submit_voice_text` (destructive confirmation preserved).
+- Session environments (`config.rs` `Profile.environment` + `gui.rs`):
+  free-form, user-chosen label (no fixed list — SIT/UAT/PROD are only
+  examples). `group_profiles_by_environment` buckets kept profiles in
+  first-seen order with the ungrouped bucket (`No environment`) last; the
+  sidebar paints collapsible headers (`draw_env_header`, state in
+  `GuiApp::collapsed_envs` keyed by FNV-1a `env_key`, expanded while
+  searching) with colour chips (`env_color`: semantic colours for
+  prod/uat/qa/sit/dev/staging, hash fallback). The editor offers a dropdown
+  of `known_environments()` next to the free-text field; search matches the
+  label too.
+- Start directory (`Profile.start_dir`): local PTY sets
+  `CommandBuilder::cwd` after `~` expansion (`pty::expand_home`,
+  `resolve_local_dir` accepts only existing folders; WSL POSIX paths become
+  `wsl --cd <dir>`). Remote: `ssh::remote_launch` returns `RemoteLaunch`
+  (`exec` / `initial_input`) — POSIX plain shell `cd <q> && exec
+  "${SHELL:-/bin/sh}" -l`, other commands `cd <q> && cmd`, tmux
+  `new-session`/`new` gets `-c <q>` injected unless `-c` already present;
+  `~`/`~/` stays unquoted; Windows drive paths request the login shell and
+  send `pushd "<dir>"\r` (+ `cmd\r`) which works in cmd.exe and PowerShell.
 - Workspaces (`config.rs` + `gui.rs` + `workspace::layout_from_ids`): a
   `Workspace { name, sessions: Vec<profile name> }` persisted as
   `[[workspaces]]`; opening one reuses/creates the sessions and builds a
   balanced split tree (root side-by-side, alternating orientation per depth).
-  Sidebar workspace rows have open/Edit/×; the editor dialog edits name and
-  per-profile checkboxes.
+  Redesigned as **workspace presets** (one-click launch sets, Play icon,
+  "opens N · …") so they are not mistaken for session grouping; the editor
+  explains the difference and shows each profile as
+  `name · environment · shell`. Sidebar workspace rows have open/Edit/×;
+  the editor dialog edits name and per-profile checkboxes.
+- Voice UI is labelled **EXPERIMENTAL** (voice panel header chip, subtitle,
+  toolbar tooltip, shortcuts entry) since dictation/TTS can be unstable.
 - Remote tmux manager (`src/tmux.rs` + `ssh::exec`): `ssh::exec` opens an SSH
   session, authenticates with the same key/password + host-key TOFU pinning
   as terminal sessions, execs a command, collects stdout/stderr and

@@ -111,6 +111,86 @@ fn default_font_size() -> f32 {
 fn default_scrollback_lines() -> usize {
     10_000
 }
+fn default_attention_debounce_ms() -> u64 {
+    250
+}
+fn default_attention_quiet_ms() -> u64 {
+    500
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Smart background-terminal attention detection settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttentionSettings {
+    /// Master switch for output/screen-based detection. Explicit session
+    /// errors and closed sessions still surface in the tab strip.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Minimum quiet time before an approval/question prompt is classified.
+    #[serde(default = "default_attention_debounce_ms")]
+    pub debounce_ms: u64,
+    /// Minimum quiet time before a shell prompt is treated as command done.
+    #[serde(default = "default_attention_quiet_ms")]
+    pub quiet_ms: u64,
+    /// Suppress fast OSC-133 completions shorter than this (0 = notify all).
+    #[serde(default)]
+    pub min_command_ms: u64,
+    /// Enable external notifications for needs-input/error sessions.
+    #[serde(default = "default_true")]
+    pub notify_input: bool,
+    /// Enable external notifications when a background command finishes.
+    #[serde(default = "default_true")]
+    pub notify_finished: bool,
+    #[serde(default = "default_true")]
+    pub beep_input: bool,
+    #[serde(default)]
+    pub beep_finished: bool,
+    #[serde(default)]
+    pub toast_input: bool,
+    #[serde(default)]
+    pub toast_finished: bool,
+    #[serde(default)]
+    pub speak_input: bool,
+    /// Extra approval/question substrings (case-insensitive).
+    #[serde(default)]
+    pub custom_input_patterns: Vec<String>,
+}
+
+impl Default for AttentionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            debounce_ms: default_attention_debounce_ms(),
+            quiet_ms: default_attention_quiet_ms(),
+            min_command_ms: 0,
+            notify_input: true,
+            notify_finished: true,
+            beep_input: true,
+            beep_finished: false,
+            toast_input: false,
+            toast_finished: false,
+            speak_input: false,
+            custom_input_patterns: Vec::new(),
+        }
+    }
+}
+
+impl AttentionSettings {
+    pub fn clamped(mut self) -> Self {
+        self.debounce_ms = self.debounce_ms.clamp(50, 2_000);
+        self.quiet_ms = self.quiet_ms.clamp(100, 5_000);
+        self.min_command_ms = self.min_command_ms.min(60_000);
+        self.custom_input_patterns = self
+            .custom_input_patterns
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && p.len() <= 200)
+            .collect();
+        self
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -121,6 +201,9 @@ pub struct AppSettings {
     /// Maximum scrollback lines kept per terminal pane.
     #[serde(default = "default_scrollback_lines")]
     pub scrollback_lines: usize,
+    /// Smart background-terminal attention detection.
+    #[serde(default)]
+    pub attention: AttentionSettings,
     #[serde(default = "default_monitor_interval")]
     pub monitor_interval_secs: u64,
     #[serde(default = "default_cpu_alert")]
@@ -145,6 +228,7 @@ impl Default for AppSettings {
             theme: AppTheme::Dark,
             font_size: default_font_size(),
             scrollback_lines: default_scrollback_lines(),
+            attention: AttentionSettings::default(),
             monitor_interval_secs: default_monitor_interval(),
             cpu_alert_percent: default_cpu_alert(),
             mem_alert_percent: default_mem_alert(),
@@ -186,6 +270,11 @@ mod tests {
         let s = AppSettings::default();
         assert_eq!(s.theme, AppTheme::Dark);
         assert_eq!(s.font_size, 15.0);
+        assert!(s.attention.enabled);
+        assert_eq!(s.attention.debounce_ms, 250);
+        assert_eq!(s.attention.quiet_ms, 500);
+        assert!(s.attention.beep_input);
+        assert!(!s.attention.speak_input);
         assert_eq!(AppSettings::clamped_font_size(3.0), 9.0);
         assert_eq!(AppSettings::clamped_font_size(99.0), 28.0);
         assert_eq!(AppSettings::clamped_scrollback(10), 1_000);
@@ -203,6 +292,12 @@ mod tests {
         let mut s = AppSettings::default();
         s.theme = AppTheme::Light;
         s.font_size = 18.0;
+        s.attention.custom_input_patterns = vec!["  proceed with deploy?  ".into(), "".into()];
+        s.attention = s.attention.clamped();
+        assert_eq!(
+            s.attention.custom_input_patterns,
+            vec!["proceed with deploy?"]
+        );
         s.env.push(EnvVar {
             name: "FOO".into(),
             value: "bar".into(),

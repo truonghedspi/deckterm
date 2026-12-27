@@ -13,10 +13,12 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+
+use crate::process::hidden_command;
 use std::time::{Duration, Instant};
 
 /// How much of an agent's response is read aloud.
@@ -861,7 +863,7 @@ fn set_tts_error(slot: &Arc<Mutex<Option<String>>>, msg: Option<String>) {
 }
 
 fn spawn_speak(item: &TtsItem, voice: &str) -> std::io::Result<Child> {
-    let mut cmd = Command::new("powershell");
+    let mut cmd = hidden_command("powershell");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -963,7 +965,7 @@ fn spawn_audio_playback(files: &[PathBuf]) -> std::io::Result<Child> {
         .map(|p| p.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("|");
-    let mut cmd = Command::new("powershell");
+    let mut cmd = hidden_command("powershell");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -983,7 +985,7 @@ fn list_sapi_voice_details() -> Vec<(String, String)> {
     const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; \
 $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; \
 foreach ($v in $s.GetInstalledVoices()) { [Console]::Out.WriteLine($v.VoiceInfo.Name + '|' + $v.VoiceInfo.Culture.Name) }";
-    match Command::new("powershell")
+    match hidden_command("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1409,7 +1411,7 @@ pub fn list_voices() -> Vec<String> {
     const SCRIPT: &str = "Add-Type -AssemblyName System.Speech; \
 $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; \
 foreach ($v in $s.GetInstalledVoices()) { [Console]::Out.WriteLine($v.VoiceInfo.Name) }";
-    match Command::new("powershell")
+    match hidden_command("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1443,7 +1445,7 @@ $s.SetOutputToWaveFile($out); \
 $s.Speak($text); \
 $s.SetOutputToNull(); \
 $s.Dispose()";
-    let mut cmd = Command::new("powershell");
+    let mut cmd = hidden_command("powershell");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -1922,7 +1924,7 @@ impl SttSession {
     }
 
     fn start_inner(wav: Option<&std::path::Path>) -> Result<Self, String> {
-        let mut cmd = Command::new("powershell");
+        let mut cmd = hidden_command("powershell");
         cmd.args([
             "-NoProfile",
             "-NonInteractive",

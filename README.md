@@ -22,10 +22,23 @@ combining marks render correctly.
   sidebar / `#101722` terminal / `#3978DF` accent, semantic
   success/warning/error colors, Inter UI + JetBrains Mono terminal fonts
   (bundled, OFL), 8px radii. Layout: collapsible session sidebar (search,
-  `+ New session`, `SESSIONS` list with shell labels), workspace header with
-  session chips, per-pane header (`01 · session` + lifecycle badge
+  `+ New session`, `ENVIRONMENTS` section where saved sessions are grouped by
+  their environment label, `WORKSPACE PRESETS` launch sets), workspace header
+  with session chips, per-pane header (`01 · session` + lifecycle badge
   Running/Starting/Exited/Error), and a status bar (`Local · shell · Windows`,
   `Sessions: N · Ready`, `UTF-8 · cols×rows`).
+- Smart background attention: a per-session state machine distinguishes
+  **Needs input** (approval/question/password prompts, OSC notifications,
+  session errors), **Finished** (OSC 133 command exit, terminal bell, or a real
+  shell prompt on the cursor row after quiet), and **Error** — silence alone
+  never raises a badge. The focused terminal is never badged and a command
+  that finishes while focused is acknowledged; a command that keeps running in
+  the background still badges when it finishes. Badge tooltips show the
+  reason + source; clicking badge/tab/pane clears it; the pane-header clock
+  button snoozes until next input. Settings → Attention configures
+  debounce/quiet/min-duration thresholds, beep/toast/speak cues and custom
+  prompt patterns. Agent Claude/Codex JSONL transcript events are also parsed
+  in the Agents manager.
 - Command palette (`Ctrl+K`): fuzzy search to switch/close sessions, open or
   edit saved sessions, create sessions, toggle the sidebar. `Ctrl+B` toggles
   the sidebar; `Ctrl+Shift+N` new local session; `Ctrl+Shift+W` close session.
@@ -38,7 +51,26 @@ combining marks render correctly.
   split directions, ratios) is saved to `config.toml` on every change and
   restored on the next start with no CLI arguments, or on demand via
   `Ctrl+Shift+R` (restore workspace).
-- Voice mode: a Voice panel beside the terminal with push-to-talk dictation
+- Session environments (user-defined grouping): every saved session has a
+  free-form **Environment** label (e.g. `SIT`, `UAT`, `PROD` — or any label
+  you invent; the editor suggests labels already in use). The sidebar groups
+  sessions under collapsible environment headers with coloured chips (PROD
+  red, UAT amber, SIT purple, DEV green, staging cyan; custom labels hash to
+  the same palette); sessions without a label sit in **No environment**.
+  Search also matches environment labels and expands matching groups.
+- Start folder per session: `start_dir` makes the session open in that
+  directory. **Local**: the shell's working directory (Windows and POSIX
+  paths, `~` expands to your home; WSL sessions accept a POSIX path and pass
+  `wsl --cd`; non-existent folders are ignored). **Remote (SSH)**: POSIX
+  paths run `cd '<dir>' && exec "${SHELL:-/bin/sh}" -l` for a plain shell,
+  prefix `cd '<dir>' &&` for a custom command, and add `-c '<dir>'` to
+  `tmux new-session` / `tmux new` (an existing `-c` is kept). Windows remote
+  paths (`C:\…`, `C:/…`) request the login shell and type
+  `pushd "<dir>"` — works in both cmd.exe and PowerShell, followed by the
+  command when one is configured. `~` / `~/…` stays unquoted so the remote
+  shell expands it.
+- Voice mode (**experimental** — labelled in the panel and tooltips): a Voice
+  panel beside the terminal with push-to-talk dictation
   (`F9` hold), a transcript box that sends prompts/commands to the active
   terminal, and automatic text-to-speech of agent responses. TTS defaults to
   **Auto · English + Tiếng Việt**: prose is chunked by sentence, routed to an
@@ -87,12 +119,14 @@ combining marks render correctly.
   `profile:tmux` tabs via `tmux new-session -A -s ...`); `Ctrl+Shift+R`
   re-applies the saved state at any time. Shell processes themselves restart
   fresh — use the tmux manager for work that must survive disconnects.
-- Workspaces (projects): group saved sessions under a named project in the
-  sidebar (`WORKSPACES` section, `+ Workspace`, **Edit**, **×**). Clicking a
-  workspace opens every session it lists as a balanced split layout (2 =
-  side-by-side, 3+ = grid) reusing already-open sessions. Stored in
-  `config.toml` as `[[workspaces]] { name, sessions = [...] }`; editable via
-  a dialog with per-profile checkboxes.
+- Workspace presets: one-click launch sets in the sidebar (`WORKSPACE PRESETS`
+  section, `+ Preset`, **Edit**, **×**). A preset is **not** a folder or
+  grouping — it opens every session it lists together as a balanced split
+  layout (2 = side-by-side, 3+ = grid) reusing already-open sessions. Grouping
+  sessions by where they run is the Environment label above. Stored in
+  `config.toml` as `[[workspaces]] { name, sessions = [...] }`; the editor
+  explains the distinction and lists each candidate as
+  `name · environment · shell`.
 - Command History / Command Center (`Ctrl+Shift+H` or the **History** button):
   typed command lines and voice/transcript prompts are recorded (newest
   first, deduped, capped at 500), persisted to `<config>.history.toml`,
@@ -300,6 +334,8 @@ key  = "C:/Users/you/.ssh/prod.pem"   # EC2 key, or omit for a password prompt
 command = "claude"                     # optional; omit for a login shell
 local = true                           # optional; local PTY instead of SSH
 shell = "pwsh"                         # optional; local shell when `local = true`
+environment = "PROD"                   # optional; any label — groups the sidebar
+start_dir = "/srv/app"                 # optional; folder the session opens in
 ```
 
 ## Run

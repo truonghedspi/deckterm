@@ -202,6 +202,8 @@ mod tests {
             shell: None,
             local: false,
             env: Default::default(),
+            environment: None,
+            start_dir: None,
         };
         let a = attach_profile(&p, "claude").unwrap();
         assert_eq!(a.command.as_deref(), Some("tmux new-session -A -s claude"));

@@ -10,11 +10,12 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::process::hidden_command;
 use crate::settings::McpServerConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,7 +524,7 @@ impl StdioBackend {
         if server.command.trim().is_empty() {
             return Err("MCP server command is empty".into());
         }
-        let mut cmd = Command::new(server.command.trim());
+        let mut cmd = hidden_command(server.command.trim());
         cmd.args(&server.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -657,7 +658,11 @@ mod tests {
 
     #[test]
     fn stdio_server_e2e_lists_and_calls_tools() {
-        if Command::new("node").arg("--version").output().is_err() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             eprintln!("node not available; skipping MCP stdio E2E");
             return;
         }

@@ -23,12 +23,27 @@ key = "C:/Users/you/.ssh/prod.pem"
 # command = "claude"
 # command = "codex"
 
+# Optional: free-form environment label used to group sessions in the sidebar.
+# Any label works ("SIT", "UAT", "PROD", "Dev", your own …); leave it out to
+# leave the session in "No environment".
+# environment = "PROD"
+
+# Optional: directory the session opens in.
+#   Remote (Linux/macOS): `cd <dir>` before the shell or command; for a tmux
+#   command (`tmux new-session …`) deckterm adds `-c <dir>` instead.
+#   Remote Windows: `pushd "<dir>"` (works in cmd.exe and PowerShell).
+#   Local: the shell's working directory (`~` expands to your home folder;
+#   WSL sessions accept a POSIX path via `wsl --cd <dir>`).
+# start_dir = "/srv/app"
+
 # Local sessions: set local = true and pick the shell (defaults to cmd.exe).
 # [[profiles]]
 # name = "local-pwsh"
 # host = "local"
 # local = true
 # shell = "pwsh"            # or "powershell", "wsl -d Ubuntu", "C:/Program Files/Git/bin/bash.exe"
+# environment = "DEV"
+# start_dir = "C:/projects/app"
 
 # Optional per-profile environment variables (local PTY env / SSH env request):
 # [profiles.env]
@@ -53,6 +68,20 @@ key = "C:/Users/you/.ssh/prod.pem"
 # mem_alert_percent = 85.0
 # disk_alert_percent = 90.0
 #
+# [settings.attention]
+# enabled = true
+# debounce_ms = 250          # quiet time before approval prompts count
+# quiet_ms = 500             # quiet time before a shell prompt means Finished
+# min_command_ms = 0         # mute fast OSC-133 completions under this
+# notify_input = true
+# notify_finished = true
+# beep_input = true
+# beep_finished = false
+# toast_input = false
+# toast_finished = false
+# speak_input = false
+# custom_input_patterns = ["deploy to production?"]
+#
 # [settings.ai]
 # endpoint = "https://api.openai.com/v1/chat/completions"
 # model = "gpt-4o-mini"
@@ -70,3 +99,12 @@ key = "C:/Users/you/.ssh/prod.pem"
 # user = "ec2-user"
 # key = "C:/Users/you/.ssh/staging.pem"
 # command = "codex"
+# environment = "UAT"
+# start_dir = "~/projects/app"
+
+# Workspace presets are one-click launch sets: they open the listed sessions
+# together in split panes (they do not group sessions — use `environment` for
+# grouping). Create/edit them in the sidebar ("WORKSPACE PRESETS").
+# [[workspaces]]
+# name = "Morning stack"
+# sessions = ["prod", "staging"]

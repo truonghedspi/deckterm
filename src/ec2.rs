@@ -9,6 +9,7 @@
 use serde_json::Value;
 
 use crate::config::Profile;
+use crate::process::hidden_command;
 use crate::settings::AppSettings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +110,7 @@ pub fn describe_instances_with_cli(
     region: Option<&str>,
     aws_profile: Option<&str>,
 ) -> Result<Vec<Ec2Instance>, String> {
-    let out = std::process::Command::new(cli)
+    let out = hidden_command(cli)
         .args(describe_args(region, aws_profile))
         .output()
         .map_err(|e| {
@@ -154,6 +155,8 @@ pub fn ssh_profile(inst: &Ec2Instance, user: &str) -> Result<Profile, String> {
         shell: None,
         local: false,
         env: Default::default(),
+        environment: None,
+        start_dir: None,
     })
 }
 
@@ -201,15 +204,14 @@ pub fn ssm_profile(inst: &Ec2Instance, region: Option<&str>, aws_profile: Option
         shell: Some(ssm_shell_command(&inst.id, region, aws_profile)),
         local: true,
         env: Default::default(),
+        environment: None,
+        start_dir: None,
     }
 }
 
 /// True when the AWS CLI binary exists on PATH (for UI hints).
 pub fn cli_available() -> bool {
-    std::process::Command::new(aws_cli())
-        .arg("--version")
-        .output()
-        .is_ok()
+    hidden_command(&aws_cli()).arg("--version").output().is_ok()
 }
 
 /// Environment variables from settings are not used by AWS CLI calls here;

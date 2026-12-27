@@ -40,6 +40,34 @@ pub struct Profile {
     /// exported at the start of an SSH session's command).
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// User-defined environment label used to group the session in the
+    /// sidebar (free-form: "SIT", "UAT", "PROD", "Dev", …). `None` means
+    /// ungrouped. One session belongs to at most one environment.
+    #[serde(default)]
+    pub environment: Option<String>,
+    /// Directory the session starts in. Local sessions: the shell's working
+    /// directory (supports `~`). Remote sessions: the remote directory (POSIX
+    /// `cd` or `tmux -c`; Windows paths use `pushd`).
+    #[serde(default)]
+    pub start_dir: Option<String>,
+}
+
+impl Profile {
+    /// Trimmed, non-empty environment label.
+    pub fn environment_label(&self) -> Option<&str> {
+        self.environment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Trimmed, non-empty start directory.
+    pub fn start_directory(&self) -> Option<&str> {
+        self.start_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn default_user() -> String {
@@ -282,6 +310,8 @@ mod tests {
             shell: None,
             local: false,
             env: HashMap::from([("FOO".to_string(), "bar".to_string())]),
+            environment: None,
+            start_dir: None,
         });
         cfg.settings.ai.api_key = Some("sk-test-secret".into());
         cfg.save(path).unwrap();
@@ -346,6 +376,8 @@ mod tests {
             shell: None,
             local: false,
             env: HashMap::new(),
+            environment: None,
+            start_dir: None,
         });
         updated.save(&path).unwrap();
         assert!(bak.exists());
@@ -395,6 +427,40 @@ mod tests {
         .unwrap();
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.profiles[0].password.as_deref(), Some("plain"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn profile_environment_and_start_dir_roundtrip_and_legacy_default() {
+        let path = std::env::temp_dir().join(format!(
+            "deckterm-config-envgroup-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut cfg = Config::default();
+        cfg.profiles.push(Profile {
+            name: "web".into(),
+            host: "example.com".into(),
+            user: "ubuntu".into(),
+            port: 22,
+            key: None,
+            password: None,
+            command: None,
+            shell: None,
+            local: false,
+            env: HashMap::new(),
+            environment: Some("  SIT  ".into()),
+            start_dir: Some(" /srv/app ".into()),
+        });
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.profiles[0].environment_label(), Some("SIT"));
+        assert_eq!(loaded.profiles[0].start_directory(), Some("/srv/app"));
+        // Legacy profiles without the new keys load with None.
+        std::fs::write(&path, "[[profiles]]\nname = \"old\"\nhost = \"h\"\n").unwrap();
+        let old = Config::load(&path).unwrap();
+        assert!(old.profiles[0].environment.is_none());
+        assert!(old.profiles[0].start_dir.is_none());
         let _ = std::fs::remove_file(&path);
     }
 }
