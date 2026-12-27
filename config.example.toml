@@ -63,6 +63,7 @@ key = "C:/Users/you/.ssh/prod.pem"
 # [settings]
 # theme = "dark"            # or "light"
 # font_size = 15.0
+# auto_update = true        # check GitHub Releases at startup, install on exit
 # monitor_interval_secs = 5
 # cpu_alert_percent = 85.0
 # mem_alert_percent = 85.0

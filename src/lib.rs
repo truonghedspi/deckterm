@@ -30,6 +30,7 @@ pub mod term;
 pub mod tmux;
 pub mod transfer;
 pub mod tunnel;
+pub mod update;
 pub mod view;
 pub mod voice;
 pub mod workspace;

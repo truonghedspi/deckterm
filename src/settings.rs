@@ -207,6 +207,10 @@ pub struct AppSettings {
     /// Opt-in experimental Voice mode (push-to-talk, TTS, auto-read).
     #[serde(default)]
     pub voice_enabled: bool,
+    /// Check GitHub Releases on startup and automatically download/install a
+    /// newer portable build (installed + relaunched when the app exits).
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     #[serde(default = "default_monitor_interval")]
     pub monitor_interval_secs: u64,
     #[serde(default = "default_cpu_alert")]
@@ -233,6 +237,7 @@ impl Default for AppSettings {
             scrollback_lines: default_scrollback_lines(),
             attention: AttentionSettings::default(),
             voice_enabled: false,
+            auto_update: true,
             monitor_interval_secs: default_monitor_interval(),
             cpu_alert_percent: default_cpu_alert(),
             mem_alert_percent: default_mem_alert(),
@@ -276,6 +281,7 @@ mod tests {
         assert_eq!(s.font_size, 15.0);
         assert!(s.attention.enabled);
         assert!(!s.voice_enabled);
+        assert!(s.auto_update);
         assert_eq!(s.attention.debounce_ms, 250);
         assert_eq!(s.attention.quiet_ms, 500);
         assert!(s.attention.beep_input);

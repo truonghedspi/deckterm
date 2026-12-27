@@ -31,6 +31,7 @@ use crate::shell_integration::{OscScanner, ShellState};
 use crate::tmux;
 use crate::transfer::{self, RemoteEntry};
 use crate::tunnel::{self, TunnelConfig, TunnelKind};
+use crate::update;
 use crate::voice::{self, ReadingMode, SttEvent, SttSession, TtsService};
 use crate::workspace::{self, PaneLayout, SavedLayout, SplitDir};
 use crate::{mux, pty, ssh, term};
@@ -1209,10 +1210,11 @@ enum SettingsTab {
     Ai,
     Mcp,
     Voice,
+    Updates,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 8] = [
+    const ALL: [SettingsTab; 9] = [
         SettingsTab::Appearance,
         SettingsTab::Terminal,
         SettingsTab::Attention,
@@ -1221,6 +1223,7 @@ impl SettingsTab {
         SettingsTab::Ai,
         SettingsTab::Mcp,
         SettingsTab::Voice,
+        SettingsTab::Updates,
     ];
 
     fn label(self) -> &'static str {
@@ -1233,6 +1236,7 @@ impl SettingsTab {
             SettingsTab::Ai => "AI assistant",
             SettingsTab::Mcp => "MCP servers",
             SettingsTab::Voice => "Voice (experimental)",
+            SettingsTab::Updates => "Updates",
         }
     }
 }
@@ -1850,6 +1854,36 @@ struct AttentionNotice {
     reason: String,
 }
 
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Ready(String),
+    Failed(String),
+}
+
+struct UpdaterUi {
+    state: UpdateState,
+    rx: Option<std::sync::mpsc::Receiver<update::UpdateEvent>>,
+    staged: Option<update::StagedUpdate>,
+}
+
+impl Default for UpdaterUi {
+    fn default() -> Self {
+        Self {
+            state: UpdateState::Idle,
+            rx: None,
+            staged: None,
+        }
+    }
+}
+
 pub struct GuiApp {
     rt: tokio::runtime::Runtime,
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
@@ -1902,6 +1936,8 @@ pub struct GuiApp {
     shortcuts_open: bool,
     /// Application settings (theme, font size, env, templates, AI, MCP).
     settings: AppSettings,
+    /// Background self-updater state (check, download, stage for exit).
+    updater: UpdaterUi,
     /// Theme currently installed into the egui context (avoid re-styling and
     /// forcing an immediate repaint on every frame).
     applied_theme: AppTheme,
@@ -1981,6 +2017,7 @@ impl GuiApp {
             pane_geoms: HashMap::new(),
             shortcuts_open: false,
             settings: stored.settings,
+            updater: UpdaterUi::default(),
             applied_theme: initial_theme,
             tunnels: stored.tunnels,
             tunnel_stops: HashMap::new(),
@@ -2678,6 +2715,102 @@ impl GuiApp {
             }
         }
         let _ = self.persist_profiles();
+    }
+
+    /// Start the background update check + download/stage worker. The staged
+    /// build is installed and the app relaunched when it exits.
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.updater.rx.is_some() || self.updater.staged.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.updater.rx = Some(rx);
+        self.updater.state = UpdateState::Checking;
+        let cfg_path = self.cfg_path.clone();
+        std::thread::spawn(move || {
+            let mut progress = |ev: update::UpdateEvent| {
+                let _ = tx.send(ev);
+            };
+            if let Err(e) =
+                update::check_and_stage_latest(&cfg_path, env!("CARGO_PKG_VERSION"), &mut progress)
+            {
+                let _ = tx.send(update::UpdateEvent::Failed(e));
+            }
+        });
+        ctx.request_repaint();
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.updater.rx.take() else {
+            return;
+        };
+        let mut keep = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => match ev {
+                    update::UpdateEvent::Checking => {
+                        self.updater.state = UpdateState::Checking;
+                    }
+                    update::UpdateEvent::UpToDate { version } => {
+                        self.updater.state = UpdateState::UpToDate(version);
+                    }
+                    update::UpdateEvent::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => {
+                        self.updater.state = UpdateState::Downloading {
+                            version,
+                            downloaded,
+                            total,
+                        };
+                    }
+                    update::UpdateEvent::Ready(staged) => {
+                        let version = staged.version.clone();
+                        self.updater.state = UpdateState::Ready(version.clone());
+                        self.updater.staged = Some(staged);
+                        self.notice = Some((
+                            format!("deckterm v{version} downloaded — installs on exit"),
+                            Instant::now(),
+                        ));
+                    }
+                    update::UpdateEvent::Failed(e) => {
+                        self.updater.state = UpdateState::Failed(e);
+                    }
+                },
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    keep = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if matches!(
+                        self.updater.state,
+                        UpdateState::Checking | UpdateState::Downloading { .. }
+                    ) {
+                        self.updater.state =
+                            UpdateState::Failed("Update check ended unexpectedly".into());
+                    }
+                    break;
+                }
+            }
+        }
+        if keep {
+            self.updater.rx = Some(rx);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Called on exit: swap in the staged executable and relaunch the new
+    /// version through a detached helper process.
+    fn install_staged_update(&mut self) {
+        let Some(staged) = self.updater.staged.take() else {
+            return;
+        };
+        let default_cfg = Config::default_path();
+        let cfg_override = (self.cfg_path != default_cfg).then_some(self.cfg_path.as_path());
+        if let Err(e) = staged.install_on_exit(cfg_override) {
+            self.log_error(&format!("update install failed: {e}"));
+        }
     }
 
     /// Persist a validated Settings draft. Existing per-pane font overrides are
@@ -8271,6 +8404,7 @@ impl GuiApp {
         let mut draft = std::mem::take(&mut self.tools.settings_draft);
         let mut save = false;
         let mut cancel = false;
+        let mut check_update = false;
         let mut active_tab = self.tools.settings_tab;
         egui::Window::new("Settings")
             .open(&mut open)
@@ -8859,6 +8993,115 @@ impl GuiApp {
                                 .color(text_faint()),
                             );
                         }
+                        SettingsTab::Updates => {
+                            ui.label(
+                                RichText::new("Application updates")
+                                    .strong()
+                                    .color(accent_color()),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Current version: v{}",
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .size(12.0)
+                                .color(text_dim()),
+                            );
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut draft.auto_update,
+                                "Check for updates automatically on startup",
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "When a newer release is found, deckterm downloads the portable build, verifies its SHA-256 checksum, installs it when you exit, and relaunches the new version.",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
+                            ui.add_space(6.0);
+                            match &self.updater.state {
+                                UpdateState::Idle => {
+                                    ui.label(
+                                        RichText::new("Not checked yet.")
+                                            .size(11.0)
+                                            .color(text_dim()),
+                                    );
+                                }
+                                UpdateState::Checking => {
+                                    ui.label(
+                                        RichText::new("Checking GitHub Releases…")
+                                            .size(11.0)
+                                            .color(text_dim()),
+                                    );
+                                }
+                                UpdateState::UpToDate(version) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Up to date (v{version} is the latest release)."
+                                        ))
+                                        .size(11.0)
+                                        .color(green_color()),
+                                    );
+                                }
+                                UpdateState::Downloading {
+                                    version,
+                                    downloaded,
+                                    total,
+                                } => {
+                                    let label = match total {
+                                        Some(total) if *total > 0 => format!(
+                                            "Downloading v{version}… {:.1} / {:.1} MB",
+                                            *downloaded as f64 / 1_048_576.0,
+                                            *total as f64 / 1_048_576.0
+                                        ),
+                                        _ => format!(
+                                            "Downloading v{version}… {:.1} MB",
+                                            *downloaded as f64 / 1_048_576.0
+                                        ),
+                                    };
+                                    ui.label(
+                                        RichText::new(label).size(11.0).color(text_dim()),
+                                    );
+                                }
+                                UpdateState::Ready(version) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Update v{version} downloaded and verified — installs automatically when you exit, then relaunches deckterm."
+                                        ))
+                                        .size(11.0)
+                                        .color(green_color()),
+                                    );
+                                }
+                                UpdateState::Failed(err) => {
+                                    ui.label(
+                                        RichText::new(format!("Update check failed: {err}"))
+                                            .size(11.0)
+                                            .color(red_color()),
+                                    );
+                                }
+                            }
+                            ui.add_space(6.0);
+                            let busy = self.updater.rx.is_some();
+                            let ready = self.updater.staged.is_some();
+                            ui.horizontal(|ui| {
+                                let resp = btn_secondary(
+                                    ui,
+                                    Icon::Refresh,
+                                    "Check for updates now",
+                                );
+                                if !busy && !ready && resp.clicked() {
+                                    check_update = true;
+                                }
+                                if busy {
+                                    ui.label(
+                                        RichText::new("Working…")
+                                            .size(10.5)
+                                            .color(text_faint()),
+                                    );
+                                }
+                            });
+                        }
                     });
                 if let Some(e) = &self.tools.settings_error {
                     ui.colored_label(red_color(), e);
@@ -8886,6 +9129,7 @@ impl GuiApp {
             draft.font_size = AppSettings::clamped_font_size(draft.font_size);
             draft.scrollback_lines = AppSettings::clamped_scrollback(draft.scrollback_lines);
             draft.attention = draft.attention.clamped();
+            let auto_update_was_enabled = self.settings.auto_update;
             match self.apply_settings_draft(draft.clone()) {
                 Ok(()) => {
                     self.tools.settings_open = false;
@@ -8894,6 +9138,9 @@ impl GuiApp {
                     configure_style(ctx, self.settings.theme);
                     self.applied_theme = self.settings.theme;
                     self.sync_voice_enabled();
+                    if !auto_update_was_enabled && self.settings.auto_update {
+                        self.start_update_check(ctx);
+                    }
                     self.notice = Some(("Settings saved".into(), Instant::now()));
                     ctx.request_repaint();
                     return;
@@ -8907,6 +9154,9 @@ impl GuiApp {
             }
         }
         self.tools.settings_draft = draft;
+        if check_update {
+            self.start_update_check(ctx);
+        }
         if cancel || !open {
             self.cancel_settings_dialog(ctx);
         }
@@ -10790,6 +11040,7 @@ impl eframe::App for GuiApp {
         }
         let had_messages = self.drain_messages();
         self.poll_tools();
+        self.poll_update(ctx);
         // Keep timers (push-to-talk release, dictation, speech) responsive even
         // when no session is live.
         if self.voice.listening {
@@ -10856,9 +11107,11 @@ impl eframe::App for GuiApp {
     }
 
     /// Save the running state (open tabs, layout, focus, panels) when the app
-    /// exits; the next launch restores it.
+    /// exits; the next launch restores it. A staged update is installed and
+    /// the new version relaunched by a detached helper after this process exits.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_quiet();
+        self.install_staged_update();
     }
 }
 
@@ -12009,7 +12262,7 @@ pub fn run(
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            let app = GuiApp::new(
+            let mut app = GuiApp::new(
                 rt,
                 specs,
                 mux_addr,
@@ -12021,6 +12274,9 @@ pub fn run(
                 ui_state,
             );
             configure_style(&cc.egui_ctx, app.settings.theme);
+            if app.settings.auto_update {
+                app.start_update_check(&cc.egui_ctx);
+            }
             Ok(Box::new(app))
         }),
     )

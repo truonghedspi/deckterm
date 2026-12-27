@@ -93,6 +93,12 @@ combining marks render correctly.
   `SttSession::start_from_wav` runs the real dictation engine over a WAV file
   (used by the E2E test that synthesizes speech with SAPI TTS and recognizes it
   back).
+- Automatic updates (enabled by default): on startup the GUI checks GitHub
+  Releases for a newer version, downloads the portable Windows x64 build,
+  verifies the release SHA-256 checksum, stages it, and installs + relaunches
+  the new version when you exit. Settings → **Updates** shows the current
+  version, download progress and status, toggles the startup check, and has
+  **Check for updates now**.
 - GUI session manager: the left sidebar lists saved sessions (profiles) —
   click a name to open/focus it, **Edit** to edit, **×** to delete (with
   confirmation), **+ New session** to create. The editor dialog edits
