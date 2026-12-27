@@ -204,6 +204,9 @@ pub struct AppSettings {
     /// Smart background-terminal attention detection.
     #[serde(default)]
     pub attention: AttentionSettings,
+    /// Opt-in experimental Voice mode (push-to-talk, TTS, auto-read).
+    #[serde(default)]
+    pub voice_enabled: bool,
     #[serde(default = "default_monitor_interval")]
     pub monitor_interval_secs: u64,
     #[serde(default = "default_cpu_alert")]
@@ -229,6 +232,7 @@ impl Default for AppSettings {
             font_size: default_font_size(),
             scrollback_lines: default_scrollback_lines(),
             attention: AttentionSettings::default(),
+            voice_enabled: false,
             monitor_interval_secs: default_monitor_interval(),
             cpu_alert_percent: default_cpu_alert(),
             mem_alert_percent: default_mem_alert(),
@@ -271,6 +275,7 @@ mod tests {
         assert_eq!(s.theme, AppTheme::Dark);
         assert_eq!(s.font_size, 15.0);
         assert!(s.attention.enabled);
+        assert!(!s.voice_enabled);
         assert_eq!(s.attention.debounce_ms, 250);
         assert_eq!(s.attention.quiet_ms, 500);
         assert!(s.attention.beep_input);

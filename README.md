@@ -69,7 +69,10 @@ combining marks render correctly.
   `pushd "<dir>"` — works in both cmd.exe and PowerShell, followed by the
   command when one is configured. `~` / `~/…` stays unquoted so the remote
   shell expands it.
-- Voice mode (**experimental** — labelled in the panel and tooltips): a Voice
+- Voice mode (**experimental, disabled by default** — enable it in
+  **Settings → Voice (experimental)**; while off, the Voice button, Voice
+  panel, `F9`, `Ctrl+Shift+U`, voice palette entries and speech alerts are
+  hidden/inactive, and `F9` is passed through to the terminal): a Voice
   panel beside the terminal with push-to-talk dictation
   (`F9` hold), a transcript box that sends prompts/commands to the active
   terminal, and automatic text-to-speech of agent responses. TTS defaults to
@@ -110,7 +113,8 @@ combining marks render correctly.
   elsewhere clears the selection.
 - Keyboard shortcuts reference (`F1` or **Shortcuts  F1** in the toolbar;
   command palette *Keyboard shortcuts*): a grouped overlay with every shortcut
-  (sessions, panes, terminal/clipboard, voice), closable with `Esc`.
+  (sessions, panes, terminal/clipboard, plus voice rows only when Voice mode
+  is enabled), closable with `Esc`.
 - Exit-save / reopen-restore: when the GUI exits it writes the running state to
   `config.toml` (`[ui]`: every open tab including background tabs, focused
   session, zoom, sidebar/voice visibility, plus `[layout]`). Launching with no
@@ -375,8 +379,8 @@ deckterm --attach --port 12345
 |-----------------------------|-------------------------------------|
 | `Ctrl+K`                    | command palette (actions + sessions) |
 | `Ctrl+B`                    | toggle sidebar                      |
-| `Ctrl+Shift+U`              | toggle Voice panel                  |
-| `F9` (hold)                 | push-to-talk dictation → transcript → send |
+| `Ctrl+Shift+U`              | toggle Voice panel (when Voice mode is enabled) |
+| `F9` (hold)                 | push-to-talk dictation → transcript → send (when Voice mode is enabled) |
 | `F1`                        | keyboard shortcuts overlay          |
 | drag / double-click / triple-click | select text / word or path / line (auto-copies on release) |
 | `Enter` in sidebar search   | open the first matching saved session |

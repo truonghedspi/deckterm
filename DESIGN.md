@@ -169,7 +169,15 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   `name · environment · shell`. Sidebar workspace rows have open/Edit/×;
   the editor dialog edits name and per-profile checkboxes.
 - Voice UI is labelled **EXPERIMENTAL** (voice panel header chip, subtitle,
-  toolbar tooltip, shortcuts entry) since dictation/TTS can be unstable.
+  toolbar tooltip, shortcuts entry) since dictation/TTS can be unstable, and
+  is **off by default**: `settings.voice_enabled = false` until toggled in
+  **Settings → Voice (experimental)**. When disabled, `VoiceUi::new(false)`
+  skips the SAPI voice-list probe, `process_voice` is inert (no F9/PTT,
+  auto-read, or speech), the top-bar Voice button, panel, palette entries,
+  shortcut rows and speech alerts are hidden, and `F9` is forwarded to the
+  terminal; saving Settings calls `sync_voice_enabled()` to open/close the
+  panel and stop dictation/speech. Enabling restores the panel and honours a
+  saved `ui.voice_open`.
 - Remote tmux manager (`src/tmux.rs` + `ssh::exec`): `ssh::exec` opens an SSH
   session, authenticates with the same key/password + host-key TOFU pinning
   as terminal sessions, execs a command, collects stdout/stderr and

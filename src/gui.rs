@@ -539,13 +539,14 @@ impl TmuxUi {
 }
 
 impl VoiceUi {
-    fn new() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(voice::list_voices());
-        });
+    fn new(enabled: bool) -> Self {
+        let voices_rx = if enabled {
+            Self::spawn_voice_list()
+        } else {
+            None
+        };
         Self {
-            open: true,
+            open: enabled,
             auto_read: true,
             mode: ReadingMode::Summary,
             transcript: String::new(),
@@ -556,7 +557,7 @@ impl VoiceUi {
             stt_error: None,
             tts: TtsService::start(),
             voices: Vec::new(),
-            voices_rx: Some(rx),
+            voices_rx,
             selected_voice: String::new(),
             rate: 0,
             muted: false,
@@ -565,6 +566,37 @@ impl VoiceUi {
             last_active: None,
             ptt_started: false,
             ptt_release_at: None,
+        }
+    }
+
+    /// Spawn the background SAPI voice-list probe (used only when voice is
+    /// enabled, so a default-off install never starts PowerShell).
+    fn spawn_voice_list() -> Option<std::sync::mpsc::Receiver<Vec<String>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(voice::list_voices());
+        });
+        Some(rx)
+    }
+
+    /// React to the Settings `voice_enabled` toggle: enabling fetches the
+    /// voice list and opens the panel; disabling closes it and cuts off any
+    /// active dictation or speech.
+    fn set_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.voices.is_empty() && self.voices_rx.is_none() {
+                self.voices_rx = Self::spawn_voice_list();
+            }
+            self.open = true;
+        } else {
+            self.open = false;
+            self.listening = false;
+            self.stt = None;
+            self.stt_error = None;
+            self.ptt_started = false;
+            self.ptt_release_at = None;
+            self.confirm_send = None;
+            self.tts.stop();
         }
     }
 }
@@ -1176,10 +1208,11 @@ enum SettingsTab {
     Templates,
     Ai,
     Mcp,
+    Voice,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 7] = [
+    const ALL: [SettingsTab; 8] = [
         SettingsTab::Appearance,
         SettingsTab::Terminal,
         SettingsTab::Attention,
@@ -1187,6 +1220,7 @@ impl SettingsTab {
         SettingsTab::Templates,
         SettingsTab::Ai,
         SettingsTab::Mcp,
+        SettingsTab::Voice,
     ];
 
     fn label(self) -> &'static str {
@@ -1198,6 +1232,7 @@ impl SettingsTab {
             SettingsTab::Templates => "Templates",
             SettingsTab::Ai => "AI assistant",
             SettingsTab::Mcp => "MCP servers",
+            SettingsTab::Voice => "Voice (experimental)",
         }
     }
 }
@@ -1601,6 +1636,102 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Grouped keyboard-shortcut reference rows for the F1 overlay. Voice rows
+/// are only listed when Voice mode is enabled in Settings.
+fn shortcut_sections(
+    voice_enabled: bool,
+) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let mut help = Vec::new();
+    if voice_enabled {
+        help.push(("F9 (hold)", "Push-to-talk dictation → active terminal"));
+        help.push((
+            "Ctrl+Shift+U",
+            "Toggle Voice panel (experimental · auto-read, reading mode)",
+        ));
+    }
+    help.push((
+        "Enter in sidebar search",
+        "Open the first matching saved session",
+    ));
+    help.push(("F1", "Toggle this shortcuts panel"));
+    help.push(("Esc", "Close this panel or cancel the open dialog"));
+    let help_title = if voice_enabled {
+        "Voice & help"
+    } else {
+        "Help"
+    };
+    vec![
+        (
+            "Sessions & workspaces",
+            vec![
+                (
+                    "Ctrl+Shift+N / Ctrl+Shift+T",
+                    "New local shell session (tab)",
+                ),
+                ("Ctrl+Shift+W", "Close focused session"),
+                ("Middle-click tab", "Close that session"),
+                ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous session"),
+                ("Ctrl+1 … Ctrl+9", "Jump to session position"),
+                ("Ctrl+B", "Show / hide sidebar"),
+                ("Ctrl+Shift+H", "Command history (Command Center)"),
+                ("Ctrl+Shift+R", "Restore saved layout & sessions"),
+                ("Ctrl+K", "Command palette"),
+            ],
+        ),
+        (
+            "Panes",
+            vec![
+                ("Ctrl+Shift+D", "Split focused pane side-by-side"),
+                ("Ctrl+Shift+E", "Split focused pane stacked"),
+                ("Alt+Enter", "Zoom / unzoom focused pane"),
+                (
+                    "Click pane / V H Z ×",
+                    "Focus pane / pane toolbar (split, zoom, close)",
+                ),
+                ("Drag divider", "Resize panes (layout saved automatically)"),
+            ],
+        ),
+        (
+            "Terminal & clipboard",
+            vec![
+                (
+                    "Drag / double / triple-click",
+                    "Select text / word / line — copies on release",
+                ),
+                (
+                    "Ctrl+C / Ctrl+Shift+C / Ctrl+Insert",
+                    "Copy selection; with no selection sends SIGINT (^C)",
+                ),
+                (
+                    "Ctrl+V / Ctrl+Shift+V / Shift+Insert",
+                    "Paste clipboard into the active terminal",
+                ),
+                ("Ctrl+X", "Copy selection; with no selection sends ^X"),
+                ("Mouse wheel", "Scroll back; typing returns to live view"),
+                (
+                    "Tab",
+                    "Fill inline history suggestion (ghost text); otherwise shell completion",
+                ),
+            ],
+        ),
+        (help_title, help),
+        (
+            "Tools & AI",
+            vec![
+                ("Ctrl+,", "Settings (theme, fonts, env, templates, AI/MCP)"),
+                ("Ctrl+Shift+F", "Search terminal output"),
+                ("Ctrl+Shift+A", "AI assistant (explain error, ask)"),
+                ("Ctrl+Shift+Y", "Approval Center"),
+                ("Ctrl+= / Ctrl+-", "Per-pane terminal font size"),
+                (
+                    "Tools ▾ menu",
+                    "SFTP files, tunnels, monitoring, agents, EC2/SSM, MCP",
+                ),
+            ],
+        ),
+    ]
+}
+
 /// Theme that should be painted this frame. While Settings is open the draft
 /// theme is used so Dark/Light previews immediately; otherwise the saved theme.
 fn effective_ui_theme(saved: AppTheme, settings_open: bool, draft: AppTheme) -> AppTheme {
@@ -1814,6 +1945,7 @@ impl GuiApp {
         let history = CommandHistory::load(&history_path);
         let stored = Config::load(&cfg_path).unwrap_or_default();
         let initial_theme = stored.settings.theme;
+        let voice_enabled = stored.settings.voice_enabled;
         let font_sizes = ui_state.font_sizes.clone();
         let mut app = Self {
             rt,
@@ -1834,7 +1966,7 @@ impl GuiApp {
             last_cols: 80,
             last_rows: 24,
             confirm_delete: None,
-            voice: VoiceUi::new(),
+            voice: VoiceUi::new(voice_enabled),
             layout: None,
             zoomed: false,
             history,
@@ -1861,7 +1993,7 @@ impl GuiApp {
             log_path,
             pending_attention_notices: Vec::new(),
         };
-        app.voice.open = ui_state.voice_open.unwrap_or(true);
+        app.voice.open = app.settings.voice_enabled && ui_state.voice_open.unwrap_or(false);
         app.tools.ai_history = ai::load_history(&config::state_path(&app.cfg_path, "ai.json"));
         app.tools.monitor_histories =
             monitor::load_histories(&config::state_path(&app.cfg_path, "monitor.json"));
@@ -1971,7 +2103,7 @@ impl GuiApp {
                         &format!("{}: {}", n.kind.label(), n.reason),
                     );
                 }
-                if cfg.speak_input {
+                if cfg.speak_input && self.settings.voice_enabled {
                     let voice = self.voice.selected_voice.clone();
                     self.voice.tts.speak(
                         format!("{}: {}. {}", n.kind.label(), n.name, n.reason),
@@ -2565,6 +2697,14 @@ impl GuiApp {
         Ok(())
     }
 
+    /// Keep the Voice panel state in sync with the saved `voice_enabled`
+    /// setting after Settings are applied or reloaded.
+    fn sync_voice_enabled(&mut self) {
+        let enabled = self.settings.voice_enabled;
+        self.voice.set_enabled(enabled);
+        self.persist_quiet();
+    }
+
     /// Cancel Settings, discarding the live theme/font preview and reloading the
     /// saved values.
     fn cancel_settings_dialog(&mut self, ctx: &egui::Context) {
@@ -3156,7 +3296,7 @@ impl GuiApp {
             self.sidebar_open = !self.sidebar_open;
             self.persist_quiet();
         }
-        if sc.toggle_voice {
+        if sc.toggle_voice && self.settings.voice_enabled {
             self.voice.open = !self.voice.open;
             self.persist_quiet();
         }
@@ -3220,91 +3360,7 @@ impl GuiApp {
             return;
         }
         let mut close = false;
-        let sections: [(&str, &[(&str, &str)]); 5] = [
-            (
-                "Sessions & workspaces",
-                &[
-                    (
-                        "Ctrl+Shift+N / Ctrl+Shift+T",
-                        "New local shell session (tab)",
-                    ),
-                    ("Ctrl+Shift+W", "Close focused session"),
-                    ("Middle-click tab", "Close that session"),
-                    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous session"),
-                    ("Ctrl+1 … Ctrl+9", "Jump to session position"),
-                    ("Ctrl+B", "Show / hide sidebar"),
-                    ("Ctrl+Shift+H", "Command history (Command Center)"),
-                    ("Ctrl+Shift+R", "Restore saved layout & sessions"),
-                    ("Ctrl+K", "Command palette"),
-                ],
-            ),
-            (
-                "Panes",
-                &[
-                    ("Ctrl+Shift+D", "Split focused pane side-by-side"),
-                    ("Ctrl+Shift+E", "Split focused pane stacked"),
-                    ("Alt+Enter", "Zoom / unzoom focused pane"),
-                    (
-                        "Click pane / V H Z ×",
-                        "Focus pane / pane toolbar (split, zoom, close)",
-                    ),
-                    ("Drag divider", "Resize panes (layout saved automatically)"),
-                ],
-            ),
-            (
-                "Terminal & clipboard",
-                &[
-                    (
-                        "Drag / double / triple-click",
-                        "Select text / word / line — copies on release",
-                    ),
-                    (
-                        "Ctrl+C / Ctrl+Shift+C / Ctrl+Insert",
-                        "Copy selection; with no selection sends SIGINT (^C)",
-                    ),
-                    (
-                        "Ctrl+V / Ctrl+Shift+V / Shift+Insert",
-                        "Paste clipboard into the active terminal",
-                    ),
-                    ("Ctrl+X", "Copy selection; with no selection sends ^X"),
-                    ("Mouse wheel", "Scroll back; typing returns to live view"),
-                    (
-                        "Tab",
-                        "Fill inline history suggestion (ghost text); otherwise shell completion",
-                    ),
-                ],
-            ),
-            (
-                "Voice & help",
-                &[
-                    ("F9 (hold)", "Push-to-talk dictation → active terminal"),
-                    (
-                        "Ctrl+Shift+U",
-                        "Toggle Voice panel (experimental · auto-read, reading mode)",
-                    ),
-                    (
-                        "Enter in sidebar search",
-                        "Open the first matching saved session",
-                    ),
-                    ("F1", "Toggle this shortcuts panel"),
-                    ("Esc", "Close this panel or cancel the open dialog"),
-                ],
-            ),
-            (
-                "Tools & AI",
-                &[
-                    ("Ctrl+,", "Settings (theme, fonts, env, templates, AI/MCP)"),
-                    ("Ctrl+Shift+F", "Search terminal output"),
-                    ("Ctrl+Shift+A", "AI assistant (explain error, ask)"),
-                    ("Ctrl+Shift+Y", "Approval Center"),
-                    ("Ctrl+= / Ctrl+-", "Per-pane terminal font size"),
-                    (
-                        "Tools ▾ menu",
-                        "SFTP files, tunnels, monitoring, agents, EC2/SSM, MCP",
-                    ),
-                ],
-            ),
-        ];
+        let sections = shortcut_sections(self.settings.voice_enabled);
         egui::Window::new("Keyboard shortcuts")
             .collapsible(false)
             .resizable(false)
@@ -3336,13 +3392,13 @@ impl GuiApp {
                                 .show(ui, |ui| {
                                     for (keys, desc) in rows {
                                         ui.label(
-                                            RichText::new(*keys)
+                                            RichText::new(keys)
                                                 .size(11.5)
                                                 .monospace()
                                                 .color(text_color()),
                                         );
                                         ui.label(
-                                            RichText::new(*desc)
+                                            RichText::new(desc)
                                                 .size(11.5)
                                                 .color(text_dim()),
                                         );
@@ -3605,7 +3661,9 @@ impl GuiApp {
                     modifiers,
                     ..
                 } => {
-                    if is_reserved_shortcut(key, modifiers) {
+                    let reserved = is_reserved_shortcut(key, modifiers)
+                        && (key != egui::Key::F9 || self.settings.voice_enabled);
+                    if reserved {
                         continue;
                     }
                     match key {
@@ -4758,8 +4816,10 @@ impl GuiApp {
                 }
                 UiAction::OpenPalette => self.palette = Some(PaletteState::open()),
                 UiAction::ToggleVoice => {
-                    self.voice.open = !self.voice.open;
-                    self.persist_quiet();
+                    if self.settings.voice_enabled {
+                        self.voice.open = !self.voice.open;
+                        self.persist_quiet();
+                    }
                 }
                 UiAction::StopSpeaking => {
                     self.voice.tts.stop();
@@ -5017,7 +5077,11 @@ impl GuiApp {
 
     /// Per-frame voice pipeline: voice list, dictation events, push-to-talk
     /// (F9), and automatic reading of new terminal output once it goes quiet.
+    /// Inert unless Voice mode is enabled in Settings.
     fn process_voice(&mut self, ctx: &egui::Context) {
+        if !self.settings.voice_enabled {
+            return;
+        }
         if let Some(rx) = &self.voice.voices_rx {
             if let Ok(v) = rx.try_recv() {
                 self.voice.voices = v;
@@ -5185,19 +5249,21 @@ impl GuiApp {
             "Ctrl+B".into(),
             UiAction::ToggleSidebar,
         );
-        push(
-            format!(
-                "{} voice panel",
-                if self.voice.open { "Hide" } else { "Show" }
-            ),
-            "Ctrl+Shift+U".into(),
-            UiAction::ToggleVoice,
-        );
-        push(
-            "Stop speaking".into(),
-            String::new(),
-            UiAction::StopSpeaking,
-        );
+        if self.settings.voice_enabled {
+            push(
+                format!(
+                    "{} voice panel",
+                    if self.voice.open { "Hide" } else { "Show" }
+                ),
+                "Ctrl+Shift+U".into(),
+                UiAction::ToggleVoice,
+            );
+            push(
+                "Stop speaking".into(),
+                String::new(),
+                UiAction::StopSpeaking,
+            );
+        }
         push(
             "Increase terminal font size".into(),
             "Ctrl+=".into(),
@@ -5730,8 +5796,9 @@ impl GuiApp {
         self.last_tab_scroll_active = active;
         let sessions = &self.sessions;
         let sidebar_open = self.sidebar_open;
-        let voice_open = self.voice.open;
-        let voice_busy = self.voice.listening || self.voice.tts.is_speaking();
+        let voice_enabled = self.settings.voice_enabled;
+        let voice_open = voice_enabled && self.voice.open;
+        let voice_busy = voice_enabled && (self.voice.listening || self.voice.tts.is_speaking());
         let attention_kinds: Vec<AttentionKind> = sessions
             .iter()
             .filter_map(|s| s.attention.has_attention().then_some(s.attention.kind()))
@@ -5887,25 +5954,28 @@ impl GuiApp {
                         {
                             actions.push(UiAction::ToggleShortcuts);
                         }
-                        let voice_fg = if voice_open { Color32::WHITE } else { text_dim() };
-                        let voice_icon = if voice_busy { Icon::Volume } else { Icon::Mic };
-                        let mut voice_btn = icons::LabelButton::new(voice_icon, "Voice", voice_fg)
-                            .height(26.0)
-                            .icon_size(14.0)
-                            .text_size(11.5)
-                            .rounding(14.0);
-                        if voice_open {
-                            voice_btn = voice_btn.fill(accent_color());
-                        } else {
-                            voice_btn = voice_btn.frame(false);
-                        }
-                        if icons::label_button(ui, voice_btn)
-                            .on_hover_text(
-                                "Voice panel (experimental · Ctrl+Shift+U) · hold F9 to talk · auto-read responses",
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::ToggleVoice);
+                        if voice_enabled {
+                            let voice_fg = if voice_open { Color32::WHITE } else { text_dim() };
+                            let voice_icon = if voice_busy { Icon::Volume } else { Icon::Mic };
+                            let mut voice_btn =
+                                icons::LabelButton::new(voice_icon, "Voice", voice_fg)
+                                    .height(26.0)
+                                    .icon_size(14.0)
+                                    .text_size(11.5)
+                                    .rounding(14.0);
+                            if voice_open {
+                                voice_btn = voice_btn.fill(accent_color());
+                            } else {
+                                voice_btn = voice_btn.frame(false);
+                            }
+                            if icons::label_button(ui, voice_btn)
+                                .on_hover_text(
+                                    "Voice panel (experimental · Ctrl+Shift+U) · hold F9 to talk · auto-read responses",
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleVoice);
+                            }
                         }
                     });
                 });
@@ -6132,7 +6202,9 @@ impl GuiApp {
             .unwrap_or_else(|| "Local".into());
         let (cols, rows) = (self.last_cols, self.last_rows);
         let is_ssh = detail.starts_with("SSH");
-        let voice_state: Option<(Icon, String, Color32)> = if self.voice.listening {
+        let voice_state: Option<(Icon, String, Color32)> = if !self.settings.voice_enabled {
+            None
+        } else if self.voice.listening {
             Some((Icon::Mic, "Listening".into(), accent_color()))
         } else if self.voice.tts.is_speaking() {
             Some((Icon::Volume, "Speaking".into(), green_color()))
@@ -7157,7 +7229,7 @@ impl GuiApp {
     /// Voice panel (right side): push-to-talk, transcript, TTS settings and
     /// speech queue status.
     fn show_voice_panel(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
-        let open = self.voice.open;
+        let open = self.settings.voice_enabled && self.voice.open;
         let target = self
             .active
             .and_then(|id| self.session_pos(id))
@@ -8394,8 +8466,23 @@ impl GuiApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut draft.attention.beep_input, "Beep");
                                 ui.checkbox(&mut draft.attention.toast_input, "Toast");
-                                ui.checkbox(&mut draft.attention.speak_input, "Speak");
+                                ui.add_enabled(
+                                    draft.voice_enabled,
+                                    egui::Checkbox::new(&mut draft.attention.speak_input, "Speak"),
+                                )
+                                .on_disabled_hover_text(
+                                    "Enable Voice mode in Settings → Voice (experimental)",
+                                );
                             });
+                            if !draft.voice_enabled {
+                                ui.label(
+                                    RichText::new(
+                                        "Speech alerts are off while Voice mode is disabled.",
+                                    )
+                                    .size(10.5)
+                                    .color(text_faint()),
+                                );
+                            }
                             ui.checkbox(
                                 &mut draft.attention.notify_finished,
                                 "Notify when a background command finishes",
@@ -8746,6 +8833,32 @@ impl GuiApp {
                                 );
                             }
                         }
+                        SettingsTab::Voice => {
+                            ui.label(
+                                RichText::new("Voice mode (experimental)")
+                                    .strong()
+                                    .color(accent_color()),
+                            );
+                            ui.checkbox(
+                                &mut draft.voice_enabled,
+                                "Enable Voice mode (speech input and speech output)",
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Off by default: voice is experimental and can be unstable on some systems. When disabled, the Voice button, F9 push-to-talk, Ctrl+Shift+U and automatic reading are hidden/inactive. Once enabled, open the Voice panel to choose voices, reading mode, speed and auto-send.",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Requires a working microphone for dictation and Windows speech synthesis (or network access for the neural voices) for playback.",
+                                )
+                                .size(10.5)
+                                .color(text_faint()),
+                            );
+                        }
                     });
                 if let Some(e) = &self.tools.settings_error {
                     ui.colored_label(red_color(), e);
@@ -8780,6 +8893,7 @@ impl GuiApp {
                     self.tools.settings_draft = self.settings.clone();
                     configure_style(ctx, self.settings.theme);
                     self.applied_theme = self.settings.theme;
+                    self.sync_voice_enabled();
                     self.notice = Some(("Settings saved".into(), Instant::now()));
                     ctx.request_repaint();
                     return;
@@ -12021,6 +12135,195 @@ mod tests {
     }
 
     #[test]
+    fn voice_is_disabled_by_default_and_enabled_from_settings() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-voice-optin-{}.toml", std::process::id()));
+        for ext in ["toml", "approvals.json", "ai.json"] {
+            let _ = std::fs::remove_file(cfg.with_extension(ext));
+        }
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("cmd".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        assert!(!app.settings.voice_enabled);
+        assert!(!app.voice.open);
+        // Ctrl+Shift+U / palette toggle stays inert while voice is disabled.
+        app.apply_actions(vec![UiAction::ToggleVoice]);
+        assert!(!app.voice.open);
+
+        // Enable via Settings → Save.
+        let mut draft = app.settings.clone();
+        draft.voice_enabled = true;
+        app.apply_settings_draft(draft).unwrap();
+        app.sync_voice_enabled();
+        assert!(app.voice.open);
+        let saved = Config::load(&cfg).unwrap();
+        assert!(saved.settings.voice_enabled);
+        assert_eq!(saved.ui.voice_open, Some(true));
+
+        // Disable again closes the panel and persists the off state.
+        let mut draft = app.settings.clone();
+        draft.voice_enabled = false;
+        app.apply_settings_draft(draft).unwrap();
+        app.sync_voice_enabled();
+        assert!(!app.voice.open);
+        let saved = Config::load(&cfg).unwrap();
+        assert!(!saved.settings.voice_enabled);
+        assert_eq!(saved.ui.voice_open, Some(false));
+
+        // A stale ui.voice_open = true from an older build is ignored while
+        // voice is disabled, and restored once it is enabled.
+        let mut ui = UiState::default();
+        ui.voice_open = Some(true);
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app_off = GuiApp::new(
+            rt1,
+            Vec::new(),
+            None,
+            Some("cmd".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            ui.clone(),
+        );
+        assert!(!app_off.voice.open);
+
+        let cfg_on = cfg.with_extension("on.toml");
+        let mut doc = Config::load(&cfg).unwrap_or_default();
+        doc.settings.voice_enabled = true;
+        doc.save(&cfg_on).unwrap();
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let app_on = GuiApp::new(
+            rt2,
+            Vec::new(),
+            None,
+            Some("cmd".into()),
+            Vec::new(),
+            cfg_on.clone(),
+            None,
+            Vec::new(),
+            ui,
+        );
+        assert!(app_on.voice.open);
+        let _ = std::fs::remove_file(&cfg_on);
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn voice_panel_and_shortcuts_are_hidden_until_enabled() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-voice-render-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("cmd".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.voice.open = true;
+        app.shortcuts_open = true;
+
+        let screen = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1200.0))),
+            ..Default::default()
+        };
+
+        // egui Windows lay out on the second frame; run two frames per check.
+        {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let mut actions = Vec::new();
+            let _ = ctx.run(screen(), |ctx| {
+                app.show_voice_panel(ctx, &mut actions);
+            });
+            let out = ctx.run(screen(), |ctx| {
+                app.show_voice_panel(ctx, &mut actions);
+            });
+            assert!(!text_shapes_contain(&out.shapes, "VOICE TRANSCRIPT"));
+        }
+        {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let _ = ctx.run(screen(), |ctx| {
+                app.show_shortcuts(ctx);
+            });
+            let out = ctx.run(screen(), |ctx| {
+                app.show_shortcuts(ctx);
+            });
+            assert!(text_shapes_contain(&out.shapes, "Keyboard shortcuts"));
+            assert!(!text_shapes_contain(&out.shapes, "Push-to-talk"));
+        }
+        // Voice rows only appear in the shortcuts reference when enabled.
+        let off = shortcut_sections(false);
+        assert!(off.iter().all(|(title, rows)| {
+            title != &"Voice & help"
+                && rows
+                    .iter()
+                    .all(|(keys, desc)| !keys.contains("F9") && !desc.contains("Push-to-talk"))
+        }));
+        let on = shortcut_sections(true);
+        assert!(on.iter().any(|(title, _)| title == &"Voice & help"));
+        assert!(on.iter().any(|(_, rows)| {
+            rows.iter()
+                .any(|(keys, desc)| *keys == "F9 (hold)" && desc.contains("Push-to-talk"))
+        }));
+
+        app.settings.voice_enabled = true;
+        app.voice.open = true;
+        {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let mut actions = Vec::new();
+            let _ = ctx.run(screen(), |ctx| {
+                app.show_voice_panel(ctx, &mut actions);
+            });
+            let out = ctx.run(screen(), |ctx| {
+                app.show_voice_panel(ctx, &mut actions);
+            });
+            assert!(text_shapes_contain(&out.shapes, "VOICE TRANSCRIPT"));
+        }
+        {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let _ = ctx.run(screen(), |ctx| {
+                app.show_shortcuts(ctx);
+            });
+            let out = ctx.run(screen(), |ctx| {
+                app.show_shortcuts(ctx);
+            });
+            assert!(text_shapes_contain(&out.shapes, "Keyboard shortcuts"));
+        }
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
     fn settings_validation_preserves_font_overrides_and_cancel_reverts_preview() {
         let mut draft = AppSettings::default();
         draft.env.push(EnvVar {
@@ -12270,7 +12573,7 @@ mod tests {
             .unwrap();
         let cfg =
             std::env::temp_dir().join(format!("deckterm-gui-test-{}.toml", std::process::id()));
-        let app = GuiApp::new(
+        let mut app = GuiApp::new(
             rt,
             Vec::new(),
             None,
@@ -12287,7 +12590,15 @@ mod tests {
         let all = app.palette_items("");
         assert!(all.iter().any(|i| i.label == "New local session"));
         assert!(all.iter().any(|i| i.label == "Hide sidebar"));
-        assert!(all.iter().any(|i| i.label == "Hide voice panel"));
+        // Voice is disabled by default: its palette entries stay hidden.
+        assert!(!all.iter().any(|i| i.label == "Hide voice panel"));
+        assert!(!all.iter().any(|i| i.label == "Stop speaking"));
+        app.settings.voice_enabled = true;
+        let all = app.palette_items("");
+        assert!(
+            all.iter()
+                .any(|i| i.label == "Hide voice panel" || i.label == "Show voice panel")
+        );
         assert!(all.iter().any(|i| i.label == "Stop speaking"));
         assert!(all.iter().any(|i| i.label == "Split pane side-by-side"));
         assert!(all.iter().any(|i| i.label == "Split pane stacked"));
