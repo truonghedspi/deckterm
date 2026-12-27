@@ -127,6 +127,17 @@ combining marks render correctly.
   `config.toml` as `[[workspaces]] { name, sessions = [...] }`; the editor
   explains the distinction and lists each candidate as
   `name · environment · shell`.
+- Inline history autosuggestion (fish-style, English + Vietnamese): while
+  typing a command line at a live shell prompt (normal screen, no arrows/paste
+  yet), deckterm shows the rest of the newest matching command from your
+  history as dim ghost text after the cursor. Matching is a plain UTF-8
+  prefix comparison, so Vietnamese commands with diacritics work the same as
+  English. Press `Tab` to fill the suggestion (the line then behaves as typed
+  text and is recorded on Enter); with no suggestion shown, `Tab` passes
+  through to the shell's own completion. Commands from the current session
+  are preferred, then other sessions' history. Full-screen TUIs (alternate
+  screen), scrollback view and untrusted lines (arrow recall/Tab completion/
+  paste) never show ghost text.
 - Command History / Command Center (`Ctrl+Shift+H` or the **History** button):
   typed command lines and voice/transcript prompts are recorded (newest
   first, deduped, capped at 500), persisted to `<config>.history.toml`,

@@ -207,6 +207,12 @@ impl LineTracker {
         self.dirty = false;
     }
 
+    /// Current line only while it was built by plain typing (no arrows, Tab
+    /// completion, paste or Ctrl shortcuts). Empty or untrusted → `None`.
+    pub fn trusted_prefix(&self) -> Option<&str> {
+        (!self.dirty && !self.buf.is_empty()).then_some(self.buf.as_str())
+    }
+
     /// Enter: return the command line if it can be trusted, then reset.
     pub fn commit(&mut self) -> Option<String> {
         let text = self.buf.trim().to_string();
@@ -316,6 +322,20 @@ mod tests {
         // Control chars in pasted text make it untrusted.
         t.type_text("a\nb");
         assert_eq!(t.commit(), None);
+
+        // trusted_prefix feeds inline autosuggestions while typing.
+        let mut t = LineTracker::default();
+        assert_eq!(t.trusted_prefix(), None);
+        t.type_text("git");
+        assert_eq!(t.trusted_prefix(), Some("git"));
+        t.type_text(" xin chào");
+        assert_eq!(t.trusted_prefix(), Some("git xin chào"));
+        t.backspace();
+        assert_eq!(t.trusted_prefix(), Some("git xin chà"));
+        t.mark_dirty();
+        assert_eq!(t.trusted_prefix(), None);
+        t.reset();
+        assert_eq!(t.trusted_prefix(), None);
     }
 
     #[test]

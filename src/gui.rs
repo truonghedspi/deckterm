@@ -3268,6 +3268,10 @@ impl GuiApp {
                     ),
                     ("Ctrl+X", "Copy selection; with no selection sends ^X"),
                     ("Mouse wheel", "Scroll back; typing returns to live view"),
+                    (
+                        "Tab",
+                        "Fill inline history suggestion (ghost text); otherwise shell completion",
+                    ),
                 ],
             ),
             (
@@ -3481,6 +3485,38 @@ impl GuiApp {
         }
     }
 
+    /// Inline autosuggestion for the active terminal (fish-style), sourced
+    /// from the command history. Returns the suffix to append after the text
+    /// the user has typed so far. Matching is exact UTF-8 prefix matching, so
+    /// it works for any language (English, Vietnamese with diacritics, …).
+    /// Only offered at a live normal-screen shell prompt while the current
+    /// line was built by plain typing (no arrows/history recall/Tab/paste).
+    fn active_suggestion(&self) -> Option<String> {
+        let id = self.active?;
+        let s = self.sessions.get(self.session_pos(id)?)?;
+        if s.closed || s.status != "running" || s.scroll != 0 || self.selection.is_some() {
+            return None;
+        }
+        let screen = s.parser.screen();
+        if screen.alternate_screen() || screen.hide_cursor() {
+            return None;
+        }
+        let typed = self.typing.trusted_prefix()?;
+        let mut fallback: Option<&str> = None;
+        for e in self.history.entries() {
+            if e.command.len() <= typed.len() || !e.command.starts_with(typed) {
+                continue;
+            }
+            if e.session == s.name {
+                return Some(e.command[typed.len()..].to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(e.command.as_str());
+            }
+        }
+        fallback.map(|cmd| cmd[typed.len()..].to_string())
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context) {
         if self.editor.is_some()
             || self.confirm_delete.is_some()
@@ -3583,8 +3619,18 @@ impl GuiApp {
                         }
                         egui::Key::Escape => self.typing.reset(),
                         egui::Key::C if modifiers.ctrl => self.typing.reset(),
-                        egui::Key::Tab
-                        | egui::Key::ArrowLeft
+                        // Tab accepts the inline history suggestion when the
+                        // ghost text is showing; otherwise it falls through to
+                        // the shell's own completion unchanged.
+                        egui::Key::Tab if !modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                            if let Some(suffix) = self.active_suggestion() {
+                                self.typing.type_text(&suffix);
+                                bytes.extend_from_slice(suffix.as_bytes());
+                                continue;
+                            }
+                            self.typing.mark_dirty();
+                        }
+                        egui::Key::ArrowLeft
                         | egui::Key::ArrowRight
                         | egui::Key::ArrowUp
                         | egui::Key::ArrowDown
@@ -6693,6 +6739,13 @@ impl GuiApp {
             String::new()
         };
 
+        // Inline history suggestion for the focused terminal (painted as
+        // dim ghost text after the cursor; Tab fills it).
+        let ghost_suffix = if focused && self.active == Some(id) {
+            self.active_suggestion()
+        } else {
+            None
+        };
         let Some(s) = self.sessions.get_mut(idx) else {
             return;
         };
@@ -6731,6 +6784,23 @@ impl GuiApp {
             cell_h,
             s.scroll == 0,
         );
+        if let Some(suffix) = &ghost_suffix {
+            let screen = s.parser.screen();
+            let (crow, ccol) = screen.cursor_position();
+            let (srows, scols) = screen.size();
+            if s.scroll == 0 && !screen.hide_cursor() && crow < srows.get() && ccol < scols.get() {
+                painter.text(
+                    Pos2::new(
+                        rect.left() + ccol as f32 * cell_w,
+                        rect.top() + crow as f32 * cell_h + cell_h * 0.5,
+                    ),
+                    Align2::LEFT_CENTER,
+                    suffix,
+                    font.clone(),
+                    text_dim().gamma_multiply(0.8),
+                );
+            }
+        }
         if !search_query.trim().is_empty() {
             paint_search_highlights(
                 &painter,
@@ -13600,5 +13670,223 @@ mod tests {
             UiState::default(),
         );
         assert_eq!(app.known_environments(), vec!["PROD", "SIT"]);
+    }
+
+    fn fake_session_with_input(
+        id: usize,
+        name: &str,
+    ) -> (GuiSession, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = mpsc::unbounded_channel();
+        let parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(24).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            1_000,
+            term::QueryResponder::new(in_tx.clone()),
+        );
+        let session = GuiSession {
+            id,
+            name: name.into(),
+            status: "running".into(),
+            detail: "Local · test".into(),
+            parser,
+            in_tx,
+            resize_tx,
+            close_tx,
+            closed: false,
+            scroll: 0,
+            profile_idx: None,
+            last_output: Instant::now(),
+            spoken_seen: HashSet::new(),
+            voice_primed: false,
+            output_text: String::new(),
+            output_version: 0,
+            voice_output_at: None,
+            osc: OscScanner::new(),
+            shell_state: ShellState::default(),
+            font_size: 15.0,
+            keypad_app: false,
+            keypad_pending_esc: false,
+            attention: AttentionDetector::new(),
+            attention_scanned_version: 0,
+            attention_recheck_at: None,
+        };
+        (session, in_rx)
+    }
+
+    fn key_event(key: egui::Key) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inline_suggestion_accepts_with_tab_english_and_vietnamese() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-suggest.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, mut rx) = fake_session_with_input(7, "ps");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+
+        // Older command from the active session; newer one from another one.
+        app.record_history("git status".into(), "ps");
+        app.record_history("git commit -m test".into(), "other");
+        app.record_history("xin chào bạn".into(), "ps");
+        app.record_history("ls -la".into(), "ps");
+
+        // "git st" prefers the active session's command even though another
+        // session ran a newer "git …" command.
+        app.typing.type_text("git st");
+        assert_eq!(app.active_suggestion().as_deref(), Some("atus"));
+
+        // Tab fills the suggestion through the real input pipeline.
+        let ctx = egui::Context::default();
+        let _ = ctx.run(key_event(egui::Key::Tab), |_| {});
+        app.handle_input(&ctx);
+        assert_eq!(app.typing.trusted_prefix(), Some("git status"));
+        assert_eq!(rx.try_recv().unwrap(), b"atus");
+
+        // Enter records the completed command for this session.
+        let _ = ctx.run(key_event(egui::Key::Enter), |_| {});
+        app.handle_input(&ctx);
+        assert_eq!(rx.try_recv().unwrap(), b"\r");
+        assert_eq!(app.history.entries()[0].command, "git status");
+        assert_eq!(app.history.entries()[0].session, "ps");
+
+        // Vietnamese suggestion with diacritics via Event::Text + Tab.
+        let text_input = egui::RawInput {
+            events: vec![egui::Event::Text("xin ch".into())],
+            ..Default::default()
+        };
+        let _ = ctx.run(text_input, |_| {});
+        app.handle_input(&ctx);
+        assert_eq!(rx.try_recv().unwrap(), "xin ch".as_bytes());
+        assert_eq!(app.active_suggestion().as_deref(), Some("ào bạn"));
+        let _ = ctx.run(key_event(egui::Key::Tab), |_| {});
+        app.handle_input(&ctx);
+        assert_eq!(rx.try_recv().unwrap(), "ào bạn".as_bytes());
+        assert_eq!(app.typing.trusted_prefix(), Some("xin chào bạn"));
+
+        // Unknown prefix: no suggestion, Tab passes through to the shell and
+        // marks the line dirty so no suggestion is offered afterwards.
+        app.typing.reset();
+        app.typing.type_text("zzz");
+        assert!(app.active_suggestion().is_none());
+        let _ = ctx.run(key_event(egui::Key::Tab), |_| {});
+        app.handle_input(&ctx);
+        assert_eq!(rx.try_recv().unwrap(), b"\t");
+        assert!(app.typing.trusted_prefix().is_none());
+
+        // Full-screen TUIs suppress suggestions.
+        app.typing.reset();
+        app.typing.type_text("git st");
+        app.sessions[0].parser.process(b"\x1b[?1049h");
+        assert!(app.active_suggestion().is_none());
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
+    }
+
+    fn text_shapes_contain(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        fn scan(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(needle),
+                egui::Shape::Vec(v) => v.iter().any(|s| scan(s, needle)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| scan(&cs.shape, needle))
+    }
+
+    #[test]
+    fn pane_paints_ghost_suggestion_and_tab_fills_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-ghost.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, mut rx) = fake_session_with_input(7, "suggest-demo");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.record_history("echo xin chào".into(), "suggest-demo");
+
+        app.typing.type_text("echo x");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let out = ctx.run(screen(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_pane(ui, ui.max_rect(), 7, true, false, &mut actions);
+            });
+        });
+        assert!(
+            text_shapes_contain(&out.shapes, "in chào"),
+            "ghost suggestion should be painted after the cursor"
+        );
+
+        // Tab fills the suggestion through the input pipeline, and the ghost
+        // disappears from the next painted frame.
+        let _ = ctx.run(key_event(egui::Key::Tab), |_| {});
+        app.handle_input(&ctx);
+        assert_eq!(rx.try_recv().unwrap(), "in chào".as_bytes());
+        assert_eq!(app.typing.trusted_prefix(), Some("echo xin chào"));
+        assert!(app.active_suggestion().is_none());
+        let out = ctx.run(screen(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.draw_pane(ui, ui.max_rect(), 7, true, false, &mut actions);
+            });
+        });
+        assert!(!text_shapes_contain(&out.shapes, "in chào"));
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
     }
 }

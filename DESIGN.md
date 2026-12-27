@@ -129,6 +129,17 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   history re-runs also record through `send_to_active`. The Command Center
   overlay (Ctrl+Shift+H) lists matching rows with favorite/delete buttons and
   re-runs via `submit_voice_text` (destructive confirmation preserved).
+- Inline autosuggestion (`gui.rs` `GuiApp::active_suggestion` +
+  `history::LineTracker::trusted_prefix` + `draw_pane` ghost painting):
+  fish-style suggestion sourced from `CommandHistory`, exact UTF-8 prefix
+  match (Unicode-safe for English/Vietnamese), current-session entries
+  preferred then newest from any session; suppressed on alternate screen,
+  hidden cursor, scrollback, selection, or when the line is dirty. Ghost text
+  is painted at the cursor cell (`text_dim` × 0.8) clipped to the pane; `Tab`
+  with a suggestion appends the suffix to the PTY and the tracker (not
+  marking dirty) instead of sending `\t`; without one `Tab` falls through to
+  the shell and marks the line dirty as before. `Enter` records the completed
+  line in history.
 - Session environments (`config.rs` `Profile.environment` + `gui.rs`):
   free-form, user-chosen label (no fixed list — SIT/UAT/PROD are only
   examples). `group_profiles_by_environment` buckets kept profiles in
