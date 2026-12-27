@@ -166,27 +166,33 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   executables via process `PATH`/`PATHEXT` and well-known Git Bash install
   paths (portable-pty's own Windows search uses registry PATH), so Git Bash
   starts even when its `bin` is not on PATH (`tests/local_bash.rs` E2E).
-- Voice mode (`src/voice.rs` + `gui.rs`): desktop-local STT/TTS. TTS uses
-  Windows SAPI through a queued worker (`TtsService`): priority items jump the
-  queue (approval/input detection), `stop` kills the current utterance,
-  voices are listed from installed SAPI voices, rate is configurable. The
-  response processor (`clean_for_speech`, `speakable_new_output`) strips ANSI,
-  skips code fences, diffs, stack traces, prompts, paths and logs, and offers
-  Off / Summary / Full modes. Auto-read speaks new lines of the active session
-  after 700 ms of output quiescence; each session tracks hashes of lines
-  already considered, primed on startup and on session switch so stale output
-  is never read. STT spawns a System.Speech dictation process (`SttSession`)
-  whose recognized phrases stream into the transcript; F9 hold = push-to-talk
-  (450 ms release grace), held or typed transcript is sent to the active
-  terminal with `\r`, and destructive commands require confirmation first.
-  Voice events (Ready / Transcript / Error / Ended) are polled per frame.
-  `friendly_stt_error` maps the missing-device exception
-  (`SetInputToDefaultAudioDevice` / "Cannot find the requested data item") to
-  an actionable "No microphone detected" message, shown wrapped in the panel.
-  Setting `DECKTERM_STT_WAV` (via `SttSession::start_from_wav`) switches the
-  same PowerShell recognizer to `SetInputToWaveFile` and ends after the file;
-  the E2E unit test synthesizes speech with SAPI TTS and asserts the dictation
-  engine returns the words.
+- Voice mode (`src/voice.rs` + `gui.rs`): bilingual STT/TTS. TTS uses a queued
+  worker (`TtsService`): default Auto plan splits prose into bounded sentence
+  chunks, detects English/Vietnamese (diacritics + common-word heuristic),
+  strips Markdown/URLs (`normalize_for_speech`) and synthesizes each chunk with
+  a matching Microsoft neural voice (`msedge-tts`: Aria/Hoài My defaults,
+  selectable Aria/Guy/Hoài My/Nam Minh) using a fresh connection per chunk with
+  retry/backoff, then plays concatenated MP3s through Windows MCI. Synthesis
+  runs on a helper thread with cancellation and a 20 s timeout so Stop stays
+  responsive. If neural TTS fails it falls back to local SAPI voices matched by
+  locale via `synthesize_to_wav`; bilingual fallback requires both locales and
+  reports an actionable error when a Windows Vietnamese voice is missing. SAPI
+  voices remain selectable, and priority items jump the queue. The response
+  processor (`clean_for_speech`, `speakable_new_output`) strips ANSI, skips code
+  fences, diffs, stack traces, prompts, paths and logs, supports English +
+  Vietnamese status/approval keywords, and offers Off / Summary / Full modes.
+  Auto-read speaks new lines of the active session after 700 ms of output
+  quiescence; sessions track hashes already considered so stale output is never
+  read. STT defaults to RNNoise noise suppression (`cpal` capture): audio is
+  resampled to 48 kHz, denoised 10 ms at a time, gated by RNNoise speech
+  probability/RMS with 300 ms pre-roll and 450 ms silence end, and each
+  utterance is written as WAV and recognized by the existing System.Speech
+  process; the panel toggle disables suppression for raw input. Without a
+  microphone, `friendly_stt_error` maps the missing-device exception to an
+  actionable message. `SttSession::start_from_wav` still runs the real
+  recognizer over a WAV file (E2E test synthesizes speech with SAPI TTS and
+  asserts words come back); voice events (Ready / Transcript / Error / Ended)
+  are polled per frame.
 
 ## Additional features (latest iteration)
 

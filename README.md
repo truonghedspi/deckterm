@@ -38,19 +38,26 @@ combining marks render correctly.
   split directions, ratios) is saved to `config.toml` on every change and
   restored on the next start with no CLI arguments, or on demand via
   `Ctrl+Shift+R` (restore workspace).
-- Voice mode (local, no cloud): a Voice panel beside the terminal with
-  push-to-talk dictation (`F9` hold, Windows System.Speech), a transcript box
-  that sends prompts/commands to the active terminal, and automatic
-  text-to-speech of agent responses (Windows SAPI). Reading modes Off /
-  Summary / Full filter out code blocks, diffs, stack traces, prompts and
-  logs before speaking; approval/input lines jump the speech queue. Destructive
-  voice commands (`rm -rf`, `git push --force`, `terraform destroy`, …) require
-  confirmation before being sent. Voice/rate selector, speed slider, mute,
-  stop speaking, test voice, and a local voice list are in the panel. When no
-  capture device exists, dictation shows an actionable "No microphone detected"
-  message instead of the raw System.Speech exception. `SttSession::start_from_wav`
-  runs the real dictation engine over a WAV file (used by the E2E test that
-  synthesizes speech with SAPI TTS and recognizes it back).
+- Voice mode: a Voice panel beside the terminal with push-to-talk dictation
+  (`F9` hold), a transcript box that sends prompts/commands to the active
+  terminal, and automatic text-to-speech of agent responses. TTS defaults to
+  **Auto · English + Tiếng Việt**: prose is chunked by sentence, routed to an
+  English or Vietnamese Microsoft neural voice, Markdown/URLs are stripped, and
+  playback runs through Windows MCI. Explicit neural voices (Aria/Guy/Hoài
+  My/Nam Minh) and local SAPI voices are selectable; offline failures fall back
+  to a matching local Windows voice and show a clear error when none exists.
+  Reading modes Off / Summary / Full filter out code blocks, diffs, stack
+  traces, prompts and logs (English + Vietnamese status keywords); approval/input
+  lines jump the speech queue. Destructive voice commands (`rm -rf`,
+  `git push --force`, `terraform destroy`, …) require confirmation before being
+  sent. **Suppress background noise (RNNoise)** is enabled by default for
+  dictation: 48 kHz microphone audio is resampled, denoised with RNNoise, gated
+  by speech probability/VAD and only detected utterances are sent to Windows
+  System.Speech; disable it to use the raw recognizer. When no capture device
+  exists, dictation shows an actionable "No microphone detected" message.
+  `SttSession::start_from_wav` runs the real dictation engine over a WAV file
+  (used by the E2E test that synthesizes speech with SAPI TTS and recognizes it
+  back).
 - GUI session manager: the left sidebar lists saved sessions (profiles) —
   click a name to open/focus it, **Edit** to edit, **×** to delete (with
   confirmation), **+ New session** to create. The editor dialog edits

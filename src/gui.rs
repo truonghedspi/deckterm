@@ -194,6 +194,15 @@ fn orange_color() -> Color32 {
         Color32::from_rgb(0xb4, 0x53, 0x09),
     )
 }
+/// Text color on an orange "Action needed" badge (dark text in dark theme,
+/// white text against the darker amber used by the light theme).
+fn attention_fg() -> Color32 {
+    if is_light_theme() {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0x1b, 0x14, 0x03)
+    }
+}
 fn red_color() -> Color32 {
     pick(
         Color32::from_rgb(0xf8, 0x71, 0x71),
@@ -376,6 +385,22 @@ struct GuiSession {
     keypad_app: bool,
     /// Last byte was ESC while scanning for keypad mode (chunk boundary).
     keypad_pending_esc: bool,
+    /// A bash/agent turn has finished and the user has not reviewed it yet.
+    needs_attention: bool,
+    /// Whether the startup shell banner has been ignored once.
+    attention_primed: bool,
+    /// New output has arrived since the last attention scan.
+    attention_pending: bool,
+    /// The user has typed/sent into this session (startup output is ignored).
+    user_has_input: bool,
+}
+
+impl GuiSession {
+    fn acknowledge_attention(&mut self) {
+        self.needs_attention = false;
+        self.attention_pending = false;
+        self.attention_primed = true;
+    }
 }
 
 /// Voice mode UI + engines: local TTS queue, dictation session, response
@@ -386,6 +411,7 @@ struct VoiceUi {
     mode: ReadingMode,
     transcript: String,
     auto_send: bool,
+    noise_suppression: bool,
     listening: bool,
     stt: Option<SttSession>,
     stt_error: Option<String>,
@@ -499,6 +525,7 @@ impl VoiceUi {
             mode: ReadingMode::Summary,
             transcript: String::new(),
             auto_send: true,
+            noise_suppression: true,
             listening: false,
             stt: None,
             stt_error: None,
@@ -800,6 +827,7 @@ fn action_icon(action: UiAction) -> Icon {
         UiAction::NewProfile | UiAction::NewTab => Icon::Plus,
         UiAction::FocusTab(_) => Icon::Terminal,
         UiAction::CloseTab(_) => Icon::Close,
+        UiAction::ClearAttention(_) => Icon::Bell,
         UiAction::ToggleSidebar => Icon::Sidebar,
         UiAction::OpenPalette | UiAction::OpenSearch => Icon::Search,
         UiAction::ToggleVoice => Icon::Mic,
@@ -881,6 +909,7 @@ enum UiAction {
     NewProfile,
     NewTab,
     FocusTab(usize),
+    ClearAttention(usize),
     CloseTab(usize),
     ToggleSidebar,
     OpenPalette,
@@ -1803,9 +1832,10 @@ impl GuiApp {
     /// otherwise show it in the focused pane (replacing the session there while
     /// keeping the replaced session alive as a background tab).
     fn focus_session(&mut self, id: usize) {
-        if !self.sessions.iter().any(|s| s.id == id) {
+        let Some(idx) = self.session_pos(id) else {
             return;
-        }
+        };
+        self.sessions[idx].acknowledge_attention();
         self.last_activity = Instant::now();
         let mut changed = false;
         if let Some(layout) = self.layout.clone() {
@@ -1834,6 +1864,45 @@ impl GuiApp {
         if changed {
             self.persist_quiet();
         }
+    }
+
+    fn clear_attention(&mut self, id: usize) {
+        if let Some(idx) = self.session_pos(id) {
+            self.sessions[idx].acknowledge_attention();
+        }
+    }
+
+    /// Detect terminals that finished producing output and still need review.
+    /// All sessions are scanned, not only the active pane, so background agent
+    /// tabs get an actionable badge; the initial shell banner is primed once
+    /// and never marked.
+    fn update_attention(&mut self) -> bool {
+        const QUIET: Duration = Duration::from_millis(700);
+        let now = Instant::now();
+        let mut changed = false;
+        for s in &mut self.sessions {
+            if s.closed {
+                continue;
+            }
+            if !s.attention_primed {
+                if s.output_version > 0 && now.saturating_duration_since(s.last_output) >= QUIET {
+                    s.attention_primed = true;
+                    s.attention_pending = false;
+                }
+                continue;
+            }
+            if s.attention_pending
+                && s.user_has_input
+                && now.saturating_duration_since(s.last_output) >= QUIET
+            {
+                s.attention_pending = false;
+                if !s.needs_attention {
+                    s.needs_attention = true;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Split the focused pane and open a new local shell in the new half.
@@ -2088,6 +2157,10 @@ impl GuiApp {
             font_size,
             keypad_app: false,
             keypad_pending_esc: false,
+            needs_attention: false,
+            attention_primed: false,
+            attention_pending: false,
+            user_has_input: false,
         });
         id
     }
@@ -2219,6 +2292,11 @@ impl GuiApp {
             s.voice_primed = false;
             s.voice_output_at = None;
             s.spoken_seen.clear();
+            s.needs_attention = false;
+            s.attention_primed = false;
+            s.attention_pending = false;
+            s.user_has_input = false;
+            s.last_output = Instant::now();
         }
         self.notice = Some((
             format!("Reconnecting {}", self.sessions[idx].name),
@@ -2669,6 +2747,9 @@ impl GuiApp {
                     s.output_version = s.output_version.wrapping_add(1);
                     s.parser.process(&bytes);
                     s.last_output = Instant::now();
+                    if s.attention_primed && !s.closed {
+                        s.attention_pending = true;
+                    }
                     if visible {
                         self.last_activity = Instant::now();
                         needs_repaint = true;
@@ -2677,12 +2758,18 @@ impl GuiApp {
                 SessionMsg::Status(st) => {
                     if st.starts_with("error") {
                         errors.push(format!("session {id} ({name}): {st}", name = s.name));
+                        s.needs_attention = true;
+                        s.attention_pending = false;
+                        s.attention_primed = true;
                     }
                     s.status = st;
                     needs_repaint = true;
                 }
                 SessionMsg::Closed => {
                     s.closed = true;
+                    s.needs_attention = true;
+                    s.attention_pending = false;
+                    s.attention_primed = true;
                     needs_repaint = true;
                 }
             }
@@ -3317,6 +3404,10 @@ impl GuiApp {
             s.scroll = 0;
             s.parser.screen_mut().set_scrollback(0);
             let _ = s.in_tx.send(bytes);
+            s.needs_attention = false;
+            s.attention_pending = false;
+            s.attention_primed = true;
+            s.user_has_input = true;
         }
         self.last_activity = Instant::now();
     }
@@ -4384,6 +4475,7 @@ impl GuiApp {
                 UiAction::NewProfile => self.editor = Some(EditorState::new()),
                 UiAction::NewTab => self.new_local(),
                 UiAction::FocusTab(id) => self.focus_session(id),
+                UiAction::ClearAttention(id) => self.clear_attention(id),
                 UiAction::CloseTab(id) => self.close_session(id),
                 UiAction::ToggleSidebar => {
                     self.sidebar_open = !self.sidebar_open;
@@ -4572,7 +4664,12 @@ impl GuiApp {
             return;
         }
         self.voice.stt_error = None;
-        match SttSession::start() {
+        let started = if self.voice.noise_suppression {
+            SttSession::start()
+        } else {
+            SttSession::start_raw()
+        };
+        match started {
             Ok(session) => {
                 self.voice.stt = Some(session);
                 self.voice.listening = true;
@@ -4636,6 +4733,10 @@ impl GuiApp {
             s.scroll = 0;
             s.parser.screen_mut().set_scrollback(0);
             let _ = s.in_tx.send(bytes);
+            s.needs_attention = false;
+            s.attention_pending = false;
+            s.attention_primed = true;
+            s.user_has_input = true;
         }
         self.last_activity = Instant::now();
     }
@@ -4968,12 +5069,19 @@ impl GuiApp {
         // One pass over open sessions instead of scanning all sessions once per
         // saved profile (and twice for active/open flags).
         let mut open_profiles: HashSet<usize> = HashSet::new();
+        let mut attention_profiles: HashSet<usize> = HashSet::new();
         let mut active_profile: Option<usize> = None;
         for s in &self.sessions {
             if !s.closed
                 && let Some(pi) = s.profile_idx
             {
                 open_profiles.insert(pi);
+            }
+            if s.needs_attention
+                && !s.closed
+                && let Some(pi) = s.profile_idx
+            {
+                attention_profiles.insert(pi);
             }
             if Some(s.id) == self.active {
                 active_profile = s.profile_idx;
@@ -5007,9 +5115,12 @@ impl GuiApp {
                                 .color(text_color()),
                         );
                         ui.label(
-                            RichText::new("terminal workspace · v0.3")
-                                .size(10.0)
-                                .color(text_faint()),
+                            RichText::new(format!(
+                                "terminal workspace · v{}",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(10.0)
+                            .color(text_faint()),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5239,6 +5350,7 @@ impl GuiApp {
                                 p,
                                 open_profiles.contains(&i),
                                 active_profile == Some(i),
+                                attention_profiles.contains(&i),
                                 i,
                                 actions,
                             );
@@ -5307,6 +5419,8 @@ impl GuiApp {
         let sidebar_open = self.sidebar_open;
         let voice_open = self.voice.open;
         let voice_busy = self.voice.listening || self.voice.tts.is_speaking();
+        let attention_count = sessions.iter().filter(|s| s.needs_attention).count();
+        let attention_id = sessions.iter().find(|s| s.needs_attention).map(|s| s.id);
         let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
         let mut drag_stop: Option<(usize, Pos2)> = None;
         egui::TopBottomPanel::top("tabs_bar")
@@ -5344,6 +5458,30 @@ impl GuiApp {
                             .size(12.0)
                             .color(text_dim()),
                     );
+                    if let Some(attn_id) = attention_id {
+                        let label = if attention_count > 1 {
+                            format!("Action needed ({attention_count})")
+                        } else {
+                            "Action needed".to_string()
+                        };
+                        if icons::label_button(
+                            ui,
+                            icons::LabelButton::new(Icon::Bell, &label, attention_fg())
+                                .fill(orange_color())
+                                .height(24.0)
+                                .icon_size(13.0)
+                                .text_size(11.5)
+                                .strong()
+                                .rounding(12.0),
+                        )
+                        .on_hover_text(
+                            "A terminal stopped / needs review — click to open and clear",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::FocusTab(attn_id));
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::label_button(
                             ui,
@@ -5435,7 +5573,7 @@ impl GuiApp {
                 // Row 2: session chips.
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (id, name, selected, closed, error, running, is_ssh) in
+                        for (id, name, selected, closed, error, running, is_ssh, attention) in
                             sessions.iter().map(|s| {
                                 (
                                     s.id,
@@ -5445,10 +5583,13 @@ impl GuiApp {
                                     s.status.starts_with("error"),
                                     s.status == "running",
                                     s.detail.starts_with("SSH"),
+                                    s.needs_attention,
                                 )
                             })
                         {
-                            let dot_color = if closed {
+                            let dot_color = if attention {
+                                if selected { Color32::WHITE } else { orange_color() }
+                            } else if closed {
                                 text_dim()
                             } else if error {
                                 red_color()
@@ -5477,7 +5618,15 @@ impl GuiApp {
                             let icon_w = 14.0;
                             let gap = 6.0;
                             let pad_r = 12.0;
-                            let width = pad_l + dot_w + gap + icon_w + gap + galley.size().x + pad_r;
+                            let attn_w = if attention { 16.0 } else { 0.0 };
+                            let width = pad_l
+                                + dot_w
+                                + gap
+                                + icon_w
+                                + gap
+                                + galley.size().x
+                                + attn_w
+                                + pad_r;
                             let (rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(width, 28.0),
                                 egui::Sense::click_and_drag(),
@@ -5508,14 +5657,35 @@ impl GuiApp {
                                 13.0,
                                 if selected { Color32::WHITE } else { text_dim() },
                             );
+                            let label_x = rect.left() + pad_l + dot_w + gap + icon_w + gap;
+                            let label_w = galley.size().x;
                             ui.painter().galley(
-                                Pos2::new(
-                                    rect.left() + pad_l + dot_w + gap + icon_w + gap,
-                                    cy - galley.size().y * 0.5,
-                                ),
+                                Pos2::new(label_x, cy - galley.size().y * 0.5),
                                 galley,
                                 label_color,
                             );
+                            if attention {
+                                let badge_c = Pos2::new(label_x + label_w + 12.0, cy);
+                                ui.painter().circle_filled(
+                                    badge_c,
+                                    6.5,
+                                    if selected { Color32::WHITE } else { orange_color() },
+                                );
+                                ui.painter().text(
+                                    badge_c,
+                                    Align2::CENTER_CENTER,
+                                    "!",
+                                    FontId::proportional(10.5),
+                                    if selected { accent_color() } else { attention_fg() },
+                                );
+                            }
+                            let resp = if attention {
+                                resp.on_hover_text(
+                                    "Output stopped — click to open and clear",
+                                )
+                            } else {
+                                resp
+                            };
                             if resp.clicked_by(egui::PointerButton::Middle) {
                                 actions.push(UiAction::CloseTab(id));
                             } else if resp.clicked() {
@@ -5876,7 +6046,7 @@ impl GuiApp {
         };
         let settings_open = self.tools.settings_open;
         let draft_font = self.tools.settings_draft.font_size;
-        let (name, stat, closed, detail, font_size) = {
+        let (name, stat, closed, detail, font_size, attention) = {
             let s = &self.sessions[idx];
             (
                 s.name.clone(),
@@ -5884,6 +6054,7 @@ impl GuiApp {
                 s.closed,
                 s.detail.clone(),
                 effective_pane_font_size(s.font_size, settings_open, draft_font),
+                s.needs_attention,
             )
         };
         let painter_all = ui.painter_at(full);
@@ -5926,29 +6097,115 @@ impl GuiApp {
             );
             let title_w = galley.size().x;
             painter_all.galley(title_pos, galley, text_color());
-            let (badge_text, badge_color) = status_badge(&stat, closed);
+            let (lifecycle_text, lifecycle_color) = status_badge(&stat, closed);
+            let toolbar_reserve = if detail.starts_with("SSH") {
+                142.0
+            } else {
+                116.0
+            };
+            let badge_left = title_pos.x + title_w + 10.0;
+            let max_badge_right = header.right() - toolbar_reserve;
+            let (mut badge_text, mut badge_color) = (lifecycle_text, lifecycle_color);
+            let mut compact_attention = false;
+            if attention {
+                badge_color = orange_color();
+                let full = painter_all.layout_no_wrap(
+                    "Action needed".to_string(),
+                    FontId::proportional(10.0),
+                    badge_color,
+                );
+                let full_w = 30.0 + full.size().x;
+                if badge_left + full_w <= max_badge_right {
+                    badge_text = "Action needed".into();
+                } else {
+                    badge_text = "!".into();
+                    compact_attention = true;
+                }
+            }
+            let badge_w = if compact_attention {
+                22.0
+            } else if attention {
+                30.0 + painter_all
+                    .layout_no_wrap(badge_text.clone(), FontId::proportional(10.0), badge_color)
+                    .size()
+                    .x
+            } else {
+                76.0
+            };
             let badge_rect = Rect::from_min_size(
-                Pos2::new(title_pos.x + title_w + 10.0, header.center().y - 9.0),
-                Vec2::new(76.0, 18.0),
+                Pos2::new(badge_left, header.center().y - 9.0),
+                Vec2::new(badge_w, 18.0),
             );
+            let mut attention_hovered = false;
+            let mut attention_clicked = false;
+            if attention {
+                let resp = ui.interact(
+                    badge_rect,
+                    ui.id().with(("pane_attention", id)),
+                    egui::Sense::click(),
+                );
+                attention_hovered = resp.hovered();
+                attention_clicked = resp.clicked();
+                resp.on_hover_text("Output stopped — click to review and clear");
+                if attention_hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    badge_color = orange_color();
+                }
+            }
+            let badge_fill = if attention && attention_hovered {
+                if is_light_theme() {
+                    Color32::from_rgb(0x9a, 0x47, 0x08)
+                } else {
+                    Color32::from_rgb(0xff, 0xd2, 0x5f)
+                }
+            } else {
+                badge_color.gamma_multiply(0.16)
+            };
+            let badge_stroke = if attention && attention_hovered {
+                badge_color
+            } else {
+                badge_color.gamma_multiply(0.55)
+            };
             painter_all.rect(
                 badge_rect,
                 9.0,
-                badge_color.gamma_multiply(0.16),
-                Stroke::new(1.0_f32, badge_color.gamma_multiply(0.55)),
+                badge_fill,
+                Stroke::new(1.0_f32, badge_stroke),
             );
-            painter_all.circle_filled(
-                Pos2::new(badge_rect.left() + 10.0, badge_rect.center().y),
-                3.0,
-                badge_color,
-            );
-            painter_all.text(
-                Pos2::new(badge_rect.left() + 18.0, badge_rect.center().y),
-                Align2::LEFT_CENTER,
-                &badge_text,
-                FontId::proportional(10.0),
-                badge_color,
-            );
+            if compact_attention {
+                painter_all.text(
+                    badge_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "!",
+                    FontId::proportional(10.5),
+                    if attention_hovered {
+                        attention_fg()
+                    } else {
+                        badge_color
+                    },
+                );
+            } else {
+                let text_color = if attention && attention_hovered {
+                    attention_fg()
+                } else {
+                    badge_color
+                };
+                painter_all.circle_filled(
+                    Pos2::new(badge_rect.left() + 10.0, badge_rect.center().y),
+                    3.0,
+                    text_color,
+                );
+                painter_all.text(
+                    Pos2::new(badge_rect.left() + 18.0, badge_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &badge_text,
+                    FontId::proportional(10.0),
+                    text_color,
+                );
+            }
+            if attention_clicked {
+                actions.push(UiAction::ClearAttention(id));
+            }
 
             // Per-pane toolbar (reconnect / split / zoom / close).
             let btn_w = 22.0;
@@ -6069,6 +6326,8 @@ impl GuiApp {
         if clicked_here {
             if !focused {
                 actions.push(UiAction::FocusPane(id));
+            } else if attention {
+                actions.push(UiAction::ClearAttention(id));
             }
             ui.ctx().memory_mut(|m| m.stop_text_input());
         }
@@ -6494,7 +6753,7 @@ impl GuiApp {
                     });
                 });
                 ui.label(
-                    RichText::new("TermFlow Voice · local SAPI / System.Speech")
+                    RichText::new("TermFlow Voice · neural EN/VI · local fallback")
                         .size(10.5)
                         .color(text_faint()),
                 );
@@ -6518,6 +6777,23 @@ impl GuiApp {
                         .size(11.0)
                         .color(text_dim()),
                 );
+                if let Some(err) = self.voice.tts.last_error() {
+                    ui.add_space(4.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(0x2a, 0x14, 0x16))
+                        .rounding(6.0)
+                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Speech output: {err}"))
+                                        .size(11.0)
+                                        .color(red_color()),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
                 ui.add_space(8.0);
 
                 // Push to talk.
@@ -6625,6 +6901,13 @@ impl GuiApp {
                     }
                 });
                 ui.checkbox(&mut self.voice.auto_send, "Auto-send recognized speech");
+                ui.checkbox(
+                    &mut self.voice.noise_suppression,
+                    "Suppress background noise (RNNoise)",
+                )
+                .on_hover_text(
+                    "Captures the microphone, removes ambient noise with RNNoise and sends only speech segments to Windows dictation",
+                );
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
@@ -6653,30 +6936,25 @@ impl GuiApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Voice").size(11.5).color(text_dim()));
-                    let selected = if self.voice.selected_voice.is_empty() {
-                        "System default".to_string()
-                    } else {
-                        self.voice.selected_voice.clone()
-                    };
+                    let selected = voice::voice_label(&self.voice.selected_voice);
+                    let mut options: Vec<(String, String)> = Vec::new();
+                    options.push((String::new(), voice::AUTO_VOICE_LABEL.to_string()));
+                    for opt in voice::NEURAL_VOICES {
+                        options.push((opt.id.to_string(), opt.label.to_string()));
+                    }
+                    for v in &self.voice.voices {
+                        options.push((v.clone(), format!("Local · {v}")));
+                    }
                     egui::ComboBox::from_id_salt("voice_select")
                         .selected_text(selected)
                         .width(190.0)
                         .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.voice.selected_voice.is_empty(),
-                                    "System default",
-                                )
-                                .clicked()
-                            {
-                                self.voice.selected_voice.clear();
-                            }
-                            for v in &self.voice.voices {
+                            for (id, label) in options {
                                 if ui
-                                    .selectable_label(self.voice.selected_voice == *v, v)
+                                    .selectable_label(self.voice.selected_voice == id, label)
                                     .clicked()
                                 {
-                                    self.voice.selected_voice = v.clone();
+                                    self.voice.selected_voice = id;
                                 }
                             }
                         });
@@ -6758,7 +7036,7 @@ impl GuiApp {
         if test_req {
             let voice_name = self.voice.selected_voice.clone();
             self.voice.tts.speak(
-                "TermFlow voice test. Ready.",
+                "Hello. Xin chào, đây là TermFlow. Sẵn sàng đọc tiếng Anh và tiếng Việt.",
                 true,
                 &voice_name,
                 self.voice.rate,
@@ -9818,12 +10096,17 @@ impl eframe::App for GuiApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.voice.ptt_release_at.is_some() || self.voice.tts.is_speaking() {
             ctx.request_repaint_after(Duration::from_millis(30));
+        } else if self.voice.open {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
         if self.tmux_ui.loading {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         self.poll_tmux();
         self.process_voice(ctx);
+        if self.update_attention() {
+            ctx.request_repaint();
+        }
         self.handle_shortcuts(ctx);
         self.handle_terminal_mouse(ctx);
         self.handle_input(ctx);
@@ -10386,6 +10669,7 @@ fn draw_session_row(
     p: &Profile,
     is_open: bool,
     is_active: bool,
+    needs_attention: bool,
     idx: usize,
     actions: &mut Vec<UiAction>,
 ) {
@@ -10428,7 +10712,13 @@ fn draw_session_row(
         },
     );
     let dot = Pos2::new(tile.right() - 2.0, tile.bottom() - 2.0);
-    let dot_color = if is_open { green_color() } else { text_dim() };
+    let dot_color = if needs_attention {
+        orange_color()
+    } else if is_open {
+        green_color()
+    } else {
+        text_dim()
+    };
     ui.painter()
         .circle_filled(dot, 4.4, if is_active { row_active() } else { panel_bg() });
     ui.painter().circle_filled(dot, 3.0, dot_color);
@@ -10446,7 +10736,11 @@ fn draw_session_row(
         name_color,
     );
 
-    let sub = shell_label(p);
+    let sub = if needs_attention {
+        format!("Action needed · {}", shell_label(p))
+    } else {
+        shell_label(p)
+    };
     let max_sub = (((rect.right() - btn_area - text_left) / 6.3).floor() as usize).max(4);
     let sub = truncate_chars(&sub, max_sub);
     ui.painter().text(
@@ -10454,7 +10748,11 @@ fn draw_session_row(
         Align2::LEFT_CENTER,
         &sub,
         FontId::proportional(10.5),
-        text_dim(),
+        if needs_attention {
+            orange_color()
+        } else {
+            text_dim()
+        },
     );
 
     let by = rect.center().y - 11.0;
@@ -11320,6 +11618,10 @@ mod tests {
             font_size: 15.0,
             keypad_app: false,
             keypad_pending_esc: false,
+            needs_attention: false,
+            attention_primed: false,
+            attention_pending: false,
+            user_has_input: false,
         }
     }
 
@@ -12304,6 +12606,102 @@ mod tests {
             "IME composed command should be recorded: {:?}",
             app.history.entries()
         );
+        for ext in ["toml", "history.toml"] {
+            let _ = std::fs::remove_file(config::state_path(&cfg, ext));
+        }
+    }
+
+    #[test]
+    fn stopped_terminal_marks_attention_and_click_clears_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-attention.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let id = 7;
+        app.sessions.push(fake_session(id, "agent"));
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(id));
+        app.active = Some(id);
+
+        // Startup banner: primed once, never flagged.
+        app.out_tx
+            .send((id, SessionMsg::Output(b"PowerShell banner\r\n".to_vec())))
+            .unwrap();
+        app.drain_messages();
+        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        assert!(!app.update_attention());
+        assert!(app.sessions[0].attention_primed);
+        assert!(!app.sessions[0].needs_attention);
+
+        // More startup output (e.g. PowerShell printing its prompt in a
+        // second burst) is still ignored until the user interacts.
+        app.out_tx
+            .send((id, SessionMsg::Output(b"PS C:\\>".to_vec())))
+            .unwrap();
+        app.drain_messages();
+        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        assert!(!app.update_attention());
+        assert!(!app.sessions[0].needs_attention);
+
+        // A finished command/work turn flags the background-ready state.
+        app.sessions[0].user_has_input = true;
+        app.out_tx
+            .send((id, SessionMsg::Output(b"done\r\n".to_vec())))
+            .unwrap();
+        app.drain_messages();
+        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        assert!(app.update_attention());
+        assert!(app.sessions[0].needs_attention);
+        assert!(!app.sessions[0].attention_pending);
+
+        // Clicking the tab (FocusTab) clears attention.
+        app.apply_actions(vec![UiAction::FocusTab(id)]);
+        assert!(!app.sessions[0].needs_attention);
+
+        // Clicking the pane badge/terminal (ClearAttention) also clears it.
+        app.out_tx
+            .send((id, SessionMsg::Output(b"more output\r\n".to_vec())))
+            .unwrap();
+        app.drain_messages();
+        app.sessions[0].last_output = Instant::now() - Duration::from_secs(1);
+        assert!(app.update_attention());
+        assert!(app.sessions[0].needs_attention);
+        app.apply_actions(vec![UiAction::ClearAttention(id)]);
+        assert!(!app.sessions[0].needs_attention);
+
+        // A closed terminal raises attention and clicking clears it while the
+        // session stays visible with its Exited status.
+        app.out_tx.send((id, SessionMsg::Closed)).unwrap();
+        app.drain_messages();
+        assert!(app.sessions[0].closed);
+        assert!(app.sessions[0].needs_attention);
+        app.apply_actions(vec![UiAction::ClearAttention(id)]);
+        assert!(!app.sessions[0].needs_attention);
+        assert!(app.sessions[0].closed);
+
+        // Errors (failed connect/run) also surface as action-needed.
+        app.out_tx
+            .send((id, SessionMsg::Status("error: connection refused".into())))
+            .unwrap();
+        app.drain_messages();
+        assert!(app.sessions[0].needs_attention);
+
         for ext in ["toml", "history.toml"] {
             let _ = std::fs::remove_file(config::state_path(&cfg, ext));
         }
