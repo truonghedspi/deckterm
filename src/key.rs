@@ -81,6 +81,10 @@ pub fn encode_key(ev: &KeyEvent, modes: TermModes) -> Option<Vec<u8>> {
             }
         }
         KeyCode::Null => out.push(0x00),
+        // CSI-u lets a TUI distinguish Shift+Enter from the Enter submit key.
+        KeyCode::Enter if shift && !ctrl && !alt => {
+            out.extend_from_slice(b"\x1b[13;2u");
+        }
         KeyCode::Enter => out.push(b'\r'),
         KeyCode::Backspace => out.push(0x7f),
         KeyCode::Tab => {
@@ -247,6 +251,18 @@ mod tests {
         assert_eq!(
             encode_key(&key(KeyCode::Left, KeyModifiers::NONE), modes).unwrap(),
             b"\x1b[D"
+        );
+    }
+
+    #[test]
+    fn shift_enter_uses_csi_u() {
+        assert_eq!(
+            encode_key(
+                &key(KeyCode::Enter, KeyModifiers::SHIFT),
+                TermModes::default()
+            )
+            .unwrap(),
+            b"\x1b[13;2u"
         );
     }
 }

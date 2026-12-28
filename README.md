@@ -116,8 +116,11 @@ combining marks render correctly.
   selection and clears its highlight (with no selection `Ctrl+C` still sends
   SIGINT); `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` pastes into the active
   terminal (honours bracketed paste; newlines are normalized);
-  `Ctrl+X` copies the selection or sends `^X`. Typing, scrolling or clicking
-  elsewhere clears the selection.
+  `Ctrl+X` copies the selection or sends `^X`. `Shift+Enter` sends CSI-u
+  `ESC[13;2u` to the active terminal app; a compatible multiline TUI can insert
+  a newline without submitting, while plain `Enter` remains `\r`. External tmux
+  may need `set -s extended-keys on` and `set -s extended-keys-format csi-u`.
+  Typing, scrolling or clicking elsewhere clears the selection.
 - Keyboard shortcuts reference (`F1` or **Shortcuts  F1** in the toolbar;
   command palette *Keyboard shortcuts*): a grouped overlay with every shortcut
   (sessions, panes, terminal/clipboard, plus voice rows only when Voice mode

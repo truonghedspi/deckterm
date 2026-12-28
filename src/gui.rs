@@ -4055,6 +4055,11 @@ impl GuiApp {
                         continue;
                     }
                     match key {
+                        egui::Key::Enter
+                            if modifiers.shift && !modifiers.ctrl && !modifiers.alt =>
+                        {
+                            self.typing.mark_dirty();
+                        }
                         egui::Key::Enter if !modifiers.ctrl && !modifiers.alt => {
                             if let Some(cmd) = self.typing.commit() {
                                 new_commands.push(cmd);
@@ -12732,6 +12737,7 @@ fn encode_key(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option
             }
             out.push(0x1d);
         }
+        K::Enter if shift && !ctrl && !alt => out.extend_from_slice(b"\x1b[13;2u"),
         K::Enter => out.push(b'\r'),
         K::Backspace => {
             if ctrl {
@@ -15423,6 +15429,78 @@ mod tests {
         assert_eq!(app.active, Some(7));
         assert_eq!(rx.try_recv().unwrap(), b"atus");
         assert_eq!(rx.try_recv().unwrap(), b"\r");
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
+    }
+
+    #[test]
+    fn shift_enter_inserts_line_and_plain_enter_submits_in_active_session() {
+        fn frame(app: &mut GuiApp, ctx: &egui::Context, mut input: egui::RawInput) {
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0)));
+            eframe::App::raw_input_hook(app, ctx, &mut input);
+            let mut actions = Vec::new();
+            let _ = ctx.run(input, |ctx| {
+                app.handle_shortcuts(ctx);
+                app.handle_input(ctx);
+                app.show_tabs(ctx, &mut actions);
+                app.show_status(ctx);
+                app.show_sidebar(ctx, &mut actions);
+                app.show_voice_panel(ctx, &mut actions);
+                app.apply_actions(std::mem::take(&mut actions));
+                app.pane_geoms.clear();
+                let mut central_actions = Vec::new();
+                app.show_terminal(ctx, &mut central_actions);
+                app.apply_actions(central_actions);
+            });
+        }
+
+        let shift_enter = egui::RawInput {
+            modifiers: egui::Modifiers::SHIFT,
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-shift-enter.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, mut rx) = fake_session_with_input(7, "agent");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.typing.type_text("prompt line one");
+        let ctx = egui::Context::default();
+
+        frame(&mut app, &ctx, egui::RawInput::default());
+        frame(&mut app, &ctx, shift_enter);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[13;2u");
+        assert!(app.history.entries().is_empty());
+        frame(&mut app, &ctx, key_event(egui::Key::Enter));
+        assert_eq!(rx.try_recv().unwrap(), b"\r");
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.active, Some(7));
+
         let _ = std::fs::remove_file(&cfg);
         let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
     }
