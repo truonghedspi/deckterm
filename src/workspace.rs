@@ -6,6 +6,57 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Stable identity for a restored or workspace-launched terminal session.
+/// Legacy profile-only names stay encoded as strings; tmux targets are explicit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SessionTarget {
+    Profile(String),
+    Tmux(TmuxSessionTarget),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TmuxSessionTarget {
+    kind: TmuxSessionKind,
+    pub ssh_profile: String,
+    pub session_name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TmuxSessionKind {
+    Tmux,
+}
+
+impl From<String> for SessionTarget {
+    fn from(name: String) -> Self {
+        Self::Profile(name)
+    }
+}
+
+impl From<&str> for SessionTarget {
+    fn from(name: &str) -> Self {
+        Self::Profile(name.to_string())
+    }
+}
+
+impl SessionTarget {
+    pub fn tmux(ssh_profile: impl Into<String>, session_name: impl Into<String>) -> Self {
+        Self::Tmux(TmuxSessionTarget {
+            kind: TmuxSessionKind::Tmux,
+            ssh_profile: ssh_profile.into(),
+            session_name: session_name.into(),
+        })
+    }
+
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Profile(name) => name.clone(),
+            Self::Tmux(target) => format!("{}:{}", target.ssh_profile, target.session_name),
+        }
+    }
+}
+
 /// Width/height in pixels of the draggable divider between two panes.
 pub const DIVIDER: f32 = 5.0;
 /// Smallest fraction of a split a pane may occupy.
@@ -169,25 +220,25 @@ impl PaneLayout {
     }
 
     /// Convert to the persisted form using session names.
-    pub fn to_saved(&self, names: &HashMap<usize, String>) -> SavedLayout {
+    pub fn to_saved(&self, targets: &HashMap<usize, SessionTarget>) -> SavedLayout {
         match self {
             PaneLayout::Leaf(id) => SavedLayout::Leaf {
-                name: names
+                name: targets
                     .get(id)
                     .cloned()
-                    .unwrap_or_else(|| format!("session-{id}")),
+                    .unwrap_or_else(|| SessionTarget::Profile(format!("session-{id}"))),
             },
             PaneLayout::Split { dir, ratio, a, b } => SavedLayout::Split {
                 dir: *dir,
                 ratio: *ratio,
-                a: Box::new(a.to_saved(names)),
-                b: Box::new(b.to_saved(names)),
+                a: Box::new(a.to_saved(targets)),
+                b: Box::new(b.to_saved(targets)),
             },
         }
     }
 
     /// Rebuild a layout from its saved form; unresolved leaves collapse.
-    pub fn from_saved<F: FnMut(&str) -> Option<usize>>(
+    pub fn from_saved<F: FnMut(&SessionTarget) -> Option<usize>>(
         saved: &SavedLayout,
         lookup: F,
     ) -> Option<PaneLayout> {
@@ -196,7 +247,7 @@ impl PaneLayout {
     }
 }
 
-fn from_saved_inner<F: FnMut(&str) -> Option<usize>>(
+fn from_saved_inner<F: FnMut(&SessionTarget) -> Option<usize>>(
     saved: &SavedLayout,
     lookup: &mut F,
 ) -> Option<PaneLayout> {
@@ -219,12 +270,12 @@ fn from_saved_inner<F: FnMut(&str) -> Option<usize>>(
     }
 }
 
-/// Persisted layout tree (leaf names instead of ephemeral session ids).
+/// Persisted layout tree (session targets instead of ephemeral session ids).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SavedLayout {
     Leaf {
-        name: String,
+        name: SessionTarget,
     },
     Split {
         dir: SplitDir,
@@ -235,19 +286,19 @@ pub enum SavedLayout {
 }
 
 impl SavedLayout {
-    /// Leaf names in visual order.
-    pub fn names(&self) -> Vec<String> {
+    /// Session targets in visual order.
+    pub fn targets(&self) -> Vec<SessionTarget> {
         let mut out = Vec::new();
-        self.collect_names(&mut out);
+        self.collect_targets(&mut out);
         out
     }
 
-    fn collect_names(&self, out: &mut Vec<String>) {
+    fn collect_targets(&self, out: &mut Vec<SessionTarget>) {
         match self {
             SavedLayout::Leaf { name } => out.push(name.clone()),
             SavedLayout::Split { a, b, .. } => {
-                a.collect_names(out);
-                b.collect_names(out);
+                a.collect_targets(out);
+                b.collect_targets(out);
             }
         }
     }
@@ -465,23 +516,54 @@ mod tests {
 
     #[test]
     fn saved_layout_roundtrip_and_collapse() {
-        let mut names = HashMap::new();
-        names.insert(1, "ps".to_string());
-        names.insert(2, "cmd".to_string());
+        let ps = SessionTarget::Profile("ps".into());
+        let cmd = SessionTarget::Profile("cmd".into());
+        let mut targets = HashMap::new();
+        targets.insert(1, ps.clone());
+        targets.insert(2, cmd.clone());
         let l = PaneLayout::leaf(1).split_leaf(1, 2, SplitDir::Horizontal);
-        let saved = l.to_saved(&names);
-        assert_eq!(saved.names(), vec!["ps", "cmd"]);
-        let restored = PaneLayout::from_saved(&saved, |n| match n {
-            "ps" => Some(10),
-            "cmd" => Some(20),
+        let saved = l.to_saved(&targets);
+        assert_eq!(saved.targets(), vec![ps.clone(), cmd.clone()]);
+        let restored = PaneLayout::from_saved(&saved, |target| match target {
+            SessionTarget::Profile(name) if name == "ps" => Some(10),
+            SessionTarget::Profile(name) if name == "cmd" => Some(20),
             _ => None,
         })
         .unwrap();
         assert_eq!(restored.ids(), vec![10, 20]);
         // Unknown leaf collapses the split down to the surviving leaf.
-        let collapsed = PaneLayout::from_saved(&saved, |n| (n == "ps").then_some(10)).unwrap();
+        let collapsed = PaneLayout::from_saved(&saved, |target| {
+            matches!(target, SessionTarget::Profile(name) if name == "ps").then_some(10)
+        })
+        .unwrap();
         assert_eq!(collapsed, PaneLayout::Leaf(10));
         assert!(PaneLayout::from_saved(&saved, |_| None).is_none());
+    }
+
+    #[test]
+    fn typed_tmux_target_roundtrips_with_legacy_profile_strings() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Targets {
+            sessions: Vec<SessionTarget>,
+        }
+
+        let parsed: Targets = toml::from_str(
+            r#"sessions = [
+                "prod",
+                { kind = "tmux", ssh_profile = "prod", session_name = "api" },
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.sessions,
+            vec![
+                SessionTarget::Profile("prod".into()),
+                SessionTarget::tmux("prod", "api"),
+            ]
+        );
+        let encoded = toml::to_string(&parsed).unwrap();
+        let decoded: Targets = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, parsed);
     }
 
     #[test]

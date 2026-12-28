@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::secrets;
 use crate::settings::AppSettings;
+use crate::workspace::{SavedLayout, SessionTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -78,13 +79,13 @@ fn default_port() -> u16 {
     22
 }
 
-/// A named project grouping of saved sessions (profiles).
+/// A named, ordered launch set of saved profiles and remote tmux sessions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Workspace {
     pub name: String,
-    /// Profile names (saved sessions) opened together by this workspace.
+    /// Ordered saved-profile or tmux-session targets opened together.
     #[serde(default)]
-    pub sessions: Vec<String>,
+    pub sessions: Vec<SessionTarget>,
 }
 
 /// GUI runtime state saved when the app exits and restored on next launch:
@@ -95,13 +96,13 @@ pub struct UiState {
     pub sidebar_open: Option<bool>,
     #[serde(default)]
     pub voice_open: Option<bool>,
-    /// Every open session name in tab order (includes background tabs not
-    /// shown in a pane).
+    /// Every open session target in tab order (includes background tabs not
+    /// shown in a pane). Legacy string names deserialize as profile targets.
     #[serde(default)]
-    pub tabs: Vec<String>,
-    /// Focused session name.
+    pub tabs: Vec<SessionTarget>,
+    /// Focused session target.
     #[serde(default)]
-    pub active: Option<String>,
+    pub active: Option<SessionTarget>,
     /// Whether the focused pane was zoomed.
     #[serde(default)]
     pub zoomed: bool,
@@ -114,7 +115,7 @@ pub struct UiState {
     pub sidebar_width: Option<f32>,
 }
 
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 
 fn default_config_version() -> u32 {
     CONFIG_VERSION
@@ -131,10 +132,10 @@ pub struct Config {
     pub ui: UiState,
     #[serde(default)]
     pub profiles: Vec<Profile>,
-    /// Saved GUI workspace layout (session names + splits + ratios).
+    /// Saved GUI workspace layout (session targets + splits + ratios).
     #[serde(default)]
-    pub layout: Option<crate::workspace::SavedLayout>,
-    /// Named project workspaces (groups of profiles).
+    pub layout: Option<SavedLayout>,
+    /// Named workspaces containing ordered session targets.
     #[serde(default)]
     pub workspaces: Vec<Workspace>,
     /// Application settings (theme, font size, env, templates, AI, MCP).
@@ -430,6 +431,61 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn legacy_workspace_and_ui_strings_load_as_profile_targets() {
+        let path = std::env::temp_dir().join(format!(
+            "deckterm-config-legacy-targets-{}.toml",
+            std::process::id()
+        ));
+        let backup = backup_path_for(&path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&backup);
+        std::fs::write(
+            &path,
+            r#"
+version = 1
+ui = { tabs = ["prod", "prod:api"], active = "prod:api" }
+layout = { kind = "leaf", name = "prod:api" }
+profiles = [{ name = "prod", host = "127.0.0.1" }]
+workspaces = [{ name = "old", sessions = ["prod", "staging"] }]
+"#,
+        )
+        .unwrap();
+
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.version, CONFIG_VERSION);
+        assert_eq!(
+            loaded.workspaces[0].sessions,
+            vec![
+                SessionTarget::Profile("prod".into()),
+                SessionTarget::Profile("staging".into())
+            ]
+        );
+        assert_eq!(
+            loaded.ui.tabs,
+            vec![
+                SessionTarget::Profile("prod".into()),
+                SessionTarget::Profile("prod:api".into())
+            ]
+        );
+        assert_eq!(
+            loaded.ui.active,
+            Some(SessionTarget::Profile("prod:api".into()))
+        );
+        assert_eq!(
+            loaded.layout.as_ref().unwrap().targets(),
+            vec![SessionTarget::Profile("prod:api".into())]
+        );
+
+        loaded.save(&path).unwrap();
+        let roundtrip = Config::load(&path).unwrap();
+        assert_eq!(roundtrip.workspaces, loaded.workspaces);
+        assert_eq!(roundtrip.ui.tabs, loaded.ui.tabs);
+        assert_eq!(roundtrip.ui.active, loaded.ui.active);
+        assert_eq!(roundtrip.layout, loaded.layout);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(backup);
+    }
     #[test]
     fn profile_environment_and_start_dir_roundtrip_and_legacy_default() {
         let path = std::env::temp_dir().join(format!(

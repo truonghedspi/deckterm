@@ -105,7 +105,12 @@ key = "C:/Users/you/.ssh/prod.pem"
 
 # Workspace presets are one-click launch sets: they open the listed sessions
 # together in split panes (they do not group sessions — use `environment` for
-# grouping). Create/edit them in the sidebar ("WORKSPACE PRESETS").
+# grouping). Members can be saved SSH profiles or tmux sessions on an SSH profile.
+# Create/edit them in the sidebar ("WORKSPACE PRESETS").
 # [[workspaces]]
 # name = "Morning stack"
-# sessions = ["prod", "staging"]
+# sessions = [
+#   "prod",
+#   { kind = "tmux", ssh_profile = "prod", session_name = "api" },
+#   { kind = "tmux", ssh_profile = "staging", session_name = "worker" },
+# ]

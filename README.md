@@ -100,9 +100,10 @@ combining marks render correctly.
   version, download progress and status, toggles the startup check, and has
   **Check for updates now**.
 - GUI session manager: the left sidebar lists saved sessions (profiles) —
-  click a name to open/focus it, **Edit** to edit, **×** to delete (with
-  confirmation), **+ New session** to create. The editor dialog edits
-  name/host/user/port/key/password/command/local and persists to `config.toml`.
+  click a name to open/focus it, **Duplicate** to copy, **Edit** to edit, **×**
+  to delete (with confirmation), **+ New session** to create. The editor
+  dialog edits name/host/user/port/key/password/command/local and persists to
+  `config.toml`.
   For local sessions a **Terminal** dropdown picks the shell: Command Prompt
   (`cmd`), PowerShell 5.1 (`powershell`), PowerShell 7 (`pwsh`), Git Bash
   (`bash`), WSL (`wsl`), or **Custom command…** for any command line (quoted
@@ -111,10 +112,10 @@ combining marks render correctly.
 - Terminal text selection & clipboard: drag with the mouse to select text
   (translucent highlight), double-click to select a word or path, triple-click
   to select the visible line; releasing copies automatically and shows a
-  status-bar confirmation. `Ctrl+C` /
-  `Ctrl+Shift+C` / `Ctrl+Insert` copies a selection (with no selection `Ctrl+C`
-  still sends SIGINT); `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` pastes into
-  the active terminal (honours bracketed paste; newlines are normalized);
+  status-bar confirmation. `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+Insert` copies a
+  selection and clears its highlight (with no selection `Ctrl+C` still sends
+  SIGINT); `Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` pastes into the active
+  terminal (honours bracketed paste; newlines are normalized);
   `Ctrl+X` copies the selection or sends `^X`. Typing, scrolling or clicking
   elsewhere clears the selection.
 - Keyboard shortcuts reference (`F1` or **Shortcuts  F1** in the toolbar;
@@ -134,9 +135,9 @@ combining marks render correctly.
   grouping — it opens every session it lists together as a balanced split
   layout (2 = side-by-side, 3+ = grid) reusing already-open sessions. Grouping
   sessions by where they run is the Environment label above. Stored in
-  `config.toml` as `[[workspaces]] { name, sessions = [...] }`; the editor
-  explains the distinction and lists each candidate as
-  `name · environment · shell`.
+  `config.toml` as `[[workspaces]] { name, sessions = [...] }`; legacy string
+  entries still mean saved profiles, while typed entries can target a tmux
+  session through an SSH profile. The editor lists selected targets in pane order.
 - Inline history autosuggestion (fish-style, English + Vietnamese): while
   typing a command line at a live shell prompt (normal screen, no arrows/paste
   yet), deckterm shows the rest of the newest matching command from your

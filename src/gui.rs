@@ -33,7 +33,7 @@ use crate::transfer::{self, RemoteEntry};
 use crate::tunnel::{self, TunnelConfig, TunnelKind};
 use crate::update;
 use crate::voice::{self, ReadingMode, SttEvent, SttSession, TtsService};
-use crate::workspace::{self, PaneLayout, SavedLayout, SplitDir};
+use crate::workspace::{self, PaneLayout, SavedLayout, SessionTarget, SplitDir};
 use crate::{mux, pty, ssh, term};
 
 /// Best-effort desktop cue (short system beep) without stealing focus.
@@ -376,6 +376,7 @@ fn cell_colors(cell: &vt100::Cell) -> (Color32, Color32) {
 struct GuiSession {
     id: usize,
     name: String,
+    target: SessionTarget,
     status: String,
     /// Shell/connection description for headers ("PowerShell 7", "SSH · u@h").
     detail: String,
@@ -480,41 +481,103 @@ impl HistoryUi {
     }
 }
 
-/// Working copy of a workspace (project grouping) in the editor dialog.
+/// Working copy of a workspace preset in the editor dialog.
 struct WorkspaceEditor {
     idx: Option<usize>,
     name: String,
-    /// One flag per saved profile (selected = session in the workspace).
-    selected: Vec<bool>,
+    /// Ordered profile and tmux targets (also determines pane order).
+    members: Vec<SessionTarget>,
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum WorkspaceMemberEdit {
+    MoveUp(usize),
+    MoveDown(usize),
+    Remove(usize),
+}
+
+fn append_workspace_targets(
+    members: &mut Vec<SessionTarget>,
+    targets: impl IntoIterator<Item = SessionTarget>,
+) {
+    for target in targets {
+        if !members.contains(&target) {
+            members.push(target);
+        }
+    }
+}
+
+fn workspace_target_label(target: &SessionTarget, profiles: &[Profile]) -> (String, bool) {
+    match target {
+        SessionTarget::Profile(name) => match profiles.iter().find(|p| p.name == *name) {
+            Some(p) => (
+                format!(
+                    "{} · {} · {}",
+                    p.name,
+                    p.environment_label().unwrap_or("no environment"),
+                    shell_label(p)
+                ),
+                true,
+            ),
+            None => (format!("{name} · missing saved profile"), false),
+        },
+        SessionTarget::Tmux(tmux_target) => {
+            let profile_exists = profiles
+                .iter()
+                .any(|p| p.name == tmux_target.ssh_profile && !p.local);
+            let valid_name = tmux::sanitize_name(&tmux_target.session_name).is_some();
+            let label = if !profile_exists {
+                format!(
+                    "{} · tmux · {} · missing SSH profile",
+                    tmux_target.ssh_profile, tmux_target.session_name
+                )
+            } else if !valid_name {
+                format!(
+                    "{} · tmux · {} · unsupported session name",
+                    tmux_target.ssh_profile, tmux_target.session_name
+                )
+            } else {
+                format!(
+                    "{} · tmux · {}",
+                    tmux_target.ssh_profile, tmux_target.session_name
+                )
+            };
+            (label, profile_exists && valid_name)
+        }
+    }
+}
 impl WorkspaceEditor {
-    fn new(profile_count: usize) -> Self {
+    fn new() -> Self {
         Self {
             idx: None,
             name: String::new(),
-            selected: vec![false; profile_count],
+            members: Vec::new(),
             error: None,
         }
     }
 
-    fn from_workspace(idx: usize, ws: &Workspace, profiles: &[Profile]) -> Self {
+    fn from_workspace(idx: usize, ws: &Workspace) -> Self {
         Self {
             idx: Some(idx),
             name: ws.name.clone(),
-            selected: profiles
-                .iter()
-                .map(|p| ws.sessions.iter().any(|n| n == &p.name))
-                .collect(),
+            members: ws.sessions.clone(),
             error: None,
         }
     }
 }
 
-/// Remote tmux manager dialog state (SSH profiles only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TmuxUiMode {
+    Manage,
+    WorkspacePicker,
+}
+
+/// Remote tmux manager and workspace target picker state.
 struct TmuxUi {
     open: bool,
+    mode: TmuxUiMode,
+    selected_targets: Vec<SessionTarget>,
     profile_idx: Option<usize>,
     sessions: Vec<tmux::TmuxSession>,
     loading: bool,
@@ -528,6 +591,8 @@ impl TmuxUi {
     fn new() -> Self {
         Self {
             open: false,
+            mode: TmuxUiMode::Manage,
+            selected_targets: Vec::new(),
             profile_idx: None,
             sessions: Vec::new(),
             loading: false,
@@ -625,6 +690,22 @@ struct EditorState {
     error: Option<String>,
 }
 
+fn next_duplicate_profile_name(name: &str, profiles: &[Profile]) -> String {
+    let candidate = format!("{name} (copy)");
+    if !profiles.iter().any(|p| p.name == candidate) {
+        return candidate;
+    }
+
+    let mut suffix = 2;
+    loop {
+        let candidate = format!("{name} (copy {suffix})");
+        if !profiles.iter().any(|p| p.name == candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 impl EditorState {
     fn new() -> Self {
         Self {
@@ -675,6 +756,13 @@ impl EditorState {
             start_dir: p.start_directory().unwrap_or("").to_string(),
             error: None,
         }
+    }
+
+    fn duplicate_from_profile(p: &Profile, profiles: &[Profile]) -> Self {
+        let mut editor = Self::from_profile(0, p);
+        editor.idx = None;
+        editor.name = next_duplicate_profile_name(&p.name, profiles);
+        editor
     }
 
     fn to_profile(&self) -> Result<Profile, String> {
@@ -890,6 +978,7 @@ fn layout_icon(preset: LayoutPreset) -> Icon {
 fn action_icon(action: UiAction) -> Icon {
     match action {
         UiAction::OpenProfile(_) => Icon::Terminal,
+        UiAction::DuplicateProfile(_) => Icon::Copy,
         UiAction::ToggleEnv(_) => Icon::ChevronDown,
         UiAction::EditProfile(_) | UiAction::EditWorkspace(_) => Icon::Edit,
         UiAction::DeleteProfile(_) | UiAction::DeleteWorkspace(_) => Icon::Trash,
@@ -975,6 +1064,7 @@ fn btn_danger(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
 enum UiAction {
     OpenProfile(usize),
     EditProfile(usize),
+    DuplicateProfile(usize),
     DeleteProfile(usize),
     NewProfile,
     NewTab,
@@ -1844,6 +1934,43 @@ impl PaneGeom {
     }
 }
 
+/// Forward wheel input when the remote program requested SGR mouse reporting;
+/// otherwise scroll the local terminal history.
+fn handle_mouse_wheel(session: &mut GuiSession, wheel: f32, cell: CellPoint) {
+    if wheel == 0.0 {
+        return;
+    }
+    let reports_mouse = {
+        let screen = session.parser.screen();
+        screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+            && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
+    };
+    if reports_mouse {
+        let kind = if wheel > 0.0 {
+            crossterm::event::MouseEventKind::ScrollUp
+        } else {
+            crossterm::event::MouseEventKind::ScrollDown
+        };
+        let event = crossterm::event::MouseEvent {
+            kind,
+            column: cell.col,
+            row: cell.row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        if let Some(bytes) = crate::key::encode_mouse_sgr(&event) {
+            let _ = session.in_tx.send(bytes);
+        }
+        return;
+    }
+
+    let max = session.parser.screen().scrollback_len();
+    if wheel > 0.0 {
+        session.scroll = (session.scroll + 3).min(max);
+    } else {
+        session.scroll = session.scroll.saturating_sub(3);
+    }
+}
+
 /// Newly raised attention transition waiting to be delivered to sound/toast/
 /// speech channels by the update loop (kept separate so detector unit tests
 /// never spawn OS helpers).
@@ -2060,7 +2187,7 @@ impl GuiApp {
             app.restore_state(
                 saved_layout.as_ref(),
                 &ui_state.tabs,
-                ui_state.active.as_deref(),
+                ui_state.active.as_ref(),
                 ui_state.zoomed,
             );
         }
@@ -2258,41 +2385,88 @@ impl GuiApp {
     /// Resolve a saved session name to something spawnable: a profile, a
     /// tmux-attached SSH session (`"<profile>:<tmux name>"`), or a local shell
     /// (`"local"` / `"local<N>"`).
-    fn resolve_saved_session(&mut self, name: &str) -> Option<(SessionKind, Option<usize>)> {
-        if let Some(idx) = self.profiles.iter().position(|p| p.name == name) {
-            let p = self.profiles[idx].clone();
-            return Some((SessionKind::Direct(p), Some(idx)));
-        }
-        if let Some((prefix, tmux_name)) = name.split_once(':') {
-            if let Some(idx) = self.profiles.iter().position(|p| p.name == prefix) {
-                let p = self.profiles[idx].clone();
-                if let Ok(attached) = tmux::attach_profile(&p, tmux_name) {
-                    return Some((SessionKind::Direct(attached), Some(idx)));
+    fn resolve_saved_session(
+        &mut self,
+        target: &SessionTarget,
+    ) -> Result<(SessionTarget, SessionKind, Option<usize>), String> {
+        match target {
+            SessionTarget::Tmux(tmux_target) => {
+                let idx = self
+                    .profiles
+                    .iter()
+                    .position(|p| p.name == tmux_target.ssh_profile && !p.local)
+                    .ok_or_else(|| {
+                        format!("SSH profile '{}' not found", tmux_target.ssh_profile)
+                    })?;
+                let profile = self.profiles[idx].clone();
+                let attached = tmux::attach_profile(&profile, &tmux_target.session_name)?;
+                Ok((target.clone(), SessionKind::Direct(attached), Some(idx)))
+            }
+            SessionTarget::Profile(name) => {
+                if let Some(idx) = self.profiles.iter().position(|p| p.name == *name) {
+                    let profile = self.profiles[idx].clone();
+                    return Ok((
+                        SessionTarget::Profile(profile.name.clone()),
+                        SessionKind::Direct(profile),
+                        Some(idx),
+                    ));
                 }
+                // Older saved tabs encoded tmux targets as "profile:session".
+                // Parse from the final separator so profile names may contain colons.
+                if let Some((profile_name, tmux_name)) = name.rsplit_once(':') {
+                    if let Some(idx) = self
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == profile_name && !p.local)
+                    {
+                        let profile = self.profiles[idx].clone();
+                        let attached = tmux::attach_profile(&profile, tmux_name)?;
+                        return Ok((
+                            SessionTarget::tmux(profile.name.clone(), tmux_name),
+                            SessionKind::Direct(attached),
+                            Some(idx),
+                        ));
+                    }
+                }
+                // Local shell sessions are named "local" / "local<id>".
+                let is_local = name == "local"
+                    || name
+                        .strip_prefix("local")
+                        .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()));
+                if is_local {
+                    if let Some(n) = name
+                        .strip_prefix("local")
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        self.next_id = self.next_id.max(n + 1);
+                    }
+                    let profile = self.local_profile(name.clone());
+                    let kind = if self.mux_addr.is_some() {
+                        SessionKind::Mux
+                    } else {
+                        SessionKind::Direct(profile)
+                    };
+                    return Ok((SessionTarget::Profile(name.clone()), kind, None));
+                }
+                Err(format!("Saved profile or tmux target '{name}' not found"))
             }
         }
-        // Local shell sessions are named "local" / "local<id>".
-        let is_local = name == "local"
-            || name
-                .strip_prefix("local")
-                .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()));
-        if is_local {
-            // Keep generated local names unique after a restore.
-            if let Some(n) = name
-                .strip_prefix("local")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                self.next_id = self.next_id.max(n + 1);
-            }
-            let profile = self.local_profile(name.to_string());
-            let kind = if self.mux_addr.is_some() {
-                SessionKind::Mux
-            } else {
-                SessionKind::Direct(profile)
-            };
-            return Some((kind, None));
+    }
+
+    fn open_target(&mut self, requested: &SessionTarget) -> Result<usize, String> {
+        let (target, kind, profile_idx) = self.resolve_saved_session(requested)?;
+        if let Some(id) = self
+            .sessions
+            .iter()
+            .find(|s| s.target == target && !s.closed)
+            .map(|s| s.id)
+        {
+            return Ok(id);
         }
-        None
+        let id = self.next_id;
+        let name = target.display_name();
+        self.push_session_target(id, name, kind, profile_idx, target);
+        Ok(id)
     }
 
     /// Recreate all saved sessions (tabs + layout leaves) and apply the saved
@@ -2300,40 +2474,52 @@ impl GuiApp {
     fn restore_state(
         &mut self,
         saved: Option<&SavedLayout>,
-        tabs: &[String],
-        active: Option<&str>,
+        tabs: &[SessionTarget],
+        active: Option<&SessionTarget>,
         zoomed: bool,
     ) {
-        let mut names: Vec<String> = Vec::new();
-        for n in tabs {
-            if !n.is_empty() && !names.contains(n) {
-                names.push(n.clone());
+        let mut requested_targets = Vec::new();
+        for target in tabs {
+            if !requested_targets.contains(target) {
+                requested_targets.push(target.clone());
             }
         }
         if let Some(saved) = saved {
-            for n in saved.names() {
-                if !names.contains(&n) {
-                    names.push(n);
+            for target in saved.targets() {
+                if !requested_targets.contains(&target) {
+                    requested_targets.push(target);
                 }
             }
         }
-        let mut by_name: HashMap<String, usize> = HashMap::new();
-        let mut spawned: Vec<usize> = Vec::new();
-        for name in names {
-            if let Some(s) = self.sessions.iter().find(|s| s.name == name) {
-                by_name.insert(name, s.id);
+
+        let mut by_target: HashMap<SessionTarget, usize> = HashMap::new();
+        let mut spawned = Vec::new();
+        for requested in requested_targets {
+            let Ok((target, kind, profile_idx)) = self.resolve_saved_session(&requested) else {
+                continue;
+            };
+            if let Some(id) = by_target.get(&target).copied().or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.target == target && !s.closed)
+                    .map(|s| s.id)
+            }) {
+                by_target.insert(requested, id);
+                by_target.insert(target, id);
                 continue;
             }
-            if let Some((kind, profile_idx)) = self.resolve_saved_session(&name) {
-                let id = self.next_id;
-                self.push_session(id, name.clone(), kind, profile_idx);
-                by_name.insert(name, id);
-                spawned.push(id);
-            }
+            let id = self.next_id;
+            let name = target.display_name();
+            self.push_session_target(id, name, kind, profile_idx, target.clone());
+            by_target.insert(requested, id);
+            by_target.insert(target, id);
+            spawned.push(id);
         }
-        let active_id = active.and_then(|n| by_name.get(n).copied());
-        let mut layout =
-            saved.and_then(|sl| PaneLayout::from_saved(sl, |n| by_name.get(n).copied()));
+
+        let active_id = active.and_then(|target| by_target.get(target).copied());
+        let mut layout = saved.and_then(|saved| {
+            PaneLayout::from_saved(saved, |target| by_target.get(target).copied())
+        });
         if let Some(aid) = active_id {
             layout = match layout {
                 Some(l) if l.contains(aid) => Some(l),
@@ -2378,7 +2564,7 @@ impl GuiApp {
         self.restore_state(
             cfg.layout.as_ref(),
             &cfg.ui.tabs,
-            cfg.ui.active.as_deref(),
+            cfg.ui.active.as_ref(),
             cfg.ui.zoomed,
         );
         self.persist_quiet();
@@ -2394,6 +2580,18 @@ impl GuiApp {
         name: String,
         kind: SessionKind,
         profile_idx: Option<usize>,
+    ) -> usize {
+        let target = SessionTarget::Profile(name.clone());
+        self.push_session_target(id, name, kind, profile_idx, target)
+    }
+
+    fn push_session_target(
+        &mut self,
+        id: usize,
+        name: String,
+        kind: SessionKind,
+        profile_idx: Option<usize>,
+        target: SessionTarget,
     ) -> usize {
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (resize_tx, resize_rx) = mpsc::unbounded_channel();
@@ -2461,6 +2659,7 @@ impl GuiApp {
         self.sessions.push(GuiSession {
             id,
             name,
+            target,
             status: "starting".into(),
             detail,
             parser,
@@ -2854,18 +3053,18 @@ impl GuiApp {
 
     fn persist_profiles(&mut self) -> Result<(), String> {
         let layout = self.layout.as_ref().map(|l| {
-            let names: HashMap<usize, String> = self
+            let targets: HashMap<usize, SessionTarget> = self
                 .sessions
                 .iter()
-                .map(|s| (s.id, s.name.clone()))
+                .map(|s| (s.id, s.target.clone()))
                 .collect();
-            l.to_saved(&names)
+            l.to_saved(&targets)
         });
-        let tabs: Vec<String> = self.sessions.iter().map(|s| s.name.clone()).collect();
+        let tabs: Vec<SessionTarget> = self.sessions.iter().map(|s| s.target.clone()).collect();
         let active = self
             .active
             .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            .map(|s| s.name.clone());
+            .map(|s| s.target.clone());
         let ui = UiState {
             sidebar_open: Some(self.sidebar_open),
             voice_open: Some(self.voice.open),
@@ -2906,20 +3105,20 @@ impl GuiApp {
         let Some(ws) = self.workspaces.get(idx).cloned() else {
             return;
         };
-        let mut ids: Vec<usize> = Vec::new();
-        for name in &ws.sessions {
-            if let Some(s) = self.sessions.iter().find(|s| s.name == *name && !s.closed) {
-                if !ids.contains(&s.id) {
-                    ids.push(s.id);
-                }
-                continue;
+        let mut ids = Vec::new();
+        let mut errors = Vec::new();
+        for target in &ws.sessions {
+            match self.open_target(target) {
+                Ok(id) if !ids.contains(&id) => ids.push(id),
+                Ok(_) => {}
+                Err(error) => errors.push(format!("{}: {error}", target.display_name())),
             }
-            if let Some(pi) = self.profiles.iter().position(|p| p.name == *name) {
-                let p = self.profiles[pi].clone();
-                let id = self.next_id;
-                self.push_session(id, p.name.clone(), SessionKind::Direct(p), Some(pi));
-                ids.push(id);
-            }
+        }
+        if !errors.is_empty() {
+            self.notice = Some((
+                format!("Workspace '{}': {}", ws.name, errors.join(" · ")),
+                Instant::now(),
+            ));
         }
         if ids.is_empty() {
             return;
@@ -2945,13 +3144,12 @@ impl GuiApp {
         if name.is_empty() {
             return Err("workspace name is required".into());
         }
-        let sessions: Vec<String> = self
-            .profiles
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| ed.selected.get(*i).copied().unwrap_or(false))
-            .map(|(_, p)| p.name.clone())
-            .collect();
+        let mut sessions = Vec::new();
+        for target in &ed.members {
+            if !sessions.contains(target) {
+                sessions.push(target.clone());
+            }
+        }
         let idx = match ed.idx {
             Some(i) if i < self.workspaces.len() => {
                 self.workspaces[i] = Workspace {
@@ -2972,6 +3170,32 @@ impl GuiApp {
     // ---- remote tmux manager ------------------------------------------------
 
     fn open_tmux_dialog(&mut self) {
+        self.tmux_ui.mode = TmuxUiMode::Manage;
+        self.tmux_ui.selected_targets.clear();
+        let Some(first_ssh) = self.profiles.iter().position(|p| !p.local) else {
+            self.tmux_ui.open = true;
+            self.tmux_ui.profile_idx = None;
+            self.tmux_ui.sessions.clear();
+            self.tmux_ui.loading = false;
+            self.tmux_ui.error =
+                Some("No SSH profile configured. Add a saved SSH session first.".into());
+            return;
+        };
+        let idx = self
+            .tmux_ui
+            .profile_idx
+            .filter(|i| *i < self.profiles.len() && !self.profiles[*i].local)
+            .unwrap_or(first_ssh);
+        self.tmux_ui.mode = TmuxUiMode::Manage;
+        self.tmux_ui.open = true;
+        self.tmux_ui.profile_idx = Some(idx);
+        self.tmux_ui.sessions.clear();
+        self.refresh_tmux();
+    }
+
+    fn open_workspace_tmux_picker(&mut self) {
+        self.tmux_ui.mode = TmuxUiMode::WorkspacePicker;
+        self.tmux_ui.selected_targets.clear();
         let Some(first_ssh) = self.profiles.iter().position(|p| !p.local) else {
             self.tmux_ui.open = true;
             self.tmux_ui.profile_idx = None;
@@ -3062,18 +3286,16 @@ impl GuiApp {
         let Some(pi) = self.tmux_ui.profile_idx else {
             return;
         };
-        let Some(profile) = self.profiles.get(pi).cloned() else {
+        let Some(profile) = self.profiles.get(pi) else {
             return;
         };
-        match tmux::attach_profile(&profile, name) {
-            Ok(p) => {
-                let id = self.next_id;
-                let sname = format!("{}:{}", profile.name, name);
-                self.push_session(id, sname, SessionKind::Direct(p), Some(pi));
+        let target = SessionTarget::tmux(profile.name.clone(), name);
+        match self.open_target(&target) {
+            Ok(id) => {
                 self.focus_session(id);
                 self.tmux_ui.open = false;
             }
-            Err(e) => self.tmux_ui.error = Some(e),
+            Err(error) => self.tmux_ui.error = Some(error),
         }
     }
 
@@ -3759,6 +3981,7 @@ impl GuiApp {
                 egui::Event::Copy => {
                     if let Some(text) = self.selection_text() {
                         ctx.copy_text(text);
+                        self.selection = None;
                     } else {
                         self.typing.reset();
                         bytes.extend_from_slice(&[0x03]);
@@ -3768,6 +3991,7 @@ impl GuiApp {
                 egui::Event::Cut => {
                     if let Some(text) = self.selection_text() {
                         ctx.copy_text(text);
+                        self.selection = None;
                     } else {
                         self.typing.reset();
                         bytes.extend_from_slice(&[0x18]);
@@ -4931,6 +5155,11 @@ impl GuiApp {
                         self.editor = Some(EditorState::from_profile(i, &p));
                     }
                 }
+                UiAction::DuplicateProfile(i) => {
+                    if let Some(p) = self.profiles.get(i).cloned() {
+                        self.editor = Some(EditorState::duplicate_from_profile(&p, &self.profiles));
+                    }
+                }
                 UiAction::DeleteProfile(i) => self.confirm_delete = Some(i),
                 UiAction::NewProfile => self.editor = Some(EditorState::new()),
                 UiAction::ToggleEnv(key) => {
@@ -4977,12 +5206,11 @@ impl GuiApp {
                 UiAction::OpenHistory => self.history_ui.open(),
                 UiAction::OpenWorkspace(idx) => self.open_workspace(idx),
                 UiAction::NewWorkspace => {
-                    self.workspace_editor = Some(WorkspaceEditor::new(self.profiles.len()));
+                    self.workspace_editor = Some(WorkspaceEditor::new());
                 }
                 UiAction::EditWorkspace(idx) => {
                     if let Some(ws) = self.workspaces.get(idx).cloned() {
-                        self.workspace_editor =
-                            Some(WorkspaceEditor::from_workspace(idx, &ws, &self.profiles));
+                        self.workspace_editor = Some(WorkspaceEditor::from_workspace(idx, &ws));
                     }
                 }
                 UiAction::DeleteWorkspace(idx) => {
@@ -6283,17 +6511,8 @@ impl GuiApp {
                             }
                             ui.add_space(5.0);
                         }
-                        if icons::label_button(
-                            ui,
-                            icons::LabelButton::new(Icon::Plus, "New", text_dim())
-                                .height(24.0)
-                                .icon_size(13.0)
-                                .text_size(11.5)
-                                .frame(false),
-                        )
-                        .on_hover_text("New local shell (Ctrl+Shift+N)")
-                        .clicked()
-                        {
+                        let new_tab = draw_new_tab_button(ui);
+                        if new_tab_requested(&new_tab) {
                             actions.push(UiAction::NewTab);
                         }
                     });
@@ -6469,7 +6688,7 @@ impl GuiApp {
                             .color(text_dim()),
                         );
                         ui.add_space(18.0);
-                        if icons::label_button(
+                        let open_local = icons::label_button(
                             ui,
                             icons::LabelButton::new(
                                 Icon::Terminal,
@@ -6483,9 +6702,8 @@ impl GuiApp {
                             .text_size(13.0)
                             .strong()
                             .rounding(8.0),
-                        )
-                        .clicked()
-                        {
+                        );
+                        if new_tab_requested(&open_local) {
                             actions.push(UiAction::NewTab);
                         }
                         ui.add_space(8.0);
@@ -6926,17 +7144,16 @@ impl GuiApp {
             self.last_cols = cols;
             self.last_rows = rows;
         }
-        self.pane_geoms.insert(
-            id,
-            PaneGeom {
-                rect,
-                cell_w,
-                cell_h,
-                cols,
-                rows,
-            },
-        );
-        let hovered = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
+        let pane_geom = PaneGeom {
+            rect,
+            cell_w,
+            cell_h,
+            cols,
+            rows,
+        };
+        self.pane_geoms.insert(id, pane_geom);
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        let hovered = hover_pos.is_some_and(|p| rect.contains(p));
         let wheel = ui.input(|i| i.raw_scroll_delta.y);
         let search_query = if self.tools.search_open {
             self.tools.search_query.clone()
@@ -6967,11 +7184,8 @@ impl GuiApp {
         // Wheel scrolls through scrollback.
         if hovered && wheel != 0.0 {
             self.selection = None;
-            let max = s.parser.screen().scrollback_len();
-            if wheel > 0.0 {
-                s.scroll = (s.scroll + 3).min(max);
-            } else {
-                s.scroll = s.scroll.saturating_sub(3);
+            if let Some(pos) = hover_pos {
+                handle_mouse_wheel(s, wheel, pane_geom.cell_at(pos));
             }
         }
         let max = s.parser.screen().scrollback_len();
@@ -7970,6 +8184,7 @@ impl GuiApp {
         }
         let profiles = self.profiles.clone();
         let mut action: Option<EditorAction> = None;
+        let mut open_tmux_picker = false;
         {
             let ed = self.workspace_editor.as_mut().unwrap();
             let title = if ed.idx.is_some() {
@@ -8006,31 +8221,97 @@ impl GuiApp {
                             .strong()
                             .color(text_faint()),
                     );
-                    if ed.selected.len() != profiles.len() {
-                        ed.selected.resize(profiles.len(), false);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Saved SSH profiles");
+                        if btn_secondary(ui, Icon::Plus, "Add tmux sessions…").clicked() {
+                            open_tmux_picker = true;
+                        }
+                    });
                     egui::ScrollArea::vertical()
-                        .max_height(200.0)
+                        .max_height(120.0)
                         .show(ui, |ui| {
                             if profiles.is_empty() {
                                 ui.label(
-                                    RichText::new("No saved sessions yet — create one first.")
+                                    RichText::new(
+                                        "No saved profiles yet — add one or choose a tmux target.",
+                                    )
+                                    .size(11.5)
+                                    .color(text_dim()),
+                                );
+                            }
+                            for p in &profiles {
+                                let target = SessionTarget::Profile(p.name.clone());
+                                let mut included = ed.members.contains(&target);
+                                let label = format!(
+                                    "{} · {} · {}",
+                                    p.name,
+                                    p.environment_label().unwrap_or("no environment"),
+                                    shell_label(p)
+                                );
+                                if ui.checkbox(&mut included, label).changed() {
+                                    if included {
+                                        if !ed.members.contains(&target) {
+                                            ed.members.push(target);
+                                        }
+                                    } else {
+                                        ed.members.retain(|member| member != &target);
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("PRESET MEMBERS · top to bottom is pane order")
+                            .size(10.5)
+                            .strong()
+                            .color(text_faint()),
+                    );
+                    let mut member_edit = None;
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            if ed.members.is_empty() {
+                                ui.label(
+                                    RichText::new("No sessions selected.")
                                         .size(11.5)
                                         .color(text_dim()),
                                 );
                             }
-                            for (i, p) in profiles.iter().enumerate() {
-                                ui.checkbox(
-                                    &mut ed.selected[i],
-                                    format!(
-                                        "{} · {} · {}",
-                                        p.name,
-                                        p.environment_label().unwrap_or("no environment"),
-                                        shell_label(p)
-                                    ),
-                                );
+                            for (i, member) in ed.members.iter().enumerate() {
+                                let (label, valid) = workspace_target_label(member, &profiles);
+                                ui.horizontal(|ui| {
+                                    let text = RichText::new(label).size(11.0);
+                                    ui.label(if valid {
+                                        text.color(text_dim())
+                                    } else {
+                                        text.color(red_color())
+                                    });
+                                    if ui.small_button("↑").on_hover_text("Move up").clicked() {
+                                        member_edit = Some(WorkspaceMemberEdit::MoveUp(i));
+                                    }
+                                    if ui.small_button("↓").on_hover_text("Move down").clicked() {
+                                        member_edit = Some(WorkspaceMemberEdit::MoveDown(i));
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Remove from preset")
+                                        .clicked()
+                                    {
+                                        member_edit = Some(WorkspaceMemberEdit::Remove(i));
+                                    }
+                                });
                             }
                         });
+                    match member_edit {
+                        Some(WorkspaceMemberEdit::MoveUp(i)) if i > 0 => ed.members.swap(i, i - 1),
+                        Some(WorkspaceMemberEdit::MoveDown(i)) if i + 1 < ed.members.len() => {
+                            ed.members.swap(i, i + 1)
+                        }
+                        Some(WorkspaceMemberEdit::Remove(i)) if i < ed.members.len() => {
+                            ed.members.remove(i);
+                        }
+                        _ => {}
+                    }
                     if let Some(e) = &ed.error {
                         ui.colored_label(red_color(), format!("Error: {e}"));
                     }
@@ -8054,6 +8335,9 @@ impl GuiApp {
                         });
                     });
                 });
+        }
+        if open_tmux_picker {
+            self.open_workspace_tmux_picker();
         }
         match action {
             Some(EditorAction::Save) => match self.apply_workspace_editor() {
@@ -8094,6 +8378,10 @@ impl GuiApp {
     /// tmux sessions on the remote host.
     fn show_tmux_dialog(&mut self, ctx: &egui::Context) {
         if !self.tmux_ui.open {
+            return;
+        }
+        if self.tmux_ui.mode == TmuxUiMode::WorkspacePicker {
+            self.show_workspace_tmux_picker(ctx);
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -8290,6 +8578,158 @@ impl GuiApp {
         }
         if let Some(name) = kill_req {
             self.tmux_ui.confirm_kill = Some(name);
+        }
+    }
+
+    /// Pick one or more remote tmux sessions to add to the open workspace preset.
+    fn show_workspace_tmux_picker(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.tmux_ui.open = false;
+            self.tmux_ui.mode = TmuxUiMode::Manage;
+            self.tmux_ui.selected_targets.clear();
+            return;
+        }
+        let ssh_profiles: Vec<(usize, String, String)> = self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, profile)| !profile.local)
+            .map(|(i, profile)| {
+                (
+                    i,
+                    profile.name.clone(),
+                    format!("{}@{}:{}", profile.user, profile.host, profile.port),
+                )
+            })
+            .collect();
+        let current_profile_name = self
+            .tmux_ui
+            .profile_idx
+            .and_then(|i| self.profiles.get(i))
+            .filter(|profile| !profile.local)
+            .map(|profile| profile.name.clone());
+        let mut select_profile = None;
+        let mut refresh = false;
+        let mut add_to_workspace = false;
+        let mut cancel = false;
+        {
+            let tmux_ui = &mut self.tmux_ui;
+            egui::Window::new("Add tmux sessions to workspace")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(520.0)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Choose an SSH profile, then select tmux sessions. Repeat with other profiles before adding. Opening a preset creates the named tmux session if it no longer exists.",
+                        )
+                        .size(10.5)
+                        .color(text_faint()),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("SSH profile");
+                        let selected_label = tmux_ui
+                            .profile_idx
+                            .and_then(|i| ssh_profiles.iter().find(|(pi, _, _)| *pi == i))
+                            .map(|(_, name, address)| format!("{name} · {address}"))
+                            .unwrap_or_else(|| "Select…".into());
+                        egui::ComboBox::from_id_salt("workspace_tmux_profile")
+                            .selected_text(selected_label)
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for (pi, name, address) in &ssh_profiles {
+                                    if ui
+                                        .selectable_label(
+                                            tmux_ui.profile_idx == Some(*pi),
+                                            format!("{name} · {address}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        select_profile = Some(*pi);
+                                    }
+                                }
+                            });
+                        if btn_secondary(ui, Icon::Refresh, "Refresh").clicked() {
+                            refresh = true;
+                        }
+                        if tmux_ui.loading {
+                            ui.spinner();
+                        }
+                    });
+                    if let Some(error) = &tmux_ui.error {
+                        ui.colored_label(red_color(), format!("tmux: {error}"));
+                    }
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            if tmux_ui.sessions.is_empty() && !tmux_ui.loading {
+                                ui.label(RichText::new("No tmux sessions reported.").size(11.5).color(text_dim()));
+                            }
+                            for session in &tmux_ui.sessions {
+                                let target = current_profile_name
+                                    .as_ref()
+                                    .map(|profile| SessionTarget::tmux(profile.clone(), session.name.clone()));
+                                if let Some(target) = target {
+                                    let mut selected = tmux_ui.selected_targets.contains(&target);
+                                    let valid_name = tmux::sanitize_name(&session.name).is_some();
+                                    let attached = if session.attached { " · attached" } else { "" };
+                                    let response = ui.add_enabled_ui(valid_name, |ui| {
+                                        ui.checkbox(
+                                            &mut selected,
+                                            format!("{} · {} window(s){attached}", session.name, session.windows),
+                                        )
+                                    });
+                                    if response.inner.changed() {
+                                        if selected {
+                                            if !tmux_ui.selected_targets.contains(&target) {
+                                                tmux_ui.selected_targets.push(target);
+                                            }
+                                        } else {
+                                            tmux_ui.selected_targets.retain(|item| item != &target);
+                                        }
+                                    }
+                                    if !valid_name {
+                                        ui.weak("Unsupported tmux session name");
+                                    }
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let count = tmux_ui.selected_targets.len();
+                        if ui
+                            .add_enabled(count > 0, egui::Button::new(format!("Add {count} to preset")))
+                            .clicked()
+                        {
+                            add_to_workspace = true;
+                        }
+                        if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+        if let Some(profile_idx) = select_profile {
+            self.tmux_ui.profile_idx = Some(profile_idx);
+            self.refresh_tmux();
+        }
+        if refresh {
+            self.refresh_tmux();
+        }
+        if add_to_workspace {
+            let selected = std::mem::take(&mut self.tmux_ui.selected_targets);
+            if let Some(editor) = self.workspace_editor.as_mut() {
+                append_workspace_targets(&mut editor.members, selected);
+            }
+            self.tmux_ui.open = false;
+            self.tmux_ui.mode = TmuxUiMode::Manage;
+        } else if cancel {
+            self.tmux_ui.open = false;
+            self.tmux_ui.mode = TmuxUiMode::Manage;
+            self.tmux_ui.selected_targets.clear();
         }
     }
 
@@ -11778,7 +12218,7 @@ fn draw_env_header(
 }
 
 /// One saved-session row in the sidebar: status dot, name, subtitle (host or
-/// local shell), and Edit / × action buttons.
+/// local shell), and duplicate / edit / delete action buttons.
 fn draw_session_row(
     ui: &mut egui::Ui,
     p: &Profile,
@@ -11839,7 +12279,7 @@ fn draw_session_row(
     ui.painter().circle_filled(dot, 3.0, dot_color);
 
     let text_left = rect.left() + 40.0;
-    let btn_area = 68.0;
+    let btn_area = 94.0;
     let max_chars = (((rect.right() - btn_area - text_left) / 7.6).floor() as usize).max(4);
     let name = truncate_chars(&p.name, max_chars);
     let name_color = text_color();
@@ -11869,6 +12309,16 @@ fn draw_session_row(
     let by = rect.center().y - 11.0;
     let del_rect = Rect::from_min_size(Pos2::new(rect.right() - 28.0, by), Vec2::new(22.0, 22.0));
     let edit_rect = Rect::from_min_size(Pos2::new(rect.right() - 54.0, by), Vec2::new(22.0, 22.0));
+    let copy_rect = Rect::from_min_size(Pos2::new(rect.right() - 80.0, by), Vec2::new(22.0, 22.0));
+    let copy = icons::icon_button_at(
+        ui,
+        copy_rect,
+        Icon::Copy,
+        "Duplicate saved session",
+        false,
+        text_dim(),
+        row_active(),
+    );
     let del = icons::icon_button_at(
         ui,
         del_rect,
@@ -11889,9 +12339,12 @@ fn draw_session_row(
     );
     let del_clicked = del.clicked();
     let edit_clicked = edit.clicked();
+    let copy_clicked = copy.clicked();
 
     if del_clicked {
         actions.push(UiAction::DeleteProfile(idx));
+    } else if copy_clicked {
+        actions.push(UiAction::DuplicateProfile(idx));
     } else if edit_clicked {
         actions.push(UiAction::EditProfile(idx));
     } else if resp.clicked() {
@@ -11928,7 +12381,13 @@ fn draw_workspace_row(ui: &mut egui::Ui, ws: &Workspace, idx: usize, actions: &m
     let sub = if ws.sessions.is_empty() {
         "edit to pick sessions".to_string()
     } else {
-        format!("opens {} · {}", ws.sessions.len(), ws.sessions.join(", "))
+        let sessions = ws
+            .sessions
+            .iter()
+            .map(SessionTarget::display_name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("opens {} · {sessions}", ws.sessions.len())
     };
     let max_sub = (((rect.right() - btn_area - text_left) / 6.0).floor() as usize).max(4);
     ui.painter().text(
@@ -12072,6 +12531,22 @@ fn draw_history_row(
     let _ = i;
     ui.add_space(2.0);
     click
+}
+
+fn draw_new_tab_button(ui: &mut egui::Ui) -> egui::Response {
+    icons::label_button(
+        ui,
+        icons::LabelButton::new(Icon::Plus, "New", text_dim())
+            .height(24.0)
+            .icon_size(13.0)
+            .text_size(11.5)
+            .frame(false),
+    )
+    .on_hover_text("New local shell (Ctrl+Shift+N)")
+}
+
+fn new_tab_requested(response: &egui::Response) -> bool {
+    response.clicked_by(egui::PointerButton::Primary)
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -12911,6 +13386,7 @@ mod tests {
         GuiSession {
             id,
             name: name.into(),
+            target: SessionTarget::Profile(name.into()),
             status: "running".into(),
             detail: "Local · test".into(),
             parser,
@@ -13107,8 +13583,8 @@ mod tests {
         // Saved layout persisted in config.toml.
         let loaded = Config::load(&cfg).unwrap();
         let saved = loaded.layout.expect("layout saved");
-        assert_eq!(saved.names().len(), 2);
-        assert_eq!(saved.names()[0], "ps");
+        assert_eq!(saved.targets().len(), 2);
+        assert_eq!(saved.targets()[0], SessionTarget::Profile("ps".into()));
         // Closing the split pane collapses back to one leaf.
         let new_id = ids[1];
         app.close_session(new_id);
@@ -13274,17 +13750,32 @@ mod tests {
         app.apply_actions(vec![UiAction::NewWorkspace]);
         let mut ed = app.workspace_editor.take().unwrap();
         ed.name = "Stock Analysis".into();
-        ed.selected = vec![true, true, false];
+        ed.members = vec![
+            SessionTarget::Profile("ps".into()),
+            SessionTarget::Profile("ps2".into()),
+        ];
         app.workspace_editor = Some(ed);
         let idx = app.apply_workspace_editor().unwrap();
         assert_eq!(idx, 0);
         assert_eq!(app.workspaces[0].name, "Stock Analysis");
-        assert_eq!(app.workspaces[0].sessions, vec!["ps", "ps2"]);
+        assert_eq!(
+            app.workspaces[0].sessions,
+            vec![
+                SessionTarget::Profile("ps".into()),
+                SessionTarget::Profile("ps2".into())
+            ]
+        );
         app.workspace_editor = None;
         // Persisted to config.toml.
         let loaded = Config::load(&cfg).unwrap();
         assert_eq!(loaded.workspaces.len(), 1);
-        assert_eq!(loaded.workspaces[0].sessions, vec!["ps", "ps2"]);
+        assert_eq!(
+            loaded.workspaces[0].sessions,
+            vec![
+                SessionTarget::Profile("ps".into()),
+                SessionTarget::Profile("ps2".into())
+            ]
+        );
         // Opening the workspace spawns both sessions in a split layout and
         // saves the layout too.
         app.open_workspace(0);
@@ -13292,8 +13783,130 @@ mod tests {
         assert_eq!(app.layout.as_ref().unwrap().ids().len(), 2);
         let reloaded = Config::load(&cfg).unwrap();
         let saved = reloaded.layout.expect("workspace layout saved");
-        assert_eq!(saved.names(), vec!["ps", "ps2"]);
+        assert_eq!(
+            saved.targets(),
+            vec![
+                SessionTarget::Profile("ps".into()),
+                SessionTarget::Profile("ps2".into())
+            ]
+        );
         let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn workspace_opens_and_restores_distinct_tmux_targets() {
+        let mut prod = profile(None, false);
+        prod.name = "prod".into();
+        prod.host = "127.0.0.1".into();
+        prod.port = 1;
+        let mut staging = prod.clone();
+        staging.name = "staging".into();
+        let profiles = vec![prod, staging];
+        let api = SessionTarget::tmux("prod", "api");
+        let worker = SessionTarget::tmux("prod", "worker");
+        let staging_api = SessionTarget::tmux("staging", "api");
+        let targets = vec![
+            api.clone(),
+            api.clone(),
+            worker.clone(),
+            staging_api.clone(),
+        ];
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-tmux-workspace.toml",
+            std::process::id()
+        ));
+        let backup = config::backup_path_for(&cfg);
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(&backup);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            profiles.clone(),
+            cfg.clone(),
+            None,
+            vec![Workspace {
+                name: "mixed".into(),
+                sessions: targets,
+            }],
+            UiState::default(),
+        );
+
+        app.open_workspace(0);
+        assert_eq!(app.sessions.len(), 3);
+        assert_eq!(
+            app.sessions
+                .iter()
+                .map(|s| s.target.clone())
+                .collect::<Vec<_>>(),
+            vec![api.clone(), worker.clone(), staging_api.clone()]
+        );
+        assert_eq!(
+            app.sessions
+                .iter()
+                .map(|s| s.profile_idx)
+                .collect::<Vec<_>>(),
+            vec![Some(0), Some(0), Some(1)]
+        );
+        assert_eq!(app.layout.as_ref().unwrap().ids().len(), 3);
+
+        let saved = Config::load(&cfg).unwrap();
+        assert_eq!(
+            saved.ui.tabs,
+            vec![api.clone(), worker.clone(), staging_api.clone()]
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let restored = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            profiles,
+            cfg.clone(),
+            saved.layout.clone(),
+            saved.workspaces.clone(),
+            saved.ui.clone(),
+        );
+        assert_eq!(
+            restored
+                .sessions
+                .iter()
+                .map(|s| s.target.clone())
+                .collect::<Vec<_>>(),
+            vec![api, worker, staging_api]
+        );
+        assert_eq!(restored.layout.as_ref().unwrap().ids().len(), 3);
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(backup);
+    }
+
+    #[test]
+    fn tmux_workspace_members_dedupe_by_profile_and_session_pair() {
+        let mut members = vec![SessionTarget::Profile("prod".into())];
+        append_workspace_targets(
+            &mut members,
+            [
+                SessionTarget::tmux("prod", "api"),
+                SessionTarget::tmux("prod", "api"),
+                SessionTarget::tmux("staging", "api"),
+            ],
+        );
+        assert_eq!(
+            members,
+            vec![
+                SessionTarget::Profile("prod".into()),
+                SessionTarget::tmux("prod", "api"),
+                SessionTarget::tmux("staging", "api"),
+            ]
+        );
     }
 
     #[test]
@@ -13411,13 +14024,30 @@ mod tests {
         app.persist_profiles().unwrap();
 
         let loaded = Config::load(&cfg).unwrap();
-        assert_eq!(loaded.ui.tabs, vec!["ps", "ps2", "cmd", "local4"]);
-        assert_eq!(loaded.ui.active.as_deref(), Some("ps2"));
+        assert_eq!(
+            loaded.ui.tabs,
+            vec![
+                SessionTarget::Profile("ps".into()),
+                SessionTarget::Profile("ps2".into()),
+                SessionTarget::Profile("cmd".into()),
+                SessionTarget::Profile("local4".into())
+            ]
+        );
+        assert_eq!(
+            loaded.ui.active.as_ref(),
+            Some(&SessionTarget::Profile("ps2".into()))
+        );
         assert!(loaded.ui.zoomed);
         assert_eq!(loaded.ui.sidebar_open, Some(false));
         assert_eq!(loaded.ui.voice_open, Some(false));
         let saved_layout = loaded.layout.clone().expect("layout saved");
-        assert_eq!(saved_layout.names(), vec!["ps", "ps2"]);
+        assert_eq!(
+            saved_layout.targets(),
+            vec![
+                SessionTarget::Profile("ps".into()),
+                SessionTarget::Profile("ps2".into())
+            ]
+        );
 
         // Reopen with no CLI args: everything is restored.
         let rt2 = tokio::runtime::Builder::new_current_thread()
@@ -13476,8 +14106,19 @@ mod tests {
             Vec::new(),
             UiState::default(),
         );
-        let (kind, idx) = app.resolve_saved_session("ec2:claude").expect("resolves");
+        let legacy = SessionTarget::Profile("ec2:claude".into());
+        let (target, kind, idx) = app.resolve_saved_session(&legacy).expect("resolves");
+        assert_eq!(target, SessionTarget::tmux("ec2", "claude"));
         assert_eq!(idx, Some(0));
+        let mut colon_profile = profile(None, false);
+        colon_profile.name = "aws:prod".into();
+        app.profiles.push(colon_profile);
+        let old_colon_name = SessionTarget::Profile("aws:prod:worker".into());
+        let (colon_target, _, colon_idx) = app
+            .resolve_saved_session(&old_colon_name)
+            .expect("legacy tmux identity supports colons in profile names");
+        assert_eq!(colon_target, SessionTarget::tmux("aws:prod", "worker"));
+        assert_eq!(colon_idx, Some(1));
         match kind {
             SessionKind::Direct(p) => {
                 assert_eq!(p.command.as_deref(), Some("tmux new-session -A -s claude"));
@@ -13872,6 +14513,73 @@ mod tests {
     }
 
     #[test]
+    fn copying_or_cutting_selection_clears_highlight_without_signaling_child() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-copy-selection.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (mut session, mut rx) = fake_session_with_input(1, "ps");
+        session.parser.process(b"hello world");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(1));
+        app.active = Some(1);
+        let ctx = egui::Context::default();
+
+        for event in [egui::Event::Copy, egui::Event::Cut] {
+            app.selection = Some(Selection {
+                session: 1,
+                anchor: CellPoint { row: 0, col: 0 },
+                head: CellPoint { row: 0, col: 4 },
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| app.handle_input(ctx),
+            );
+            assert!(
+                app.selection.is_none(),
+                "copy should clear the terminal highlight"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "copy must not send an interrupt to the shell"
+            );
+        }
+
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            },
+            |ctx| app.handle_input(ctx),
+        );
+        assert_eq!(rx.try_recv().unwrap(), [0x03]);
+
+        for ext in ["toml", "history.toml"] {
+            let _ = std::fs::remove_file(config::state_path(&cfg, ext));
+        }
+    }
+
+    #[test]
     fn vietnamese_ime_commit_reaches_terminal_and_history() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -14193,6 +14901,42 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_profile_editor_copies_settings_and_uses_unique_name() {
+        let mut original = profile(Some("bash"), false);
+        original.name = "prod".into();
+        original.user = "deploy".into();
+        original.port = 2222;
+        original.key = Some(PathBuf::from("/keys/prod.pem"));
+        original.password = Some("secret".into());
+        original.command = Some("tmux".into());
+        original.env.insert("APP_ENV".into(), "production".into());
+        original.environment = Some("PROD".into());
+        original.start_dir = Some("/srv/app".into());
+
+        let mut profiles = vec![original.clone()];
+        for name in ["prod (copy)", "prod (copy 2)"] {
+            let mut occupied = profile(None, false);
+            occupied.name = name.into();
+            profiles.push(occupied);
+        }
+
+        let editor = EditorState::duplicate_from_profile(&original, &profiles);
+        assert_eq!(editor.idx, None);
+        assert_eq!(editor.name, "prod (copy 3)");
+        let duplicate = editor.to_profile().unwrap();
+        assert_eq!(duplicate.host, original.host);
+        assert_eq!(duplicate.user, original.user);
+        assert_eq!(duplicate.port, original.port);
+        assert_eq!(duplicate.key, original.key);
+        assert_eq!(duplicate.password, original.password);
+        assert_eq!(duplicate.command, original.command);
+        assert_eq!(duplicate.shell, original.shell);
+        assert_eq!(duplicate.env, original.env);
+        assert_eq!(duplicate.environment, original.environment);
+        assert_eq!(duplicate.start_dir, original.start_dir);
+    }
+
+    #[test]
     fn editor_roundtrips_environment_and_start_dir() {
         let mut ed = EditorState::new();
         ed.name = "web".into();
@@ -14255,6 +14999,7 @@ mod tests {
         let session = GuiSession {
             id,
             name: name.into(),
+            target: SessionTarget::Profile(name.into()),
             status: "running".into(),
             detail: "Local · test".into(),
             parser,
@@ -14282,6 +15027,44 @@ mod tests {
         (session, in_rx)
     }
 
+    #[test]
+    fn mouse_wheel_is_forwarded_to_sgr_mouse_programs() {
+        let (mut session, mut input_rx) = fake_session_with_input(1, "tmux");
+        session.parser.process(b"\x1b[?1000;1006h");
+        assert_ne!(
+            session.parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::None
+        );
+        assert_eq!(
+            session.parser.screen().mouse_protocol_encoding(),
+            vt100::MouseProtocolEncoding::Sgr
+        );
+
+        let pane = PaneGeom {
+            rect: Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(800.0, 480.0)),
+            cell_w: 10.0,
+            cell_h: 20.0,
+            cols: 80,
+            rows: 24,
+        };
+        let cell = pane.cell_at(Pos2::new(85.0, 109.0));
+        assert_eq!(cell, CellPoint { row: 4, col: 7 });
+        handle_mouse_wheel(&mut session, 1.0, cell);
+        assert_eq!(input_rx.try_recv().unwrap(), b"\x1b[<64;8;5M");
+        handle_mouse_wheel(&mut session, -1.0, cell);
+        assert_eq!(input_rx.try_recv().unwrap(), b"\x1b[<65;8;5M");
+        assert_eq!(session.scroll, 0);
+
+        let (mut local, mut local_rx) = fake_session_with_input(2, "local");
+        for _ in 0..32 {
+            local.parser.process(b"line\r\n");
+        }
+        assert!(local.parser.screen().scrollback_len() > 0);
+        handle_mouse_wheel(&mut local, 1.0, cell);
+        assert_eq!(local.scroll, 3);
+        assert!(local_rx.try_recv().is_err());
+    }
+
     fn key_event(key: egui::Key) -> egui::RawInput {
         egui::RawInput {
             events: vec![egui::Event::Key {
@@ -14293,6 +15076,160 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn enter_on_focused_new_tab_button_does_not_open_a_tab() {
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut button_rect = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = draw_new_tab_button(ui);
+                    button_rect = Some(response.rect);
+                    response.request_focus();
+                });
+            },
+        );
+        assert!(button_rect.is_some());
+
+        let mut opens_tab = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::Text("echo ready".into()),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    opens_tab = new_tab_requested(&draw_new_tab_button(ui));
+                });
+            },
+        );
+        assert!(
+            !opens_tab,
+            "terminal Enter must not activate the New tab control"
+        );
+    }
+
+    #[test]
+    fn mouse_click_still_activates_new_tab_button() {
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let mut button_rect = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    button_rect = Some(draw_new_tab_button(ui).rect);
+                });
+            },
+        );
+        let pos = button_rect.expect("New button rendered").center();
+        let mut opens_tab = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    opens_tab |= new_tab_requested(&draw_new_tab_button(ui));
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    opens_tab |= new_tab_requested(&draw_new_tab_button(ui));
+                });
+            },
+        );
+        assert!(
+            opens_tab,
+            "pointer click must still activate the New tab control"
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_n_still_opens_a_new_local_tab() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-new-tab-shortcut.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let ctx = egui::Context::default();
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::N,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        app.handle_shortcuts(&ctx);
+        assert_eq!(app.sessions.len(), 1);
+        assert!(app.sessions[0].name.starts_with("local"));
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
     }
 
     #[test]
