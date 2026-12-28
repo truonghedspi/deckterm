@@ -373,6 +373,10 @@ fn cell_colors(cell: &vt100::Cell) -> (Color32, Color32) {
     (fg, bg)
 }
 
+/// Keep a burst of session output from monopolizing one immediate-mode UI frame.
+const MAX_OUTPUT_MESSAGES_PER_FRAME: usize = 16;
+const OUTPUT_DRAIN_BUDGET: Duration = Duration::from_millis(4);
+
 struct GuiSession {
     id: usize,
     name: String,
@@ -2015,6 +2019,8 @@ pub struct GuiApp {
     rt: tokio::runtime::Runtime,
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
     out_rx: mpsc::UnboundedReceiver<(usize, SessionMsg)>,
+    /// Terminal Tab events removed before egui's focus manager processes them.
+    pending_terminal_tab_events: Vec<egui::Event>,
     sessions: Vec<GuiSession>,
     /// Session id → index in `sessions` for O(1) lookup in message/render hot paths.
     session_index: HashMap<usize, usize>,
@@ -2114,6 +2120,7 @@ impl GuiApp {
             rt,
             out_tx,
             out_rx,
+            pending_terminal_tab_events: Vec::new(),
             sessions: Vec::new(),
             session_index: HashMap::new(),
             active: None,
@@ -3376,16 +3383,32 @@ impl GuiApp {
     // ---- update / panels ---------------------------------------------------
 
     fn drain_messages(&mut self) -> bool {
-        // Only output for a *visible* pane needs an immediate repaint. Status
-        // changes update the tab strip, so they always repaint. Background
-        // output is parsed at the regular polling cadence instead of forcing
-        // the UI into 60 fps when many sessions are busy.
+        // Visible output and status changes repaint immediately. Background
+        // output is drained during polling; if a burst exceeds this frame's
+        // work budget, an immediate follow-up frame continues the backlog.
         let mut needs_repaint = false;
         let mut errors: Vec<String> = Vec::new();
         let mut notices: Vec<AttentionNotice> = Vec::new();
         let attention_enabled = self.settings.attention.enabled;
         let min_command_ms = self.settings.attention.min_command_ms;
-        while let Ok((id, msg)) = self.out_rx.try_recv() {
+        let drain_started = Instant::now();
+        let mut output_messages = 0;
+        loop {
+            if output_messages > 0
+                && (output_messages >= MAX_OUTPUT_MESSAGES_PER_FRAME
+                    || drain_started.elapsed() >= OUTPUT_DRAIN_BUDGET)
+            {
+                // Leave unread messages in the channel in order. The next UI
+                // frame continues draining without dropping or reordering data.
+                needs_repaint = true;
+                break;
+            }
+            let Ok((id, msg)) = self.out_rx.try_recv() else {
+                break;
+            };
+            if matches!(&msg, SessionMsg::Output(_)) {
+                output_messages += 1;
+            }
             let visible = self.is_session_visible(id);
             let focused = self.active == Some(id);
             let Some(idx) = self.session_pos(id) else {
@@ -3928,8 +3951,8 @@ impl GuiApp {
         fallback.map(|cmd| cmd[typed.len()..].to_string())
     }
 
-    fn handle_input(&mut self, ctx: &egui::Context) {
-        if self.editor.is_some()
+    fn terminal_input_blocked(&self, ctx: &egui::Context) -> bool {
+        self.editor.is_some()
             || self.confirm_delete.is_some()
             || self.voice.confirm_send.is_some()
             || self.palette.is_some()
@@ -3940,7 +3963,10 @@ impl GuiApp {
             || self.shortcuts_open
             || self.tools.any_dialog_open()
             || ctx.memory(|m| m.focused().is_some())
-        {
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        if self.terminal_input_blocked(ctx) {
             return;
         }
         let Some(id) = self.active else {
@@ -3956,7 +3982,12 @@ impl GuiApp {
                 s.parser.screen().bracketed_paste(),
             )
         };
-        let events = ctx.input(|i| i.events.clone());
+        let mut events = ctx.input(|i| i.events.clone());
+        if !self.pending_terminal_tab_events.is_empty() {
+            let mut deferred = std::mem::take(&mut self.pending_terminal_tab_events);
+            deferred.append(&mut events);
+            events = deferred;
+        }
         if events.is_empty() {
             return;
         }
@@ -11468,6 +11499,40 @@ impl GuiApp {
 }
 
 impl eframe::App for GuiApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.active.is_none() || self.terminal_input_blocked(ctx) {
+            return;
+        }
+        let is_terminal_tab = |event: &egui::Event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    modifiers,
+                    ..
+                } if !modifiers.command && !modifiers.alt
+            )
+        };
+        if raw_input.events.is_empty()
+            || !raw_input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Tab,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !modifiers.command && !modifiers.alt
+                )
+            })
+            || !raw_input.events.iter().all(is_terminal_tab)
+        {
+            return;
+        }
+        self.pending_terminal_tab_events
+            .append(&mut raw_input.events);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let theme = effective_ui_theme(
             self.settings.theme,
@@ -13476,6 +13541,70 @@ mod tests {
     }
 
     #[test]
+    fn output_drain_is_budgeted_without_dropping_messages() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-drain-budget.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let session_count = MAX_OUTPUT_MESSAGES_PER_FRAME + 1;
+        app.sessions = (0..session_count)
+            .map(|id| fake_session(id, &format!("session-{id}")))
+            .collect();
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(session_count - 1));
+        app.active = Some(session_count - 1);
+        for session in &app.sessions {
+            app.out_tx
+                .send((
+                    session.id,
+                    SessionMsg::Output(format!("session-{}\n", session.id).into_bytes()),
+                ))
+                .unwrap();
+        }
+
+        assert!(app.drain_messages());
+        assert_eq!(app.sessions[session_count - 1].output_version, 0);
+        while app
+            .sessions
+            .iter()
+            .any(|session| session.output_version == 0)
+        {
+            app.drain_messages();
+        }
+        assert!(
+            app.sessions
+                .iter()
+                .all(|session| session.output_version == 1)
+        );
+        for session in &app.sessions {
+            assert!(
+                session
+                    .output_text
+                    .contains(&format!("session-{}", session.id))
+            );
+        }
+
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
+    }
+
+    #[test]
     fn search_dialog_reuses_cached_hits_until_output_changes() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -15233,6 +15362,72 @@ mod tests {
     }
 
     #[test]
+    fn tab_then_enter_keeps_an_agent_command_in_the_active_session() {
+        fn frame(app: &mut GuiApp, ctx: &egui::Context, mut input: egui::RawInput) {
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0)));
+            eframe::App::raw_input_hook(app, ctx, &mut input);
+            let mut actions = Vec::new();
+            let _ = ctx.run(input, |ctx| {
+                app.handle_shortcuts(ctx);
+                app.handle_input(ctx);
+                app.show_tabs(ctx, &mut actions);
+                app.show_status(ctx);
+                app.show_sidebar(ctx, &mut actions);
+                app.show_voice_panel(ctx, &mut actions);
+                app.apply_actions(std::mem::take(&mut actions));
+                app.pane_geoms.clear();
+                let mut central_actions = Vec::new();
+                app.show_terminal(ctx, &mut central_actions);
+                app.apply_actions(central_actions);
+            });
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-tab-enter-session.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            vec![profile(Some("pwsh"), true)],
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, mut rx) = fake_session_with_input(7, "agent");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.record_history("git status".into(), "agent");
+        app.typing.type_text("git st");
+        let ctx = egui::Context::default();
+
+        frame(&mut app, &ctx, egui::RawInput::default());
+        frame(&mut app, &ctx, key_event(egui::Key::Tab));
+        assert!(ctx.memory(|m| m.focused().is_none()));
+        frame(&mut app, &ctx, key_event(egui::Key::Enter));
+
+        assert_eq!(
+            app.sessions.len(),
+            1,
+            "Tab then Enter must not spawn a session"
+        );
+        assert_eq!(app.active, Some(7));
+        assert_eq!(rx.try_recv().unwrap(), b"atus");
+        assert_eq!(rx.try_recv().unwrap(), b"\r");
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
+    }
+
+    #[test]
     fn inline_suggestion_accepts_with_tab_english_and_vietnamese() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -15390,6 +15585,232 @@ mod tests {
             });
         });
         assert!(!text_shapes_contain(&out.shapes, "in chào"));
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
+    }
+
+    /// Run with `cargo test --release --lib gui::tests::perf_long_session_many_tabs -- --ignored --nocapture`.
+    /// Prints timings for the real message-drain, tab-strip and pane-render paths.
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn perf_long_session_many_tabs() {
+        use std::fmt::Write as _;
+
+        fn input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0))),
+                ..Default::default()
+            }
+        }
+
+        fn median_micros(samples: &mut [u128]) -> u128 {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-perf-{}-{}.toml",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+
+        // Measure the exact GUI output path with a full search buffer per
+        // session; 128 KiB triggers the production batched trim path.
+        let output = vec![b'x'; 128 * 1024];
+        let retained = "x".repeat(search::MAX_SEARCH_TEXT);
+
+        let (in_tx, _in_rx) = mpsc::unbounded_channel();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(24).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            10_000,
+            term::QueryResponder::new(in_tx),
+        );
+        for _ in 0..5 {
+            parser.process(&output);
+        }
+        let mut samples = Vec::with_capacity(31);
+        for _ in 0..31 {
+            let start = Instant::now();
+            parser.process(&output);
+            samples.push(start.elapsed().as_micros());
+        }
+        println!(
+            "parser_process input_KiB={} median_us={}",
+            output.len() / 1024,
+            median_micros(&mut samples),
+        );
+
+        let mut captured = retained.clone();
+        let mut samples = Vec::with_capacity(31);
+        for _ in 0..31 {
+            let start = Instant::now();
+            search::push_terminal_output(&mut captured, &output);
+            samples.push(start.elapsed().as_micros());
+        }
+        println!(
+            "search_capture input_KiB={} retained_KiB={} median_us={}",
+            output.len() / 1024,
+            captured.len() / 1024,
+            median_micros(&mut samples),
+        );
+
+        let mut osc = OscScanner::new();
+        let mut samples = Vec::with_capacity(31);
+        for _ in 0..31 {
+            let start = Instant::now();
+            let events = osc.feed(&output);
+            std::hint::black_box(events.len());
+            samples.push(start.elapsed().as_micros());
+        }
+        println!(
+            "osc_scan input_KiB={} median_us={}",
+            output.len() / 1024,
+            median_micros(&mut samples),
+        );
+
+        for chunk_kib in [8, 32, 128] {
+            let chunk = vec![b'x'; chunk_kib * 1024];
+            for count in [1, 16, 64] {
+                app.sessions = (0..count)
+                    .map(|id| {
+                        let mut session = fake_session(id, &format!("session-{id}"));
+                        session.output_text = retained.clone();
+                        session
+                    })
+                    .collect();
+                app.rebuild_session_index();
+                app.layout = Some(PaneLayout::leaf(0));
+                app.active = Some(0);
+                for session in &app.sessions {
+                    app.out_tx
+                        .send((session.id, SessionMsg::Output(chunk.clone())))
+                        .unwrap();
+                }
+                let total_started = Instant::now();
+                let mut max_frame = Duration::ZERO;
+                let mut frames = 0;
+                while app
+                    .sessions
+                    .iter()
+                    .any(|session| session.output_version == 0)
+                {
+                    let frame_started = Instant::now();
+                    let repainted = app.drain_messages();
+                    let frame = frame_started.elapsed();
+                    if app
+                        .sessions
+                        .iter()
+                        .any(|session| session.output_version == 0)
+                    {
+                        assert!(repainted, "pending output should schedule another frame");
+                    }
+                    max_frame = max_frame.max(frame);
+                    frames += 1;
+                }
+                let total = total_started.elapsed();
+                println!(
+                    "drain_messages sessions={count:>2} chunk_KiB={chunk_kib:>3} frames={frames:>2} max_frame_ms={:.3} total_ms={:.3}",
+                    max_frame.as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0,
+                );
+            }
+        }
+
+        // Measure actual tab-strip layout/painting as the number of open
+        // sessions grows. The widget path currently visits every tab.
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        for count in [1, 16, 64, 256] {
+            app.sessions = (0..count)
+                .map(|id| fake_session(id, &format!("agent-session-{id}")))
+                .collect();
+            app.rebuild_session_index();
+            app.active = Some(0);
+            for _ in 0..5 {
+                let _ = ctx.run(input(), |ctx| app.show_tabs(ctx, &mut actions));
+            }
+            let mut samples = Vec::with_capacity(31);
+            for _ in 0..31 {
+                let start = Instant::now();
+                let frame = ctx.run(input(), |ctx| app.show_tabs(ctx, &mut actions));
+                std::hint::black_box(frame.shapes.len());
+                samples.push(start.elapsed().as_micros());
+            }
+            println!(
+                "show_tabs sessions={count:>3} median_frame_us={}",
+                median_micros(&mut samples),
+            );
+        }
+
+        // Compare an empty pane to a 10,000-line terminal history. This
+        // isolates whether fixed-grid painting grows with retained scrollback.
+        let mut long_output = String::with_capacity(2 * 1024 * 1024);
+        for line in 0..10_000 {
+            let color = 16 + line % 216;
+            writeln!(
+                long_output,
+                "\x1b[38;5;{color}m{line:05} assistant generated output line with useful context and details\x1b[0m"
+            )
+            .unwrap();
+        }
+        for (id, name, full_history) in [(0, "empty", false), (1, "long", true)] {
+            let mut session = fake_session(id, name);
+            if full_history {
+                session.parser = vt100::Parser::new_with_callbacks(
+                    NonZeroU16::new(24).unwrap(),
+                    NonZeroU16::new(80).unwrap(),
+                    10_000,
+                    term::QueryResponder::new(session.in_tx.clone()),
+                );
+                session.parser.process(long_output.as_bytes());
+                assert!(session.parser.screen().scrollback_len() >= 9_000);
+            }
+            app.sessions = vec![session];
+            app.rebuild_session_index();
+            app.active = Some(id);
+            app.layout = Some(PaneLayout::leaf(id));
+            for _ in 0..5 {
+                let _ = ctx.run(input(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.draw_pane(ui, ui.max_rect(), id, true, false, &mut actions);
+                    });
+                });
+            }
+            let mut samples = Vec::with_capacity(31);
+            for _ in 0..31 {
+                let start = Instant::now();
+                let frame = ctx.run(input(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.draw_pane(ui, ui.max_rect(), id, true, false, &mut actions);
+                    });
+                });
+                std::hint::black_box(frame.shapes.len());
+                samples.push(start.elapsed().as_micros());
+            }
+            println!(
+                "draw_pane history_lines={} median_frame_us={}",
+                if full_history { 10_000 } else { 0 },
+                median_micros(&mut samples),
+            );
+        }
+
         let _ = std::fs::remove_file(&cfg);
         let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
     }

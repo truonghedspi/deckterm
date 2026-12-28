@@ -144,7 +144,8 @@ combining marks render correctly.
   history as dim ghost text after the cursor. Matching is a plain UTF-8
   prefix comparison, so Vietnamese commands with diacritics work the same as
   English. Press `Tab` to fill the suggestion (the line then behaves as typed
-  text and is recorded on Enter); with no suggestion shown, `Tab` passes
+  text and is recorded on Enter); that Tab stays in the terminal, and the next
+  Enter is sent to the same session. With no suggestion shown, `Tab` passes
   through to the shell's own completion. Commands from the current session
   are preferred, then other sessions' history. Full-screen TUIs (alternate
   screen), scrollback view and untrusted lines (arrow recall/Tab completion/
@@ -285,8 +286,10 @@ combining marks render correctly.
    `.bak` recovery when `config.toml` is corrupt, schema version/migration,
    single log file (`<config>.log`) for session/persistence errors, and
    portable mode keeping every state file beside `deckterm.exe`.
- - **Performance with many sessions**: O(1) session-id lookup index; background
-   session output no longer forces immediate full repaints; ANSI/CRLF output
+ - **Performance with many sessions**: output bursts are drained at most 16
+   events or 4 ms per GUI frame, then continued on an immediate repaint; O(1)
+   session-id lookup index; background session output no longer forces
+   immediate full repaints; ANSI/CRLF output
    retention is cleaned directly into the search buffer (no per-chunk
    intermediate strings) with batched compaction; search results are cached by
    output version and ASCII search avoids per-line lowercase allocations;
