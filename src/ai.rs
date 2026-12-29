@@ -2,6 +2,7 @@
 //! panel. Works with OpenAI, Azure OpenAI-compatible gateways, Ollama/LM
 //! Studio's `/v1/chat/completions`, etc.
 
+use base64::Engine;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -377,11 +378,25 @@ fn one_turn(
     Ok(turn)
 }
 
+/// A tool result that can be sent back to an OpenAI-compatible provider.
+/// Image bytes are request-local and are never added to persisted chat history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolResult {
+    Text(Value),
+    PngImage { description: String, png: Vec<u8> },
+}
+
+impl From<Value> for ToolResult {
+    fn from(value: Value) -> Self {
+        Self::Text(value)
+    }
+}
+
 /// Chat with OpenAI-style function/tool calling, streaming deltas to
 /// `on_delta`, executing requested tools with `execute`, and looping until the
 /// model produces a final answer. `tools` is a list of [`function_tool`]
 /// entries. At most five tool rounds are allowed.
-pub fn chat_with_tools<E, D>(
+pub fn chat_with_tools<E, D, R>(
     ai: &AiConfig,
     messages: &[ChatMessage],
     tools: &[Value],
@@ -389,7 +404,8 @@ pub fn chat_with_tools<E, D>(
     on_delta: &mut D,
 ) -> Result<AiReply, String>
 where
-    E: FnMut(&str, Value) -> Result<Value, String>,
+    E: FnMut(&str, Value) -> Result<R, String>,
+    R: Into<ToolResult>,
     D: FnMut(&str),
 {
     let url = endpoint(ai);
@@ -445,19 +461,41 @@ where
             let args_value: Value =
                 serde_json::from_str(&args).unwrap_or_else(|_| json!({"raw": args}));
             let result = match execute(&name, args_value) {
-                Ok(v) => v,
-                Err(e) => json!({"error": e}),
+                Ok(v) => v.into(),
+                Err(e) => ToolResult::Text(json!({"error": e})),
             };
-            let text = if let Some(s) = result.as_str() {
-                s.to_string()
-            } else {
-                serde_json::to_string(&result).unwrap_or_default()
-            };
-            api_messages.push(json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": text,
-            }));
+            match result {
+                ToolResult::Text(value) => {
+                    let text = if let Some(s) = value.as_str() {
+                        s.to_string()
+                    } else {
+                        serde_json::to_string(&value).unwrap_or_default()
+                    };
+                    api_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": text,
+                    }));
+                }
+                ToolResult::PngImage { description, png } => {
+                    api_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": description,
+                    }));
+                    let data_url = format!(
+                        "data:image/png;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(png)
+                    );
+                    api_messages.push(json!({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": description},
+                            {"type": "image_url", "image_url": {"url": data_url}}
+                        ]
+                    }));
+                }
+            }
         }
         let _ = &mut turn.content;
     }
@@ -584,6 +622,9 @@ mod tests {
         let mut ai = AiConfig::default();
         ai.endpoint = format!("http://{addr}/v1/chat/completions");
         ai.model = "test-model".into();
+        // Neutralize api_key_env so a developer's real OPENAI_API_KEY cannot
+        // override the literal test key.
+        ai.api_key_env = String::new();
         ai.api_key = Some("sk-unit-test".into());
         let reply = chat(&ai, &[ChatMessage::user("ping")]).unwrap();
         assert_eq!(reply, "echo:ping");
@@ -711,6 +752,106 @@ mod tests {
         assert_eq!(deltas, "Let me check. It is 42");
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert!(calls.lock().unwrap()[0].contains("weather:"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn image_tool_result_is_sent_as_ephemeral_multimodal_user_message() {
+        fn read_request(sock: &mut std::net::TcpStream) -> Value {
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "request ended before complete body");
+                data.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        content_len = String::from_utf8_lossy(&data[..pos])
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                    }
+                }
+                if let Some(start) = header_end {
+                    if data.len() >= start + content_len {
+                        return serde_json::from_slice(&data[start..start + content_len]).unwrap();
+                    }
+                }
+            }
+        }
+        fn respond(sock: &mut std::net::TcpStream, body: &str) {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).unwrap();
+            sock.write_all(body.as_bytes()).unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let _ = read_request(&mut first);
+            respond(
+                &mut first,
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"snap1\",\"function\":{\"name\":\"snapshot\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n",
+            );
+            let (mut second, _) = listener.accept().unwrap();
+            let request = read_request(&mut second);
+            let messages = request["messages"].as_array().unwrap();
+            let image_message = messages.last().unwrap();
+            assert_eq!(image_message["role"], "user");
+            assert_eq!(image_message["content"][0]["type"], "text");
+            assert_eq!(image_message["content"][0]["text"], "Current terminal view");
+            assert_eq!(image_message["content"][1]["type"], "image_url");
+            assert_eq!(
+                image_message["content"][1]["image_url"]["url"],
+                "data:image/png;base64,iVBORw=="
+            );
+            assert_eq!(messages[messages.len() - 2]["role"], "tool");
+            assert_eq!(messages[messages.len() - 2]["tool_call_id"], "snap1");
+            assert_eq!(
+                messages[messages.len() - 2]["content"],
+                "Current terminal view"
+            );
+            respond(
+                &mut second,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Seen\"}}]}\n\ndata: [DONE]\n\n",
+            );
+        });
+        let mut ai = AiConfig::default();
+        ai.endpoint = format!("http://{addr}/v1/chat/completions");
+        ai.model = "test".into();
+        let tools = vec![function_tool(
+            "snapshot",
+            "Take screenshot",
+            json!({"type":"object"}),
+        )];
+        let mut execute = |_: &str, _: Value| {
+            Ok(ToolResult::PngImage {
+                description: "Current terminal view".into(),
+                png: vec![137, 80, 78, 71],
+            })
+        };
+        let mut on_delta = |_: &str| {};
+        let reply = chat_with_tools(
+            &ai,
+            &[ChatMessage::user("look")],
+            &tools,
+            &mut execute,
+            &mut on_delta,
+        )
+        .unwrap();
+        assert_eq!(reply.content, "Seen");
         server.join().unwrap();
     }
 
