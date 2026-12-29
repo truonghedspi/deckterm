@@ -1694,6 +1694,12 @@ enum EditorAction {
 /// Design-system fonts: Inter for UI, JetBrains Mono for the terminal,
 /// with a system CJK fallback so full-width text renders.
 fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(app_font_definitions());
+}
+
+/// The app's font stack: bundled Inter (UI) and JetBrains Mono (terminal),
+/// plus CJK fallbacks from the system on Windows.
+fn app_font_definitions() -> egui::FontDefinitions {
     use egui::FontFamily::{Monospace, Proportional};
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
@@ -1732,7 +1738,7 @@ fn install_fonts(ctx: &egui::Context) {
             break;
         }
     }
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 /// Grouped keyboard-shortcut reference rows for the F1 overlay. Voice rows
@@ -7920,7 +7926,15 @@ impl GuiApp {
         let (cw, ch) = ui
             .ctx()
             .fonts(|f| (f.glyph_width(&font, ' '), f.row_height(&font)));
-        let cell_w = cw.max(1.0);
+        // epaint rounds the running text cursor to whole physical pixels
+        // after every glyph, so painted ASCII runs advance round(cw * ppp)
+        // per cell while the cursor block below is placed at ccol * cell_w.
+        // With a fractional cell width (Windows 125%/150% DPI scaling) the
+        // gap between the last painted glyph and the cursor grows with every
+        // character typed. Snap the cell width to the same physical pixel
+        // grid so painted runs and the cursor stay aligned.
+        let ppp = ui.ctx().pixels_per_point();
+        let cell_w = snap_cell_width(cw, ppp);
         let cell_h = ch.max(1.0);
         let cols = ((rect.width() / cell_w).floor() as i64).clamp(1, 1000) as u16;
         let rows = ((rect.height() / cell_h).floor() as i64).clamp(1, 1000) as u16;
@@ -12321,6 +12335,13 @@ impl eframe::App for GuiApp {
         if self.active.is_none() || self.terminal_input_blocked(ctx) {
             return;
         }
+        // Plain Tab must never reach egui's focus traversal while a terminal
+        // is focused: egui would move keyboard focus to the next widget and a
+        // following Enter would activate it (e.g. the New Session button).
+        // Strip Tab presses unconditionally — even when other keys (Enter)
+        // arrive in the same frame — and defer them to `handle_input`, which
+        // either fills the history suggestion or sends a real tab to the
+        // shell. Ctrl+Tab is excluded so pane cycling still reaches egui.
         let is_terminal_tab = |event: &egui::Event| {
             matches!(
                 event,
@@ -12328,27 +12349,14 @@ impl eframe::App for GuiApp {
                     key: egui::Key::Tab,
                     modifiers,
                     ..
-                } if !modifiers.command && !modifiers.alt
+                } if !modifiers.command && !modifiers.alt && !modifiers.ctrl
             )
         };
-        let has_terminal_tab_press = raw_input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::Tab,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if !modifiers.command && !modifiers.alt
-            )
-        });
-        let has_other_key_event = raw_input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key { key, .. } if *key != egui::Key::Tab
-            )
-        });
-        if !has_terminal_tab_press || has_other_key_event {
+        if !raw_input
+            .events
+            .iter()
+            .any(|event| is_terminal_tab(event) && matches!(event, egui::Event::Key { pressed: true, .. }))
+        {
             return;
         }
         let mut remaining = Vec::with_capacity(raw_input.events.len());
@@ -13540,6 +13548,15 @@ fn is_reserved_shortcut(key: egui::Key, mods: egui::Modifiers) -> bool {
 /// Encode an egui key press as the byte sequence a terminal child expects.
 /// Printable characters without Ctrl are delivered through `Event::Text`
 /// instead, so they return `None` here.
+/// Snap a glyph advance to whole physical pixels. epaint rounds the running
+/// text cursor to the physical pixel grid after every glyph, so runs painted
+/// with a fractional advance accumulate rounding drift per character. Using
+/// the snapped value as the terminal cell width keeps painted runs and the
+/// cell-aligned cursor block in lockstep. See `terminal_run_tracks_cell_grid`.
+fn snap_cell_width(cw: f32, pixels_per_point: f32) -> f32 {
+    ((cw * pixels_per_point).round() / pixels_per_point).max(1.0)
+}
+
 fn encode_key(key: egui::Key, mods: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     use egui::Key as K;
     let ctrl = mods.ctrl;
@@ -13717,6 +13734,117 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_is_deferred_even_when_other_keys_arrive_in_same_frame() {
+        // Regression: the Tab suppression only stripped Tab when it was the
+        // sole key event of the frame. Pressing Tab and Enter quickly enough
+        // to land in one frame leaked Tab into egui's focus traversal, which
+        // moved keyboard focus to a widget (e.g. the New Session button) that
+        // Enter then activated — opening a new session instead of running the
+        // completed command.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!("deckterm-tab-defer-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "tab-defer");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+
+        let mk_key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 640.0),
+            )),
+            events: vec![mk_key(egui::Key::Tab), mk_key(egui::Key::Enter)],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+
+        assert_eq!(app.pending_terminal_tab_events.len(), 1);
+        assert!(
+            !raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Tab, .. })),
+            "plain Tab must be stripped from the frame even alongside Enter"
+        );
+        assert!(
+            raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, .. })),
+            "other keys must keep their original frame handling"
+        );
+        std::fs::remove_file(&cfg).ok();
+    }
+
+    #[test]
+    fn terminal_run_tracks_cell_grid() {
+        // Regression: epaint rounds the running text cursor to whole physical
+        // pixels after each glyph. If the terminal cell width is fractional
+        // (Windows 125%/150% DPI scaling), a painted run drifts away from the
+        // cell-aligned cursor block by ~0.3px per typed character. The shipped
+        // cell width must therefore be snapped so that a laid-out run of N
+        // glyphs is exactly N cells wide on the pixel grid.
+        for ppp in [1.0f32, 1.25, 1.5, 2.0] {
+            for size in [12.0f32, 13.0, 14.0, 15.0, 16.0] {
+                let fonts = egui::epaint::Fonts::new(
+                    ppp,
+                    8192,
+                    app_font_definitions(),
+                );
+                let font = egui::FontId::monospace(size);
+                let raw = fonts.glyph_width(&font, 'a');
+                let cell_w = snap_cell_width(raw, ppp);
+                let n = 40;
+                let job = egui::text::LayoutJob::simple(
+                    "a".repeat(n),
+                    font,
+                    Color32::WHITE,
+                    f32::INFINITY,
+                );
+                let galley = fonts.layout_job(job);
+                // epaint reports the galley width as the last glyph's raw
+                // (unsnapped) advance on top of the rounded grid, so allow up
+                // to one physical pixel of total slack. The old fractional
+                // cell width drifted ~0.3px *per character*; snapping bounds
+                // the total error to <1 physical pixel regardless of N.
+                let expected = n as f32 * cell_w;
+                let slack = 1.0 / ppp + 0.001;
+                assert!(
+                    (galley.size().x - expected).abs() < slack,
+                    "ppp={ppp} size={size}: run width {} != {expected} \
+                     (raw advance {raw}, cell {cell_w})",
+                    galley.size().x
+                );
+            }
+        }
+    }
 
     #[test]
     fn color_cube_and_grayscale() {
