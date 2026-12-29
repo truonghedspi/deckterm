@@ -2020,7 +2020,7 @@ pub struct GuiApp {
     out_tx: mpsc::UnboundedSender<(usize, SessionMsg)>,
     out_rx: mpsc::UnboundedReceiver<(usize, SessionMsg)>,
     /// Terminal Tab events removed before egui's focus manager processes them.
-    pending_terminal_tab_events: Vec<egui::Event>,
+    pending_terminal_tab_events: Vec<(usize, egui::Event)>,
     sessions: Vec<GuiSession>,
     /// Session id → index in `sessions` for O(1) lookup in message/render hot paths.
     session_index: HashMap<usize, usize>,
@@ -3984,9 +3984,10 @@ impl GuiApp {
         };
         let mut events = ctx.input(|i| i.events.clone());
         if !self.pending_terminal_tab_events.is_empty() {
-            let mut deferred = std::mem::take(&mut self.pending_terminal_tab_events);
-            deferred.append(&mut events);
-            events = deferred;
+            let deferred = std::mem::take(&mut self.pending_terminal_tab_events);
+            for (index, event) in deferred {
+                events.insert(index.min(events.len()), event);
+            }
         }
         if events.is_empty() {
             return;
@@ -11518,24 +11519,38 @@ impl eframe::App for GuiApp {
                 } if !modifiers.command && !modifiers.alt
             )
         };
-        if raw_input.events.is_empty()
-            || !raw_input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: egui::Key::Tab,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if !modifiers.command && !modifiers.alt
-                )
-            })
-            || !raw_input.events.iter().all(is_terminal_tab)
-        {
+        let has_terminal_tab_press = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.command && !modifiers.alt
+            )
+        });
+        let has_other_key_event = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { key, .. } if *key != egui::Key::Tab
+            )
+        });
+        if !has_terminal_tab_press || has_other_key_event {
             return;
         }
-        self.pending_terminal_tab_events
-            .append(&mut raw_input.events);
+        let mut remaining = Vec::with_capacity(raw_input.events.len());
+        for (index, event) in std::mem::take(&mut raw_input.events)
+            .into_iter()
+            .enumerate()
+        {
+            if is_terminal_tab(&event) {
+                self.pending_terminal_tab_events.push((index, event));
+            } else {
+                remaining.push(event);
+            }
+        }
+        raw_input.events = remaining;
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -15417,7 +15432,11 @@ mod tests {
         let ctx = egui::Context::default();
 
         frame(&mut app, &ctx, egui::RawInput::default());
-        frame(&mut app, &ctx, key_event(egui::Key::Tab));
+        let mut tab_input = key_event(egui::Key::Tab);
+        tab_input
+            .events
+            .push(egui::Event::PointerMoved(Pos2::new(20.0, 20.0)));
+        frame(&mut app, &ctx, tab_input);
         assert!(ctx.memory(|m| m.focused().is_none()));
         frame(&mut app, &ctx, key_event(egui::Key::Enter));
 
