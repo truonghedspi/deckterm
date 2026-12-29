@@ -1,6 +1,7 @@
 //! Regression: a session proxied through the mux daemon round-trips, i.e. the
 //! ConPTY cursor-position query (`ESC[6n`) flows pty → daemon → proxy → parser
 //! → QueryResponder → back, so the shell becomes interactive end-to-end.
+//! The daemon spawns a local shell through ConPTY, so Windows-only.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
@@ -12,6 +13,7 @@ use deckterm::term::QueryResponder;
 use tokio::sync::mpsc;
 
 #[tokio::test]
+#[cfg(windows)]
 async fn mux_daemon_roundtrip() {
     // Unique mux auth token for this test process.
     unsafe {

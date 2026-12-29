@@ -1,5 +1,6 @@
 //! Mux daemon scrollback retention: a reattaching UI receives the buffered
-//! output of a session that kept running while detached.
+//! output of a session that kept running while detached. The daemon spawns a
+//! local shell through ConPTY, so Windows-only.
 
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use deckterm::mux;
 use tokio::sync::mpsc;
 
 #[tokio::test]
+#[cfg(windows)]
 async fn mux_attach_replays_scrollback() {
     // Unique mux auth token for this test process.
     unsafe {

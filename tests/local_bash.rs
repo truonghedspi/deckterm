@@ -1,5 +1,6 @@
 //! E2E: local session with the `bash` shell preset (Git Bash on Windows)
 //! starts through ConPTY, answers the cursor query and echoes a command.
+//! ConPTY is Windows-only, so skip on other platforms.
 
 use std::num::NonZeroU16;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use deckterm::term::QueryResponder;
 use tokio::sync::mpsc;
 
 #[tokio::test]
+#[cfg(windows)]
 async fn local_bash_session_echoes() {
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (resize_tx, resize_rx) = mpsc::unbounded_channel();

@@ -11,6 +11,7 @@ use deckterm::term::QueryResponder;
 use tokio::sync::mpsc;
 
 #[tokio::test]
+#[cfg(windows)]
 async fn local_session_echoes_after_cursor_query() {
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     let (resize_tx, resize_rx) = mpsc::unbounded_channel();

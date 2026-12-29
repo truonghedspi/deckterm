@@ -2164,6 +2164,7 @@ Implementation completed successfully.\n";
     }
 
     #[test]
+    #[cfg(windows)]
     fn sapi_renders_wav() {
         let path =
             std::env::temp_dir().join(format!("deckterm-voice-test-{}.wav", std::process::id()));
