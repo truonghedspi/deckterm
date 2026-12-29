@@ -18,6 +18,7 @@ use crate::ai::{self, ChatMessage};
 use crate::app::{SessionKind, SessionMsg, SessionSpec};
 use crate::attention::{self, AttentionDetector, AttentionKind, AttentionSignal, AttentionSource};
 use crate::aws_sso;
+use crate::computer_use;
 use crate::config::{self, Config, Profile, UiState, Workspace};
 use crate::ec2;
 use crate::history::{self, CommandHistory, LineTracker};
@@ -1938,6 +1939,40 @@ impl PaneGeom {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ComputerUseCaptureFrame {
+    pane: PaneGeom,
+    pixels_per_point: f32,
+    scroll: usize,
+    output_version: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ComputerUseCapture {
+    width: u32,
+    height: u32,
+    rows: u16,
+    cols: u16,
+    scroll: usize,
+    output_version: u64,
+}
+
+struct PendingComputerUseCapture {
+    session_id: usize,
+    token: String,
+    reply: std::sync::mpsc::Sender<Result<computer_use::Response, String>>,
+    started_at: Instant,
+    frame: Option<ComputerUseCaptureFrame>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GuiMouseCapture {
+    session: usize,
+    button: crossterm::event::MouseButton,
+    mode: vt100::MouseProtocolMode,
+    last_cell: CellPoint,
+}
+
 /// Forward wheel input when the remote program requested SGR mouse reporting;
 /// otherwise scroll the local terminal history.
 fn handle_mouse_wheel(session: &mut GuiSession, wheel: f32, cell: CellPoint) {
@@ -2063,8 +2098,17 @@ pub struct GuiApp {
     tmux_ui: TmuxUi,
     /// Terminal mouse text selection (drag to select, auto-copy on release).
     selection: Option<Selection>,
+    mouse_capture: Option<GuiMouseCapture>,
     /// Last drawn geometry per pane for hit testing text selection.
     pane_geoms: HashMap<usize, PaneGeom>,
+    /// Ephemeral computer-use grant state and local MCP bridge.
+    computer_use_broker: computer_use::Broker,
+    computer_use_rx: std::sync::mpsc::Receiver<computer_use::GuiRequest>,
+    computer_use_grants: computer_use::Grants,
+    computer_use_bridge: Option<computer_use::BridgeHandle>,
+    computer_use_captures: HashMap<usize, ComputerUseCapture>,
+    pending_computer_use_capture: Option<PendingComputerUseCapture>,
+    suppress_ai_dialog_for_capture_frame: bool,
     /// Keyboard shortcuts help overlay (F1).
     shortcuts_open: bool,
     /// Application settings (theme, font size, env, templates, AI, MCP).
@@ -2109,6 +2153,7 @@ impl GuiApp {
         ui_state: UiState,
     ) -> Self {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (computer_use_broker, computer_use_rx) = computer_use::channel();
         let log_path = config::state_path(&cfg_path, "log");
         let history_path = config::state_path(&cfg_path, "history.toml");
         let history = CommandHistory::load(&history_path);
@@ -2148,7 +2193,15 @@ impl GuiApp {
             collapsed_envs: HashSet::new(),
             tmux_ui: TmuxUi::new(),
             selection: None,
+            mouse_capture: None,
             pane_geoms: HashMap::new(),
+            computer_use_broker,
+            computer_use_rx,
+            computer_use_grants: computer_use::Grants::default(),
+            computer_use_bridge: None,
+            computer_use_captures: HashMap::new(),
+            pending_computer_use_capture: None,
+            suppress_ai_dialog_for_capture_frame: false,
             shortcuts_open: false,
             settings: stored.settings,
             updater: UpdaterUi::default(),
@@ -2870,6 +2923,7 @@ impl GuiApp {
     }
 
     fn close_session(&mut self, id: usize) {
+        self.revoke_computer_use(id);
         if let Some(idx) = self.session_pos(id) {
             let _ = self.sessions[idx].close_tx.send(());
         }
@@ -3389,6 +3443,7 @@ impl GuiApp {
         let mut needs_repaint = false;
         let mut errors: Vec<String> = Vec::new();
         let mut notices: Vec<AttentionNotice> = Vec::new();
+        let mut closed_sessions = Vec::new();
         let attention_enabled = self.settings.attention.enabled;
         let min_command_ms = self.settings.attention.min_command_ms;
         let drain_started = Instant::now();
@@ -3484,6 +3539,7 @@ impl GuiApp {
                 }
                 SessionMsg::Closed => {
                     s.closed = true;
+                    closed_sessions.push(id);
                     let sig = AttentionSignal {
                         kind: AttentionKind::Finished,
                         source: AttentionSource::Closed,
@@ -3501,6 +3557,9 @@ impl GuiApp {
                     needs_repaint = true;
                 }
             }
+        }
+        for id in closed_sessions {
+            self.revoke_computer_use(id);
         }
         for line in errors {
             self.log_error(&line);
@@ -3819,8 +3878,54 @@ impl GuiApp {
         selection_text(s.parser.screen(), sel.anchor, sel.head)
     }
 
-    /// Handle mouse drag selection in terminal panes: press anchors, drag
-    /// extends, release auto-copies the selected text to the clipboard.
+    /// Return the active SGR mouse mode for a terminal session.
+    fn sgr_mouse_mode(&self, session: usize) -> Option<vt100::MouseProtocolMode> {
+        let idx = self.session_pos(session)?;
+        let screen = self.sessions.get(idx)?.parser.screen();
+        let mode = screen.mouse_protocol_mode();
+        (mode != vt100::MouseProtocolMode::None
+            && screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr)
+            .then_some(mode)
+    }
+
+    fn send_sgr_mouse_event(
+        &self,
+        session: usize,
+        kind: crossterm::event::MouseEventKind,
+        cell: CellPoint,
+        modifiers: egui::Modifiers,
+    ) -> bool {
+        let Some(idx) = self.session_pos(session) else {
+            return false;
+        };
+        let terminal = &self.sessions[idx];
+        if self.sgr_mouse_mode(session).is_none() {
+            return false;
+        }
+        let mut key_modifiers = crossterm::event::KeyModifiers::NONE;
+        if modifiers.shift {
+            key_modifiers |= crossterm::event::KeyModifiers::SHIFT;
+        }
+        if modifiers.alt {
+            key_modifiers |= crossterm::event::KeyModifiers::ALT;
+        }
+        if modifiers.ctrl {
+            key_modifiers |= crossterm::event::KeyModifiers::CONTROL;
+        }
+        let event = crossterm::event::MouseEvent {
+            kind,
+            column: cell.col,
+            row: cell.row,
+            modifiers: key_modifiers,
+        };
+        let Some(bytes) = crate::key::encode_mouse_sgr(&event) else {
+            return false;
+        };
+        let _ = terminal.in_tx.send(bytes);
+        true
+    }
+
+    /// Forward SGR mouse events when enabled; otherwise preserve text selection.
     fn handle_terminal_mouse(&mut self, ctx: &egui::Context) {
         if self.editor.is_some()
             || self.confirm_delete.is_some()
@@ -3833,6 +3938,112 @@ impl GuiApp {
             || self.shortcuts_open
             || self.tools.any_dialog_open()
         {
+            return;
+        }
+        let pointer_events = ctx.input(|i| i.events.clone());
+        let pointer_modifiers = ctx.input(|i| i.modifiers);
+        let mut forwarded_mouse = false;
+        for event in pointer_events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => {
+                    let mouse_button = match button {
+                        egui::PointerButton::Primary => crossterm::event::MouseButton::Left,
+                        egui::PointerButton::Secondary => crossterm::event::MouseButton::Right,
+                        egui::PointerButton::Middle => crossterm::event::MouseButton::Middle,
+                        egui::PointerButton::Extra1 | egui::PointerButton::Extra2 => continue,
+                    };
+                    if pressed {
+                        let target = self
+                            .pane_geoms
+                            .iter()
+                            .find(|(_, geom)| geom.rect.contains(pos))
+                            .map(|(&id, geom)| (id, *geom));
+                        if let Some((session, geom)) = target {
+                            if let Some(mode) = self.sgr_mouse_mode(session) {
+                                let cell = geom.cell_at(pos);
+                                if self.send_sgr_mouse_event(
+                                    session,
+                                    crossterm::event::MouseEventKind::Down(mouse_button),
+                                    cell,
+                                    modifiers,
+                                ) {
+                                    self.mouse_capture = Some(GuiMouseCapture {
+                                        session,
+                                        button: mouse_button,
+                                        mode,
+                                        last_cell: cell,
+                                    });
+                                    forwarded_mouse = true;
+                                }
+                            }
+                        }
+                    } else if let Some(capture) =
+                        self.mouse_capture.filter(|c| c.button == mouse_button)
+                    {
+                        let cell = capture.last_cell;
+                        if capture.mode != vt100::MouseProtocolMode::Press {
+                            self.send_sgr_mouse_event(
+                                capture.session,
+                                crossterm::event::MouseEventKind::Up(mouse_button),
+                                cell,
+                                modifiers,
+                            );
+                        }
+                        self.mouse_capture = None;
+                        forwarded_mouse = true;
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if let Some(mut capture) = self.mouse_capture {
+                        let cell = self
+                            .pane_geoms
+                            .get(&capture.session)
+                            .map(|geom| geom.cell_at(pos))
+                            .unwrap_or(capture.last_cell);
+                        if cell != capture.last_cell
+                            && matches!(
+                                capture.mode,
+                                vt100::MouseProtocolMode::ButtonMotion
+                                    | vt100::MouseProtocolMode::AnyMotion
+                            )
+                            && self.send_sgr_mouse_event(
+                                capture.session,
+                                crossterm::event::MouseEventKind::Drag(capture.button),
+                                cell,
+                                pointer_modifiers,
+                            )
+                        {
+                            capture.last_cell = cell;
+                            self.mouse_capture = Some(capture);
+                        }
+                        forwarded_mouse = true;
+                    } else if let Some((session, geom)) = self
+                        .pane_geoms
+                        .iter()
+                        .find(|(_, geom)| geom.rect.contains(pos))
+                        .map(|(&id, geom)| (id, *geom))
+                        && self.sgr_mouse_mode(session) == Some(vt100::MouseProtocolMode::AnyMotion)
+                    {
+                        self.send_sgr_mouse_event(
+                            session,
+                            crossterm::event::MouseEventKind::Moved,
+                            geom.cell_at(pos),
+                            pointer_modifiers,
+                        );
+                        forwarded_mouse = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if forwarded_mouse {
+            self.selection = None;
+            ctx.request_repaint();
             return;
         }
         let (pos, down, pressed, released, double, triple) = ctx.input(|i| {
@@ -3951,7 +4162,7 @@ impl GuiApp {
         fallback.map(|cmd| cmd[typed.len()..].to_string())
     }
 
-    fn terminal_input_blocked(&self, ctx: &egui::Context) -> bool {
+    fn terminal_dialog_open(&self) -> bool {
         self.editor.is_some()
             || self.confirm_delete.is_some()
             || self.voice.confirm_send.is_some()
@@ -3962,10 +4173,84 @@ impl GuiApp {
             || self.tmux_ui.confirm_kill.is_some()
             || self.shortcuts_open
             || self.tools.any_dialog_open()
-            || ctx.memory(|m| m.focused().is_some())
+    }
+
+    fn terminal_input_blocked(&self, ctx: &egui::Context) -> bool {
+        self.terminal_dialog_open() || ctx.memory(|m| m.focused().is_some())
+    }
+
+    /// Paste dropped filesystem paths into the terminal under the pointer.
+    /// Never inserts an Enter key or reads the dropped file contents.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.clone());
+        if files.is_empty() {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let Some(session_id) = self
+            .pane_geoms
+            .iter()
+            .find(|(_, geom)| geom.rect.contains(pos))
+            .map(|(&id, _)| id)
+        else {
+            return;
+        };
+        let Some(idx) = self.session_pos(session_id) else {
+            return;
+        };
+        if self.sessions[idx].closed {
+            return;
+        }
+
+        let mut text = String::new();
+        for file in files {
+            let Some(path) = file.path else {
+                continue;
+            };
+            let path = path.to_string_lossy();
+            if path.chars().any(char::is_control) {
+                self.notice = Some((
+                    "Dropped file path contains control characters; not pasted.".into(),
+                    Instant::now(),
+                ));
+                return;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(&path);
+        }
+        if text.is_empty() {
+            return;
+        }
+
+        self.focus_session(session_id);
+        let Some(idx) = self.session_pos(session_id) else {
+            return;
+        };
+        let bracketed_paste = self.sessions[idx].parser.screen().bracketed_paste();
+        let mut bytes = Vec::with_capacity(text.len() + if bracketed_paste { 12 } else { 0 });
+        if bracketed_paste {
+            bytes.extend_from_slice(b"\x1b[200~");
+        }
+        bytes.extend_from_slice(text.as_bytes());
+        if bracketed_paste {
+            bytes.extend_from_slice(b"\x1b[201~");
+        }
+        self.selection = None;
+        self.typing.mark_dirty();
+        self.sessions[idx].scroll = 0;
+        self.sessions[idx].parser.screen_mut().set_scrollback(0);
+        let _ = self.sessions[idx].in_tx.send(bytes);
+        self.last_activity = Instant::now();
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
+        if !self.terminal_dialog_open() {
+            self.handle_dropped_files(ctx);
+        }
         if self.terminal_input_blocked(ctx) {
             return;
         }
@@ -4536,6 +4821,394 @@ impl GuiApp {
         }));
     }
 
+    fn authorize_computer_use(&self, token: &str) -> Result<usize, String> {
+        let session_id = self
+            .active
+            .ok_or_else(|| "No active terminal session.".to_string())?;
+        let session_key = session_id.to_string();
+        let live = self
+            .session_pos(session_id)
+            .and_then(|idx| self.sessions.get(idx))
+            .is_some_and(|session| !session.closed);
+        self.computer_use_grants
+            .authorize(token, &session_key, live)?;
+        Ok(session_id)
+    }
+
+    fn current_computer_use_grant(&self) -> Option<(usize, String)> {
+        let session_id = self.active?;
+        let token = self
+            .computer_use_grants
+            .token_for(&session_id.to_string())?;
+        self.authorize_computer_use(&token)
+            .ok()
+            .map(|_| (session_id, token))
+    }
+
+    fn grant_computer_use_to_active(&mut self) -> Result<(), String> {
+        let session_id = self
+            .active
+            .ok_or_else(|| "Open a terminal session before granting AI access.".to_string())?;
+        let live = self
+            .session_pos(session_id)
+            .and_then(|idx| self.sessions.get(idx))
+            .is_some_and(|session| !session.closed);
+        if !live {
+            return Err("The active terminal session is closed.".into());
+        }
+        let session_key = session_id.to_string();
+        self.computer_use_grants.grant(&session_key)?;
+        self.computer_use_captures.remove(&session_id);
+        if self.computer_use_bridge.is_none() {
+            match computer_use::start_bridge(&self.rt.handle(), self.computer_use_broker.clone()) {
+                Ok(bridge) => self.computer_use_bridge = Some(bridge),
+                Err(error) => {
+                    self.computer_use_grants.revoke(&session_key);
+                    return Err(format!("Starting local MCP bridge: {error}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn revoke_computer_use(&mut self, session_id: usize) {
+        self.computer_use_grants.revoke(&session_id.to_string());
+        self.computer_use_captures.remove(&session_id);
+        if self
+            .pending_computer_use_capture
+            .as_ref()
+            .is_some_and(|capture| capture.session_id == session_id)
+        {
+            if let Some(capture) = self.pending_computer_use_capture.take() {
+                let _ = capture
+                    .reply
+                    .send(Err("Computer-use grant revoked.".into()));
+            }
+        }
+        let any_grant = self.sessions.iter().any(|session| {
+            !session.closed && self.computer_use_grants.has(&session.id.to_string())
+        });
+        if !any_grant {
+            self.computer_use_bridge = None;
+        }
+    }
+
+    fn computer_use_mcp_config(&self, session_id: usize) -> Result<String, String> {
+        let session_key = session_id.to_string();
+        let token = self
+            .computer_use_grants
+            .token_for(&session_key)
+            .ok_or_else(|| "Grant AI access to the active session first.".to_string())?;
+        let live = self
+            .session_pos(session_id)
+            .and_then(|idx| self.sessions.get(idx))
+            .is_some_and(|session| !session.closed);
+        self.computer_use_grants
+            .authorize(&token, &session_key, live)?;
+        let address = self
+            .computer_use_bridge
+            .as_ref()
+            .map(computer_use::BridgeHandle::address)
+            .ok_or_else(|| "The local MCP bridge is not running.".to_string())?;
+        let command = std::env::current_exe()
+            .map_err(|error| format!("Finding Deckterm executable: {error}"))?;
+        let config = serde_json::json!({
+            "mcpServers": {
+                "deckterm-computer-use": {
+                    "command": command.to_string_lossy(),
+                    "args": ["--computer-use-mcp"],
+                    "env": {
+                        "DECKTERM_COMPUTER_USE_ADDR": address.to_string(),
+                        "DECKTERM_COMPUTER_USE_TOKEN": token
+                    }
+                }
+            }
+        });
+        serde_json::to_string_pretty(&config).map_err(|error| error.to_string())
+    }
+
+    fn process_computer_use_requests(&mut self, ctx: &egui::Context) {
+        const MAX_REQUESTS_PER_FRAME: usize = 16;
+        let mut processed = 0;
+        while processed < MAX_REQUESTS_PER_FRAME {
+            let request = match self.computer_use_rx.try_recv() {
+                Ok(request) => request,
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            };
+            processed += 1;
+            self.handle_computer_use_request(request);
+        }
+        if processed == MAX_REQUESTS_PER_FRAME {
+            ctx.request_repaint();
+        }
+    }
+
+    fn handle_computer_use_request(&mut self, request: computer_use::GuiRequest) {
+        let computer_use::GuiRequest {
+            token,
+            operation,
+            reply,
+        } = request;
+        let session_id = match self.authorize_computer_use(&token) {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        match operation {
+            computer_use::Operation::Screenshot => {
+                if self.pending_computer_use_capture.is_some() {
+                    let _ = reply.send(Err("A terminal screenshot is already in progress.".into()));
+                } else {
+                    self.pending_computer_use_capture = Some(PendingComputerUseCapture {
+                        session_id,
+                        token,
+                        reply,
+                        started_at: Instant::now(),
+                        frame: None,
+                    });
+                }
+            }
+            computer_use::Operation::Mouse(action) => {
+                let result = self
+                    .send_computer_use_mouse(session_id, &action)
+                    .map(|()| computer_use::Response::Mouse);
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn computer_use_screenshot_obscured(&self) -> bool {
+        self.editor.is_some()
+            || self.confirm_delete.is_some()
+            || self.voice.confirm_send.is_some()
+            || self.palette.is_some()
+            || self.history_ui.open
+            || self.workspace_editor.is_some()
+            || self.tmux_ui.open
+            || self.tmux_ui.confirm_kill.is_some()
+            || self.shortcuts_open
+            || self.tools.settings_open
+            || self.tools.search_open
+            || self.tools.files_open
+            || self.tools.tunnels_open
+            || self.tools.monitor_open
+            || self.tools.ec2_open
+            || self.tools.sso_open
+            || self.tools.agents_open
+            || self.tools.approvals_open
+            || self.tools.known_hosts_open
+            || self.tools.mcp_open
+    }
+
+    fn begin_computer_use_capture(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_computer_use_capture.as_ref() else {
+            return;
+        };
+        if pending.frame.is_some() {
+            return;
+        }
+        let session_id = pending.session_id;
+        let token = pending.token.clone();
+        if self.computer_use_screenshot_obscured() {
+            if let Some(pending) = self.pending_computer_use_capture.take() {
+                let _ = pending.reply.send(Err(
+                    "Close other Deckterm dialogs before capturing the terminal pane.".into(),
+                ));
+            }
+            return;
+        }
+        if let Err(error) = self.authorize_computer_use(&token) {
+            if let Some(pending) = self.pending_computer_use_capture.take() {
+                let _ = pending.reply.send(Err(error));
+            }
+            return;
+        }
+        let Some(pane) = self.pane_geoms.get(&session_id).copied() else {
+            if let Some(pending) = self.pending_computer_use_capture.take() {
+                let _ = pending
+                    .reply
+                    .send(Err("The granted terminal pane is not visible.".into()));
+            }
+            return;
+        };
+        let Some(session) = self
+            .session_pos(session_id)
+            .and_then(|idx| self.sessions.get(idx))
+        else {
+            if let Some(pending) = self.pending_computer_use_capture.take() {
+                let _ = pending
+                    .reply
+                    .send(Err("Terminal session no longer exists.".into()));
+            }
+            return;
+        };
+        let frame = ComputerUseCaptureFrame {
+            pane,
+            pixels_per_point: ctx.pixels_per_point(),
+            scroll: session.scroll,
+            output_version: session.output_version,
+        };
+        if let Some(pending) = self.pending_computer_use_capture.as_mut() {
+            pending.frame = Some(frame);
+        }
+        self.suppress_ai_dialog_for_capture_frame = self.tools.ai_open;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        ctx.request_repaint();
+    }
+
+    fn handle_computer_use_screenshot(&mut self, ctx: &egui::Context) {
+        let screenshot = ctx.input(|input| {
+            input.raw.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = screenshot {
+            if let Some(pending) = self.pending_computer_use_capture.take() {
+                let result = (|| {
+                    let active = self.authorize_computer_use(&pending.token)?;
+                    if active != pending.session_id {
+                        return Err("The granted terminal is no longer active.".into());
+                    }
+                    let frame = pending
+                        .frame
+                        .ok_or_else(|| "Screenshot frame was not prepared.".to_string())?;
+                    let (png, width, height) =
+                        crop_pane_png(&image, frame.pane.rect, frame.pixels_per_point)?;
+                    self.computer_use_captures.insert(
+                        pending.session_id,
+                        ComputerUseCapture {
+                            width,
+                            height,
+                            rows: frame.pane.rows,
+                            cols: frame.pane.cols,
+                            scroll: frame.scroll,
+                            output_version: frame.output_version,
+                        },
+                    );
+                    Ok(computer_use::Response::Screenshot(
+                        computer_use::Screenshot { png, width, height },
+                    ))
+                })();
+                let _ = pending.reply.send(result);
+            }
+        }
+        if self
+            .pending_computer_use_capture
+            .as_ref()
+            .is_some_and(|pending| pending.started_at.elapsed() > Duration::from_secs(8))
+        {
+            if let Some(pending) = self.pending_computer_use_capture.take() {
+                let _ = pending
+                    .reply
+                    .send(Err("Terminal screenshot timed out.".into()));
+            }
+        }
+        if self.pending_computer_use_capture.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
+    fn send_computer_use_mouse(
+        &self,
+        session_id: usize,
+        action: &computer_use::MouseAction,
+    ) -> Result<(), String> {
+        let capture = self.computer_use_captures.get(&session_id).ok_or_else(|| {
+            "Capture the terminal pane before sending a mouse action.".to_string()
+        })?;
+        let session = self
+            .session_pos(session_id)
+            .and_then(|idx| self.sessions.get(idx))
+            .filter(|session| !session.closed)
+            .ok_or_else(|| "Terminal session is closed.".to_string())?;
+        let (rows, cols) = session.parser.screen().size();
+        if rows.get() != capture.rows || cols.get() != capture.cols {
+            return Err("Terminal size changed since the screenshot; capture it again.".into());
+        }
+        if session.scroll != capture.scroll || session.output_version != capture.output_version {
+            return Err("Terminal changed since the screenshot; capture it again.".into());
+        }
+        if capture.scroll != 0 {
+            return Err("Return to the live terminal view before sending a mouse action.".into());
+        }
+        let mode = self
+            .sgr_mouse_mode(session_id)
+            .ok_or_else(|| "Terminal app has not enabled SGR mouse mode.".to_string())?;
+        let cell_at = |x: u32, y: u32| -> Result<CellPoint, String> {
+            if x >= capture.width
+                || y >= capture.height
+                || capture.width == 0
+                || capture.height == 0
+            {
+                return Err("Mouse coordinates must be inside the last screenshot.".into());
+            }
+            let col = ((u64::from(x) * u64::from(capture.cols)) / u64::from(capture.width))
+                .min(u64::from(capture.cols.saturating_sub(1))) as u16;
+            let row = ((u64::from(y) * u64::from(capture.rows)) / u64::from(capture.height))
+                .min(u64::from(capture.rows.saturating_sub(1))) as u16;
+            Ok(CellPoint { row, col })
+        };
+        let send = |kind, point| {
+            self.send_sgr_mouse_event(session_id, kind, point, egui::Modifiers::default())
+                .then_some(())
+                .ok_or_else(|| "Terminal no longer accepts SGR mouse events.".to_string())
+        };
+        use crossterm::event::{MouseButton, MouseEventKind};
+        match action {
+            computer_use::MouseAction::Click { button, x, y } => {
+                let button = match button.as_str() {
+                    "left" => MouseButton::Left,
+                    "right" => MouseButton::Right,
+                    "middle" => MouseButton::Middle,
+                    _ => return Err("Unsupported mouse button.".into()),
+                };
+                let cell = cell_at(*x, *y)?;
+                send(MouseEventKind::Down(button), cell)?;
+                if mode == vt100::MouseProtocolMode::Press {
+                    Ok(())
+                } else {
+                    send(MouseEventKind::Up(button), cell)
+                }
+            }
+            computer_use::MouseAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => {
+                if mode != vt100::MouseProtocolMode::ButtonMotion
+                    && mode != vt100::MouseProtocolMode::AnyMotion
+                {
+                    return Err("Terminal app has not enabled button-motion reporting.".into());
+                }
+                let from = cell_at(*from_x, *from_y)?;
+                let to = cell_at(*to_x, *to_y)?;
+                send(MouseEventKind::Down(MouseButton::Left), from)?;
+                let drag = send(MouseEventKind::Drag(MouseButton::Left), to);
+                let release = send(MouseEventKind::Up(MouseButton::Left), to);
+                drag.and(release)
+            }
+            computer_use::MouseAction::Move { x, y } => {
+                if mode != vt100::MouseProtocolMode::AnyMotion {
+                    return Err("Terminal app has not enabled any-motion reporting.".into());
+                }
+                send(MouseEventKind::Moved, cell_at(*x, *y)?)
+            }
+            computer_use::MouseAction::Scroll { direction, x, y } => {
+                let kind = match direction.as_str() {
+                    "up" => MouseEventKind::ScrollUp,
+                    "down" => MouseEventKind::ScrollDown,
+                    _ => return Err("Unsupported scroll direction.".into()),
+                };
+                send(kind, cell_at(*x, *y)?)
+            }
+        }
+    }
+
     fn ask_ai(&mut self, prompt_override: Option<&str>) {
         let prompt = prompt_override
             .map(str::to_string)
@@ -4543,25 +5216,31 @@ impl GuiApp {
         if prompt.is_empty() {
             return;
         }
+        let current_grant = self.current_computer_use_grant();
+        let computer_use_token = current_grant.as_ref().map(|(_, token)| token.clone());
+        let terminal_context_omitted =
+            self.tools.ai_include_context && self.active.is_some() && current_grant.is_none();
         let mut user = prompt.clone();
         if self.tools.ai_include_context {
-            if let Some(s) = self
-                .active
-                .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            {
-                let context = &s.output_text;
-                let tail: String = context
-                    .chars()
-                    .rev()
-                    .take(8000)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                if !tail.trim().is_empty() {
-                    user.push_str("\n\nTerminal output:\n```\n");
-                    user.push_str(&tail);
-                    user.push_str("\n```");
+            if let Some((session_id, _)) = &current_grant {
+                if let Some(session) = self
+                    .session_pos(*session_id)
+                    .and_then(|idx| self.sessions.get(idx))
+                {
+                    let context = &session.output_text;
+                    let tail: String = context
+                        .chars()
+                        .rev()
+                        .take(8000)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if !tail.trim().is_empty() {
+                        user.push_str("\n\nTerminal output:\n```\n");
+                        user.push_str(&tail);
+                        user.push_str("\n```");
+                    }
                 }
             }
         }
@@ -4577,7 +5256,7 @@ impl GuiApp {
         }
         let user_msg = ChatMessage::user(user);
         let system = ChatMessage::system(
-            "You are a concise terminal assistant inside deckterm. Explain errors, suggest fixes, and give copy-pasteable commands. Use MCP tools when they help answer the question.",
+            "You are a concise terminal assistant inside deckterm. For Deckterm computer-use tools, inspect only the granted active terminal and send only mouse actions the user requests. Do not type, execute commands, access files, or control the desktop with computer-use. Other configured MCP tools retain their separate permissions.",
         );
         let mut messages = vec![system];
         for m in self
@@ -4599,6 +5278,7 @@ impl GuiApp {
         let _ = ai::save_history(&history_path, &self.tools.ai_history);
         let ai_cfg = self.settings.ai.clone();
         let mcp_servers = self.settings.mcp_servers.clone();
+        let computer_use_broker = self.computer_use_broker.clone();
         let (delta_tx, delta_rx) = std::sync::mpsc::channel::<String>();
         let (approval_tx, approval_rx) =
             std::sync::mpsc::channel::<(String, String, std::sync::mpsc::Sender<bool>)>();
@@ -4608,6 +5288,31 @@ impl GuiApp {
             let mut clients: Vec<(String, mcp::McpClient)> = Vec::new();
             let mut defs: Vec<serde_json::Value> = Vec::new();
             let mut mapping: Vec<(String, usize, String)> = Vec::new();
+            if computer_use_token.is_some() {
+                defs.push(ai::function_tool(
+                    "deckterm_computer_use_screenshot",
+                    "Capture the active terminal pane as a transient PNG image. Requires the active-session grant; no screenshot is saved.",
+                    serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+                ));
+                defs.push(ai::function_tool(
+                    "deckterm_computer_use_mouse",
+                    "Send one SGR mouse action inside the active terminal, using pixel coordinates from the latest screenshot. This never types text.",
+                    serde_json::json!({
+                        "type":"object",
+                        "properties":{
+                            "action":{"type":"string","enum":["click","drag","move","scroll"]},
+                            "button":{"type":"string","enum":["left","right","middle"]},
+                            "direction":{"type":"string","enum":["up","down"]},
+                            "x":{"type":"integer","minimum":0},
+                            "y":{"type":"integer","minimum":0},
+                            "to_x":{"type":"integer","minimum":0},
+                            "to_y":{"type":"integer","minimum":0}
+                        },
+                        "required":["action","x","y"],
+                        "additionalProperties":false
+                    }),
+                ));
+            }
             for server in &mcp_servers {
                 let label = if server.name.trim().is_empty() {
                     "mcp".to_string()
@@ -4646,7 +5351,44 @@ impl GuiApp {
             }
             let mut execute = |name: &str,
                                args: serde_json::Value|
-             -> Result<serde_json::Value, String> {
+             -> Result<ai::ToolResult, String> {
+                if name == "deckterm_computer_use_screenshot" {
+                    let token = computer_use_token
+                        .as_deref()
+                        .ok_or_else(|| "Computer-use grant is no longer active.".to_string())?;
+                    return match computer_use_broker
+                        .perform(token, computer_use::Operation::Screenshot)?
+                    {
+                        computer_use::Response::Screenshot(screenshot) => {
+                            Ok(ai::ToolResult::PngImage {
+                                description: format!(
+                                    "Screenshot of the active terminal pane ({}×{} pixels).",
+                                    screenshot.width, screenshot.height
+                                ),
+                                png: screenshot.png,
+                            })
+                        }
+                        computer_use::Response::Mouse => {
+                            Err("Screenshot request returned a mouse result.".into())
+                        }
+                    };
+                }
+                if name == "deckterm_computer_use_mouse" {
+                    let token = computer_use_token
+                        .as_deref()
+                        .ok_or_else(|| "Computer-use grant is no longer active.".to_string())?;
+                    let action = computer_use::parse_mouse_action(&args)?;
+                    return match computer_use_broker
+                        .perform(token, computer_use::Operation::Mouse(action))?
+                    {
+                        computer_use::Response::Mouse => Ok(ai::ToolResult::Text(
+                            serde_json::json!({"ok":true,"message":"Mouse action sent."}),
+                        )),
+                        computer_use::Response::Screenshot(_) => {
+                            Err("Mouse request returned a screenshot result.".into())
+                        }
+                    };
+                }
                 let Some((_, client_idx, orig)) = mapping.iter().find(|(api, _, _)| api == name)
                 else {
                     return Err(format!("unknown tool {name}"));
@@ -4675,7 +5417,9 @@ impl GuiApp {
                     }
                 }
                 let result = clients[*client_idx].1.call_tool(orig, args)?;
-                Ok(serde_json::Value::String(mcp::render_tool_result(&result)))
+                Ok(ai::ToolResult::Text(serde_json::Value::String(
+                    mcp::render_tool_result(&result),
+                )))
             };
             let mut on_delta = |d: &str| {
                 let _ = delta_tx.send(d.to_string());
@@ -4685,7 +5429,10 @@ impl GuiApp {
             let _ = tx.send(result);
         });
         self.tools.ai_loading = true;
-        self.tools.ai_error = None;
+        self.tools.ai_error = terminal_context_omitted.then(|| {
+            "Active terminal context was not attached: grant AI access to this session first."
+                .into()
+        });
         self.tools.ai_usage = None;
         self.tools.ai_answer = Some(String::new());
         self.tools.ai_delta_rx = Some(delta_rx);
@@ -11140,9 +11887,18 @@ impl GuiApp {
     }
 
     fn show_ai_dialog(&mut self, ctx: &egui::Context) {
-        if !self.tools.ai_open {
+        if !self.tools.ai_open || self.suppress_ai_dialog_for_capture_frame {
             return;
         }
+        let active_id = self.active;
+        let active_name = active_id.and_then(|id| {
+            self.session_pos(id)
+                .and_then(|idx| self.sessions.get(idx))
+                .map(|session| session.name.clone())
+        });
+        let has_computer_use_grant = self.current_computer_use_grant().is_some();
+        let mut grant_computer_use: Option<bool> = None;
+        let mut copy_mcp_config = false;
         let mut open = true;
         let mut ask: Option<Option<String>> = None;
         let mut copy: Option<String> = None;
@@ -11163,6 +11919,37 @@ impl GuiApp {
                         ))
                         .size(10.5)
                         .color(text_dim()),
+                    );
+                    ui.horizontal(|ui| {
+                        if has_computer_use_grant {
+                            ui.label(
+                                RichText::new(format!(
+                                    "AI access granted · {}",
+                                    active_name.as_deref().unwrap_or("active session")
+                                ))
+                                .size(10.5)
+                                .color(text_dim()),
+                            );
+                            if ui.button("Revoke access").clicked() {
+                                grant_computer_use = Some(false);
+                            }
+                            if ui.button("Copy MCP config").clicked() {
+                                copy_mcp_config = true;
+                            }
+                        } else if let Some(name) = active_name.as_deref() {
+                            if ui.button(format!("Grant AI access · {name}")).clicked() {
+                                grant_computer_use = Some(true);
+                            }
+                        } else {
+                            ui.add_enabled(false, egui::Button::new("Grant AI access"));
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Grant covers Deckterm terminal text, pane screenshots, and SGR mouse actions; it expires on revoke or session close. Other MCP servers keep their existing permissions. Sent data cannot be recalled. No typing or desktop control.",
+                        )
+                        .size(10.0)
+                        .color(text_faint()),
                     );
                     ui.horizontal(|ui| {
                         ui.checkbox(
@@ -11235,6 +12022,31 @@ impl GuiApp {
                         });
                     }
                 });
+        }
+        if let Some(grant) = grant_computer_use {
+            if grant {
+                match self.grant_computer_use_to_active() {
+                    Ok(()) => self.tools.ai_error = None,
+                    Err(error) => self.tools.ai_error = Some(error),
+                }
+            } else if let Some(session_id) = active_id {
+                self.revoke_computer_use(session_id);
+                self.tools.ai_error = None;
+            }
+        }
+        if copy_mcp_config {
+            match active_id.map(|id| self.computer_use_mcp_config(id)) {
+                Some(Ok(config)) => {
+                    ctx.copy_text(config);
+                    self.notice = Some((
+                        "MCP config copied; its token expires when this grant or session ends"
+                            .into(),
+                        Instant::now(),
+                    ));
+                }
+                Some(Err(error)) => self.tools.ai_error = Some(error),
+                None => self.tools.ai_error = Some("No active session.".into()),
+            }
         }
         if let Some(p) = ask {
             match p {
@@ -11554,6 +12366,7 @@ impl eframe::App for GuiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.suppress_ai_dialog_for_capture_frame = false;
         let theme = effective_ui_theme(
             self.settings.theme,
             self.tools.settings_open,
@@ -11565,6 +12378,7 @@ impl eframe::App for GuiApp {
         }
         let had_messages = self.drain_messages();
         self.poll_tools();
+        self.handle_computer_use_screenshot(ctx);
         self.poll_update(ctx);
         // Keep timers (push-to-talk release, dictation, speech) responsive even
         // when no session is live.
@@ -11602,6 +12416,8 @@ impl eframe::App for GuiApp {
         self.pane_geoms.clear();
         self.show_terminal(ctx, &mut central_actions);
         self.apply_actions(central_actions);
+        self.process_computer_use_requests(ctx);
+        self.begin_computer_use_capture(ctx);
         self.show_editor(ctx);
         self.show_confirm_delete(ctx);
         self.show_confirm_send(ctx);
@@ -11638,6 +12454,60 @@ impl eframe::App for GuiApp {
         self.persist_quiet();
         self.install_staged_update();
     }
+}
+
+fn crop_pane_png(
+    image: &egui::ColorImage,
+    rect: Rect,
+    pixels_per_point: f32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let [image_width, image_height] = image.size;
+    if image_width == 0 || image_height == 0 {
+        return Err("The GUI returned an empty screenshot.".into());
+    }
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return Err("Invalid screenshot pixel scale.".into());
+    }
+    let x0 = (rect.left() * pixels_per_point)
+        .floor()
+        .clamp(0.0, image_width as f32) as usize;
+    let y0 = (rect.top() * pixels_per_point)
+        .floor()
+        .clamp(0.0, image_height as f32) as usize;
+    let x1 = (rect.right() * pixels_per_point)
+        .ceil()
+        .clamp(x0 as f32, image_width as f32) as usize;
+    let y1 = (rect.bottom() * pixels_per_point)
+        .ceil()
+        .clamp(y0 as f32, image_height as f32) as usize;
+    let width = x1.saturating_sub(x0);
+    let height = y1.saturating_sub(y0);
+    let pixel_count = (width as u64)
+        .checked_mul(height as u64)
+        .filter(|count| *count > 0 && *count <= 16_777_216)
+        .ok_or_else(|| "Terminal pane screenshot size is invalid or too large.".to_string())?;
+    let mut rgba = Vec::with_capacity(pixel_count as usize * 4);
+    for y in y0..y1 {
+        for pixel in &image.pixels[y * image_width + x0..y * image_width + x1] {
+            rgba.extend_from_slice(&pixel.to_srgba_unmultiplied());
+        }
+    }
+    let width = u32::try_from(width).map_err(|error| error.to_string())?;
+    let height = u32::try_from(height).map_err(|error| error.to_string())?;
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| format!("encoding terminal screenshot: {error}"))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|error| format!("encoding terminal screenshot: {error}"))?;
+    }
+    Ok((png, width, height))
 }
 
 /// Order two selection corners top-left first.
@@ -13500,6 +14370,408 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_crop_encodes_only_the_terminal_pane() {
+        let image = egui::ColorImage::new([4, 4], Color32::from_rgb(12, 34, 56));
+        let rect = Rect::from_min_max(Pos2::new(1.0, 1.0), Pos2::new(3.0, 3.0));
+        let (png, width, height) = crop_pane_png(&image, rect, 1.0).unwrap();
+        assert_eq!((width, height), (2, 2));
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(&pixels[..4], &[12, 34, 56, 255]);
+    }
+
+    #[test]
+    fn screenshot_event_returns_the_granted_active_pane_image() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-computer-use-screenshot-{}.toml",
+            std::process::id()
+        ));
+        for extension in ["toml", "ai.json", "approvals.json", "history.toml"] {
+            let _ = std::fs::remove_file(cfg.with_extension(extension));
+        }
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.sessions.push(fake_session(1, "screenshot"));
+        app.rebuild_session_index();
+        app.active = Some(1);
+        app.layout = Some(PaneLayout::leaf(1));
+        let token = app.computer_use_grants.grant("1").unwrap();
+        let (reply, result) = std::sync::mpsc::channel();
+        let pane = PaneGeom {
+            rect: Rect::from_min_max(Pos2::new(1.0, 1.0), Pos2::new(3.0, 3.0)),
+            cell_w: 1.0,
+            cell_h: 1.0,
+            cols: 80,
+            rows: 24,
+        };
+        app.pending_computer_use_capture = Some(PendingComputerUseCapture {
+            session_id: 1,
+            token,
+            reply,
+            started_at: Instant::now(),
+            frame: Some(ComputerUseCaptureFrame {
+                pane,
+                pixels_per_point: 1.0,
+                scroll: 0,
+                output_version: 0,
+            }),
+        });
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Screenshot {
+            viewport_id: egui::ViewportId::ROOT,
+            image: std::sync::Arc::new(egui::ColorImage::new(
+                [4, 4],
+                Color32::from_rgb(12, 34, 56),
+            )),
+        });
+        let ctx = egui::Context::default();
+        let _ = ctx.run(input, |ctx| app.handle_computer_use_screenshot(ctx));
+        match result
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap()
+        {
+            computer_use::Response::Screenshot(image) => {
+                assert_eq!((image.width, image.height), (2, 2));
+                assert!(image.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            computer_use::Response::Mouse => panic!("expected screenshot response"),
+        }
+        assert!(app.computer_use_captures.contains_key(&1));
+        assert!(app.pending_computer_use_capture.is_none());
+
+        for extension in ["toml", "ai.json", "approvals.json", "history.toml"] {
+            let _ = std::fs::remove_file(cfg.with_extension(extension));
+        }
+    }
+
+    #[test]
+    fn computer_use_broker_requires_grant_fresh_capture_and_sgr_mode() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-computer-use-gui-{}.toml",
+            std::process::id()
+        ));
+        for extension in ["toml", "ai.json", "approvals.json", "history.toml"] {
+            let _ = std::fs::remove_file(cfg.with_extension(extension));
+        }
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let mut session = fake_session(1, "computer-use");
+        session.parser.process(b"\x1b[?1002h\x1b[?1006h");
+        let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        session.in_tx = input_tx;
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.active = Some(1);
+        app.layout = Some(PaneLayout::leaf(1));
+
+        fn perform(
+            app: &mut GuiApp,
+            token: &str,
+            operation: computer_use::Operation,
+        ) -> Result<computer_use::Response, String> {
+            let broker = app.computer_use_broker.clone();
+            let token = token.to_string();
+            let worker = std::thread::spawn(move || broker.perform(&token, operation));
+            let request = app
+                .computer_use_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            app.handle_computer_use_request(request);
+            worker.join().unwrap()
+        }
+
+        let mouse = computer_use::Operation::Mouse(computer_use::MouseAction::Click {
+            button: "left".into(),
+            x: 20,
+            y: 10,
+        });
+        assert!(perform(&mut app, "not-a-grant", mouse.clone()).is_err());
+        assert!(input_rx.try_recv().is_err());
+
+        let token = app.computer_use_grants.grant("1").unwrap();
+        assert!(perform(&mut app, &token, mouse.clone()).is_err());
+        assert!(input_rx.try_recv().is_err());
+
+        app.computer_use_captures.insert(
+            1,
+            ComputerUseCapture {
+                width: 800,
+                height: 480,
+                rows: 24,
+                cols: 80,
+                scroll: 0,
+                output_version: 0,
+            },
+        );
+        assert!(matches!(
+            perform(&mut app, &token, mouse.clone()).unwrap(),
+            computer_use::Response::Mouse
+        ));
+        let mut sent = Vec::new();
+        while let Ok(bytes) = input_rx.try_recv() {
+            sent.extend(bytes);
+        }
+        assert_eq!(sent, b"\x1b[<0;3;1M\x1b[<3;3;1m");
+
+        app.sessions[0].scroll = 1;
+        app.computer_use_captures.get_mut(&1).unwrap().scroll = 1;
+        assert!(perform(&mut app, &token, mouse.clone()).is_err());
+        assert!(input_rx.try_recv().is_err());
+        app.sessions[0].scroll = 0;
+        app.computer_use_captures.get_mut(&1).unwrap().scroll = 0;
+
+        app.sessions[0].output_version += 1;
+        assert!(perform(&mut app, &token, mouse).is_err());
+        assert!(input_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(cfg.with_extension("ai.json"));
+        let _ = std::fs::remove_file(cfg.with_extension("history.toml"));
+    }
+
+    #[test]
+    fn built_in_ai_uses_the_granted_broker_and_never_leaks_ungranted_context() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        fn request_body(stream: &mut TcpStream) -> serde_json::Value {
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut body_start = None;
+            let mut body_len = 0usize;
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0, "provider closed before sending the full request");
+                data.extend_from_slice(&chunk[..read]);
+                if body_start.is_none() {
+                    if let Some(header_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&data[..header_end]);
+                        body_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        body_start = Some(header_end + 4);
+                    }
+                }
+                if body_start.is_some_and(|start| data.len() >= start + body_len) {
+                    break;
+                }
+            }
+            let start = body_start.unwrap();
+            serde_json::from_slice(&data[start..start + body_len]).unwrap()
+        }
+
+        fn send_sse(stream: &mut TcpStream, body: &str) {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let secret = "unique-secret-terminal-output";
+        let server_secret = secret.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let first_body = request_body(&mut first);
+            assert!(!first_body.to_string().contains(&server_secret));
+            assert!(first_body.get("tools").is_none());
+            send_sse(
+                &mut first,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"No terminal data\"}}]}\n\ndata: [DONE]\n\n",
+            );
+
+            let (mut second, _) = listener.accept().unwrap();
+            let second_body = request_body(&mut second);
+            assert!(second_body.to_string().contains(&server_secret));
+            let tools = second_body["tools"].as_array().unwrap();
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| { tool["function"]["name"] == "deckterm_computer_use_screenshot" })
+            );
+            assert!(
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "deckterm_computer_use_mouse")
+            );
+            send_sse(
+                &mut second,
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"capture_1\",\"function\":{\"name\":\"deckterm_computer_use_screenshot\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n",
+            );
+
+            let (mut third, _) = listener.accept().unwrap();
+            let third_body = request_body(&mut third);
+            let image_attached = third_body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part["type"] == "image_url"
+                                    && part["image_url"]["url"].as_str().is_some_and(|url| {
+                                        url.starts_with("data:image/png;base64,")
+                                    })
+                            })
+                        })
+                });
+            assert!(
+                image_attached,
+                "screenshot image missing from provider request"
+            );
+            send_sse(
+                &mut third,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Inspected the terminal\"}}]}\n\ndata: [DONE]\n\n",
+            );
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-computer-use-ai-{}.toml",
+            std::process::id()
+        ));
+        for extension in [
+            "toml",
+            "ai.json",
+            "approvals.json",
+            "history.toml",
+            "monitor.json",
+        ] {
+            let _ = std::fs::remove_file(cfg.with_extension(extension));
+        }
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.settings.ai.endpoint = format!("http://{address}/v1/chat/completions");
+        app.settings.ai.model = "local-test-model".into();
+        app.tools.ai_include_context = true;
+        app.tools.ai_include_project = false;
+        let mut session = fake_session(1, "ai-test");
+        session.output_text = secret.into();
+        session.output_version = 1;
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.active = Some(1);
+        app.layout = Some(PaneLayout::leaf(1));
+
+        app.ask_ai(Some("Ask without a terminal grant"));
+        let first = app.tools.ai_rx.take().unwrap();
+        first.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(
+            app.tools
+                .ai_error
+                .as_deref()
+                .is_some_and(|error| error.contains("grant"))
+        );
+
+        let token = app.computer_use_grants.grant("1").unwrap();
+        app.ask_ai(Some("Inspect the terminal"));
+        let request = app
+            .computer_use_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(request.token, token);
+        assert!(matches!(
+            request.operation,
+            computer_use::Operation::Screenshot
+        ));
+        assert_eq!(app.authorize_computer_use(&request.token).unwrap(), 1);
+        request
+            .reply
+            .send(Ok(computer_use::Response::Screenshot(
+                computer_use::Screenshot {
+                    png: vec![137, 80, 78, 71],
+                    width: 2,
+                    height: 2,
+                },
+            )))
+            .unwrap();
+        let second = app.tools.ai_rx.take().unwrap();
+        assert_eq!(
+            second
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .content,
+            "Inspected the terminal"
+        );
+        server.join().unwrap();
+        assert!(
+            app.tools
+                .ai_history
+                .iter()
+                .all(|message| !message.content.contains(secret))
+        );
+        let saved_history = std::fs::read_to_string(cfg.with_extension("ai.json")).unwrap();
+        assert!(!saved_history.contains(secret));
+        assert!(!saved_history.contains("iVBORw"));
+
+        for extension in [
+            "toml",
+            "ai.json",
+            "approvals.json",
+            "history.toml",
+            "monitor.json",
+        ] {
+            let _ = std::fs::remove_file(cfg.with_extension(extension));
+        }
+    }
+
+    #[test]
     fn session_index_and_background_output_repaint_policy() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -15175,6 +16447,219 @@ mod tests {
             attention_recheck_at: None,
         };
         (session, in_rx)
+    }
+
+    #[test]
+    fn gui_forwards_mouse_click_and_drag_to_sgr_session() {
+        fn frame(app: &mut GuiApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let _ = ctx.run(input, |ctx| {
+                app.handle_shortcuts(ctx);
+                app.handle_terminal_mouse(ctx);
+                app.handle_input(ctx);
+                app.show_tabs(ctx, &mut actions);
+                app.show_status(ctx);
+                app.show_sidebar(ctx, &mut actions);
+                app.show_voice_panel(ctx, &mut actions);
+                app.apply_actions(std::mem::take(&mut actions));
+                app.pane_geoms.clear();
+                let mut central_actions = Vec::new();
+                app.show_terminal(ctx, &mut central_actions);
+                app.apply_actions(central_actions);
+            });
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-mouse-forward.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (mut session, mut rx) = fake_session_with_input(7, "mouse-app");
+        session.parser.process(b"\x1b[?1002;1006h");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        let ctx = egui::Context::default();
+
+        frame(&mut app, &ctx, Vec::new());
+        let pane = app.pane_geoms[&7];
+        let down = Pos2::new(
+            pane.rect.left() + pane.cell_w * 2.5,
+            pane.rect.top() + pane.cell_h * 3.5,
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(down),
+                egui::Event::PointerButton {
+                    pos: down,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[<0;3;4M");
+        let drag_pane = app.pane_geoms[&7];
+        let drag = Pos2::new(
+            drag_pane.rect.left() + drag_pane.cell_w * 4.5,
+            drag_pane.rect.top() + drag_pane.cell_h * 4.5,
+        );
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drag)]);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[<32;5;5M");
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: drag,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[<3;5;5m");
+        assert!(app.selection.is_none());
+
+        let (mut local, mut local_rx) = fake_session_with_input(8, "plain-terminal");
+        local.parser.process(b"hello world\r\n");
+        app.sessions = vec![local];
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(8));
+        app.active = Some(8);
+        frame(&mut app, &ctx, Vec::new());
+        let plain_pane = app.pane_geoms[&8];
+        let plain_start = Pos2::new(
+            plain_pane.rect.left() + plain_pane.cell_w * 0.5,
+            plain_pane.rect.top() + plain_pane.cell_h * 0.5,
+        );
+        let plain_end = Pos2::new(
+            plain_pane.rect.left() + plain_pane.cell_w * 3.5,
+            plain_start.y,
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(plain_start),
+                egui::Event::PointerButton {
+                    pos: plain_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(plain_end)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: plain_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.selection_text().as_deref(), Some("hel"));
+        assert!(local_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
+    }
+
+    #[test]
+    fn dropped_file_pastes_path_without_enter() {
+        fn frame(app: &mut GuiApp, ctx: &egui::Context, mut input: egui::RawInput) {
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0)));
+            eframe::App::raw_input_hook(app, ctx, &mut input);
+            let mut actions = Vec::new();
+            let _ = ctx.run(input, |ctx| {
+                app.handle_shortcuts(ctx);
+                app.handle_terminal_mouse(ctx);
+                app.handle_input(ctx);
+                app.show_tabs(ctx, &mut actions);
+                app.show_status(ctx);
+                app.show_sidebar(ctx, &mut actions);
+                app.show_voice_panel(ctx, &mut actions);
+                app.apply_actions(std::mem::take(&mut actions));
+                app.pane_geoms.clear();
+                let mut central_actions = Vec::new();
+                app.show_terminal(ctx, &mut central_actions);
+                app.apply_actions(central_actions);
+            });
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-file-drop.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (mut session, mut rx) = fake_session_with_input(7, "agent");
+        session.parser.process(b"\x1b[?2004h");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, egui::RawInput::default());
+        let pos = app.pane_geoms[&7].rect.center();
+
+        frame(
+            &mut app,
+            &ctx,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pos)],
+                dropped_files: vec![egui::DroppedFile {
+                    path: Some(std::path::PathBuf::from("/tmp/agent input.txt")),
+                    name: "agent input.txt".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            b"\x1b[200~/tmp/agent input.txt\x1b[201~"
+        );
+        assert!(rx.try_recv().is_err(), "file drop must not submit Enter");
+        let _ = std::fs::remove_file(&cfg);
+        let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod app;
 pub mod attention;
 pub mod aws_sig;
 pub mod aws_sso;
+pub mod computer_use;
 pub mod config;
 pub mod ec2;
 pub mod fsutil;

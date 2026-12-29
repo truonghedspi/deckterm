@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
-use deckterm::{app, config, gui, mux};
+use deckterm::{app, computer_use, config, gui, mux};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -37,6 +37,10 @@ struct Cli {
     /// `powershell`, `wsl -d Ubuntu`, or a full path. Defaults to cmd.exe.
     #[arg(long, value_name = "SPEC")]
     shell: Option<String>,
+
+    /// Run as an MCP stdio server for explicitly granted terminal computer use.
+    #[arg(long)]
+    computer_use_mcp: bool,
 
     /// Run as a mux daemon: serve sessions over localhost so the UI can
     /// detach/reattach without losing them.
@@ -144,7 +148,15 @@ fn launched_for_console(args: &[String]) -> bool {
     args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--tui" | "--daemon" | "--attach" | "--list" | "--help" | "-h" | "--version" | "-V"
+            "--tui"
+                | "--daemon"
+                | "--attach"
+                | "--list"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+                | "--computer-use-mcp"
         )
     })
 }
@@ -154,6 +166,9 @@ async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     prepare_console(launched_for_console(&raw_args));
     let cli = Cli::parse();
+    if cli.computer_use_mcp {
+        return computer_use::run_stdio_from_env().map_err(anyhow::Error::msg);
+    }
     let cfg_path = cli.config.unwrap_or_else(config::Config::default_path);
     let config = config::Config::load(&cfg_path)?;
     let saved_profiles = config.profiles.clone();

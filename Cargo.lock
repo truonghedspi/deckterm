@@ -1555,6 +1555,7 @@ dependencies = [
  "flate2",
  "msedge-tts",
  "nnnoiseless",
+ "png",
  "portable-pty",
  "rand 0.10.5",
  "ratatui",

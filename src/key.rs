@@ -159,9 +159,15 @@ pub fn encode_mouse_sgr(ev: &MouseEvent) -> Option<Vec<u8>> {
         MouseEventKind::ScrollDown => 65,
         MouseEventKind::ScrollLeft => 66,
         MouseEventKind::ScrollRight => 67,
-        // Motion (drag/hover) only matters in motion-tracking modes; skip it
-        // to avoid sending events an app didn't request.
-        MouseEventKind::Drag(_) | MouseEventKind::Moved => return None,
+        MouseEventKind::Drag(btn) => {
+            let button = match btn {
+                MouseButton::Left => 0,
+                MouseButton::Middle => 1,
+                MouseButton::Right => 2,
+            };
+            button + 32
+        }
+        MouseEventKind::Moved => 35,
     };
     let b =
         b + if ev.modifiers.contains(KeyModifiers::SHIFT) {
@@ -229,8 +235,14 @@ mod tests {
             encode_mouse_sgr(&mouse(MouseEventKind::ScrollUp)).unwrap(),
             b"\x1b[<64;1;1M"
         );
-        // Pure motion is not forwarded (would need motion-tracking mode).
-        assert!(encode_mouse_sgr(&mouse(MouseEventKind::Moved)).is_none());
+        assert_eq!(
+            encode_mouse_sgr(&mouse(MouseEventKind::Drag(MouseButton::Left))).unwrap(),
+            b"\x1b[<32;1;1M"
+        );
+        assert_eq!(
+            encode_mouse_sgr(&mouse(MouseEventKind::Moved)).unwrap(),
+            b"\x1b[<35;1;1M"
+        );
     }
 
     #[test]
