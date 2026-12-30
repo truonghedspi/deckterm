@@ -781,54 +781,46 @@ mod tests {
         routes: HashMap<String, (String, Vec<u8>)>,
         requests: usize,
     ) -> std::thread::JoinHandle<()> {
-        listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            // Generous deadline: the Windows CI runner starves test threads
-            // when ~180 tests run in parallel. A short deadline (10s) expired
-            // before the client connected, dropping the listener mid-request
-            // and surfacing as WSAECONNABORTED (os error 10053) in the client.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let mut served = 0;
-            while served < requests && Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(10)))
-                            .unwrap();
-                        let mut buf = Vec::new();
-                        let mut tmp = [0u8; 1024];
-                        loop {
-                            match stream.read(&mut tmp) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    buf.extend_from_slice(&tmp[..n]);
-                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
+            // Blocking accept with no wall-clock deadline. Earlier versions
+            // polled a non-blocking listener under a 10s deadline: on Windows
+            // CI the deadline fired while a request was still in flight and
+            // dropping the listener surfaced as WSAECONNABORTED (10053) in the
+            // client. Accepted streams are forced back to blocking mode since
+            // Windows lets them inherit the listener's non-blocking flag.
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
                             }
                         }
-                        let text = String::from_utf8_lossy(&buf);
-                        let path = text.split_whitespace().nth(1).unwrap_or("/");
-                        let (status, content_type, body) = match routes.get(path) {
-                            Some((ct, body)) => ("200 OK", ct.as_str(), body.clone()),
-                            None => ("404 Not Found", "text/plain", b"not found".to_vec()),
-                        };
-                        let head = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(&body);
-                        let _ = stream.flush();
-                        served += 1;
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
                 }
+                let text = String::from_utf8_lossy(&buf);
+                let path = text.split_whitespace().nth(1).unwrap_or("/");
+                let (status, content_type, body) = match routes.get(path) {
+                    Some((ct, body)) => ("200 OK", ct.as_str(), body.clone()),
+                    None => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
             }
         })
     }
