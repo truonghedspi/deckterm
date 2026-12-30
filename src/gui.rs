@@ -20950,6 +20950,14 @@ mod tests {
             app2.explorer_root_for(&profiles[0]),
             "/home/truongnq3/workspace"
         );
+        // Persisting the restored state must not wipe the saved root.
+        app2.persist_quiet();
+        let saved = Config::load(&cfg).expect("config reload after restart");
+        assert_eq!(
+            saved.ui.explorer_roots.get("prod-1").map(String::as_str),
+            Some("/home/truongnq3/workspace"),
+            "restored root must survive the next persist"
+        );
         let _ = std::fs::remove_file(&cfg);
     }
 }

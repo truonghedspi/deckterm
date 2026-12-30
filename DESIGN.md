@@ -324,6 +324,9 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   root"); the chosen root is stored per profile in `[ui] explorer_roots` and
   wins over the profile's `start_dir`, which wins over the remote home (`"."`).
   `~` / empty / `~/x` are normalized (`~` → home, `~/x` → relative `x`).
+  The saved `UiState` (explorer roots, sidebar width, font sizes) is passed to
+  the GUI in every launch mode — including explicit CLI profiles — so a
+  restart or the next config persist never wipes the saved root.
 - **Settings/Editor**: per-profile environment variables, MCP `transport`
   (`stdio`/`http`/`sse`), `url`, and server env list.
 - **Mux**: shared-token authentication (`Auth` first message, constant-time

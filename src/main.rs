@@ -221,11 +221,12 @@ async fn main() -> Result<()> {
             cfg_path,
             if restore_layout { saved_layout } else { None },
             saved_workspaces,
-            if restore_layout {
-                saved_ui
-            } else {
-                config::UiState::default()
-            },
+            // Always hand the saved UI state over: the GUI only restores
+            // tabs/layout when it starts without explicit sessions, but
+            // persisted preferences (sidebar width, font sizes, explorer
+            // roots) must survive any launch mode — passing a default here
+            // would also wipe them on the next persist.
+            saved_ui,
         );
     }
 
