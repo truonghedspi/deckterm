@@ -12352,11 +12352,9 @@ impl eframe::App for GuiApp {
                 } if !modifiers.command && !modifiers.alt && !modifiers.ctrl
             )
         };
-        if !raw_input
-            .events
-            .iter()
-            .any(|event| is_terminal_tab(event) && matches!(event, egui::Event::Key { pressed: true, .. }))
-        {
+        if !raw_input.events.iter().any(|event| {
+            is_terminal_tab(event) && matches!(event, egui::Event::Key { pressed: true, .. })
+        }) {
             return;
         }
         let mut remaining = Vec::with_capacity(raw_input.events.len());
@@ -13747,7 +13745,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let cfg = std::env::temp_dir().join(format!("deckterm-tab-defer-{}.toml", std::process::id()));
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-tab-defer-{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&cfg);
         let mut app = GuiApp::new(
             rt,
@@ -13787,17 +13786,23 @@ mod tests {
 
         assert_eq!(app.pending_terminal_tab_events.len(), 1);
         assert!(
-            !raw
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Tab, .. })),
+            !raw.events.iter().any(|e| matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    ..
+                }
+            )),
             "plain Tab must be stripped from the frame even alongside Enter"
         );
         assert!(
-            raw
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, .. })),
+            raw.events.iter().any(|e| matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    ..
+                }
+            )),
             "other keys must keep their original frame handling"
         );
         std::fs::remove_file(&cfg).ok();
@@ -13813,11 +13818,7 @@ mod tests {
         // glyphs is exactly N cells wide on the pixel grid.
         for ppp in [1.0f32, 1.25, 1.5, 2.0] {
             for size in [12.0f32, 13.0, 14.0, 15.0, 16.0] {
-                let fonts = egui::epaint::Fonts::new(
-                    ppp,
-                    8192,
-                    app_font_definitions(),
-                );
+                let fonts = egui::epaint::Fonts::new(ppp, 8192, app_font_definitions());
                 let font = egui::FontId::monospace(size);
                 let raw = fonts.glyph_width(&font, 'a');
                 let cell_w = snap_cell_width(raw, ppp);
