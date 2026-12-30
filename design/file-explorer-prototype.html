@@ -1,0 +1,864 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>deckterm — File Explorer & Editor · Thiết kế + Prototype nghiệm thu</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --app:#0D1117; --sidebar:#131A24; --term:#101722; --accent:#3978DF;
+    --text:#e6edf3; --dim:#8b949e; --faint:#6e7681;
+    --border:rgba(240,246,252,.10); --border2:rgba(240,246,252,.18);
+    --success:#3fb950; --warning:#d29922; --error:#f85149;
+    --row-hover:rgba(57,120,223,.12); --row-sel:rgba(57,120,223,.22);
+  }
+  *{box-sizing:border-box; margin:0; padding:0;}
+  html,body{height:100%;}
+  body{
+    background:var(--app); color:var(--text);
+    font-family:'Inter',-apple-system,'Segoe UI',sans-serif;
+    font-size:14px; line-height:1.55; overflow:hidden;
+  }
+  code,pre,textarea,.mono{font-family:'JetBrains Mono',ui-monospace,Consolas,monospace;}
+
+  /* ── Top bar ─────────────────────────────── */
+  #topbar{
+    height:48px; display:flex; align-items:center; gap:16px; padding:0 16px;
+    background:var(--sidebar); border-bottom:1px solid var(--border);
+  }
+  #topbar .logo{font-weight:700; letter-spacing:.2px;}
+  #topbar .logo b{color:var(--accent);}
+  #topbar .sub{color:var(--dim); font-size:12px;}
+  #doctabs{display:flex; gap:4px; margin-left:auto;}
+  #doctabs button{
+    background:none; border:1px solid transparent; color:var(--dim);
+    padding:6px 12px; border-radius:8px; cursor:pointer; font:inherit; font-size:13px;
+  }
+  #doctabs button:hover{color:var(--text); background:rgba(240,246,252,.05);}
+  #doctabs button.on{color:var(--text); background:var(--row-sel); border-color:var(--border2);}
+
+  /* ── Views ───────────────────────────────── */
+  .view{display:none; height:calc(100vh - 48px); overflow:auto;}
+  .view.on{display:block;}
+  .doc{max-width:920px; margin:0 auto; padding:40px 32px 120px;}
+  .doc h1{font-size:26px; margin-bottom:6px;}
+  .doc h2{font-size:19px; margin:36px 0 12px; padding-top:20px; border-top:1px solid var(--border);}
+  .doc h3{font-size:15px; margin:20px 0 8px;}
+  .doc p,.doc li{color:#c9d1d9;}
+  .doc ul,.doc ol{padding-left:22px; margin:8px 0;}
+  .doc .lead{color:var(--dim); font-size:14px;}
+  .doc code{background:rgba(240,246,252,.08); padding:1px 5px; border-radius:4px; font-size:12.5px;}
+  .doc .callout{
+    border-left:3px solid var(--accent); background:rgba(57,120,223,.08);
+    padding:10px 14px; border-radius:0 8px 8px 0; margin:14px 0;
+  }
+  table{border-collapse:collapse; width:100%; margin:12px 0; font-size:13px;}
+  th,td{border:1px solid var(--border); padding:8px 10px; text-align:left; vertical-align:top;}
+  th{background:var(--sidebar); color:var(--text); font-weight:600;}
+  td{color:#c9d1d9;}
+  td.ok{color:var(--success);} td.bad{color:var(--error);} td.mid{color:var(--warning);}
+  .pill{display:inline-block; padding:1px 8px; border-radius:99px; font-size:11.5px; font-weight:600;}
+  .pill.rec{background:rgba(63,185,80,.15); color:var(--success);}
+  .pill.rej{background:rgba(248,81,73,.15); color:var(--error);}
+
+  /* ── Prototype layout ────────────────────── */
+  #proto{padding:20px; display:flex; flex-direction:column; gap:14px;}
+  #simbar{
+    display:flex; align-items:center; gap:14px; padding:10px 14px;
+    background:var(--sidebar); border:1px solid var(--border); border-radius:10px;
+    flex-wrap:wrap;
+  }
+  #simbar .lbl{font-size:12.5px; color:var(--dim);}
+  .seg{display:flex; border:1px solid var(--border2); border-radius:8px; overflow:hidden;}
+  .seg button{
+    background:none; border:none; color:var(--dim); padding:6px 14px;
+    cursor:pointer; font:inherit; font-size:12.5px;
+  }
+  .seg button.on{background:var(--accent); color:#fff;}
+  #simbar .hint{font-size:12px; color:var(--faint); margin-left:auto;}
+  #simbar .metric{font-size:12.5px;}
+  #simbar .metric b{font-family:'JetBrains Mono',monospace; font-weight:500;}
+
+  /* Fake deckterm window */
+  #win{
+    flex:1; min-height:0; display:grid; grid-template-columns:210px 280px 1fr;
+    grid-template-rows:34px 1fr 28px;
+    background:var(--app); border:1px solid var(--border2); border-radius:12px; overflow:hidden;
+    box-shadow:0 20px 60px rgba(0,0,0,.5);
+  }
+  /* workspace header */
+  #wheader{grid-column:1/4; display:flex; align-items:center; gap:10px; padding:0 12px;
+    background:var(--sidebar); border-bottom:1px solid var(--border); font-size:12px; color:var(--dim);}
+  #wheader .chip{background:rgba(240,246,252,.06); border:1px solid var(--border); border-radius:6px;
+    padding:2px 8px; color:var(--text);}
+  #wheader .chip.sel{border-color:var(--accent); background:var(--row-sel);}
+  /* sessions sidebar */
+  #sessions{background:var(--sidebar); border-right:1px solid var(--border); padding:10px 8px; overflow:auto; font-size:12.5px;}
+  #sessions .sec{color:var(--faint); font-size:10.5px; letter-spacing:.8px; margin:10px 6px 4px;}
+  #sessions .item{padding:5px 8px; border-radius:6px; color:var(--dim); cursor:default; display:flex; align-items:center; gap:7px;}
+  #sessions .item:hover{background:rgba(240,246,252,.05); color:var(--text);}
+  #sessions .dot{width:7px; height:7px; border-radius:50%; background:var(--success);}
+  #sessions .env{display:inline-block; padding:0 6px; border-radius:99px; font-size:10px; font-weight:700; letter-spacing:.4px;}
+  .env.prod{background:rgba(248,81,73,.18); color:#ff7b72;}
+  .env.uat{background:rgba(210,153,34,.18); color:#e3b341;}
+
+  /* Files panel */
+  #files{background:var(--term); border-right:1px solid var(--border); display:flex; flex-direction:column; min-height:0;}
+  #files .phead{display:flex; align-items:center; gap:6px; padding:7px 10px; border-bottom:1px solid var(--border); font-size:12px;}
+  #files .phead .title{font-weight:600;}
+  #files .phead .btns{margin-left:auto; display:flex; gap:4px;}
+  .iconbtn{background:none; border:1px solid var(--border); border-radius:6px; color:var(--dim);
+    width:24px; height:24px; cursor:pointer; font-size:12px; line-height:1;}
+  .iconbtn:hover{color:var(--text); border-color:var(--border2); background:rgba(240,246,252,.05);}
+  #crumb{display:flex; align-items:center; gap:2px; padding:6px 10px; font-size:12px;
+    border-bottom:1px solid var(--border); flex-wrap:wrap;}
+  #crumb .crumbseg{color:var(--dim); cursor:pointer; padding:2px 5px; border-radius:5px;}
+  #crumb .crumbseg:hover{background:var(--row-hover); color:var(--text);}
+  #crumb .crumbseg:last-child{color:var(--text); cursor:default;}
+  #crumb .sep{color:var(--faint);}
+  #fsearch{margin:6px 10px;}
+  #fsearch input{
+    width:100%; background:rgba(240,246,252,.05); border:1px solid var(--border);
+    border-radius:7px; color:var(--text); padding:5px 10px; font:inherit; font-size:12.5px; outline:none;
+  }
+  #fsearch input:focus{border-color:var(--accent);}
+  #tree{flex:1; overflow:auto; padding:4px 6px;}
+  .trow{
+    display:flex; align-items:center; gap:7px; padding:3px 8px; border-radius:6px;
+    font-size:12.5px; cursor:pointer; white-space:nowrap; user-select:none;
+  }
+  .trow:hover{background:var(--row-hover);}
+  .trow.sel{background:var(--row-sel);}
+  .trow .ico{width:15px; text-align:center; flex:none;}
+  .trow .sz{margin-left:auto; color:var(--faint); font-size:11px; font-family:'JetBrains Mono',monospace;}
+  .trow .cached{margin-left:6px; font-size:9.5px; color:var(--accent); opacity:.8; flex:none;}
+  .trow.hidden{display:none;}
+  .trow.pending{color:var(--faint); font-style:italic; pointer-events:none;}
+  .spin{display:inline-block; width:10px; height:10px; border:2px solid var(--border2);
+    border-top-color:var(--accent); border-radius:50%; animation:sp .7s linear infinite;}
+  @keyframes sp{to{transform:rotate(360deg);}}
+
+  /* Editor area */
+  #main{display:flex; flex-direction:column; min-width:0; background:var(--term);}
+  #etabs{display:flex; align-items:center; gap:2px; padding:5px 8px 0; border-bottom:1px solid var(--border); overflow-x:auto;}
+  .etab{
+    display:flex; align-items:center; gap:7px; padding:5px 12px; border-radius:8px 8px 0 0;
+    font-size:12.5px; color:var(--dim); cursor:pointer; border:1px solid transparent; border-bottom:none;
+    white-space:nowrap;
+  }
+  .etab:hover{color:var(--text);}
+  .etab.on{background:var(--term); color:var(--text); border-color:var(--border); position:relative; top:1px;}
+  .etab .dirty{width:7px; height:7px; border-radius:50%; background:var(--warning); display:none;}
+  .etab.dirty .dirty{display:block;}
+  .etab .x{color:var(--faint); border-radius:4px; padding:0 3px;}
+  .etab .x:hover{color:var(--text); background:rgba(240,246,252,.1);}
+  #edbody{flex:1; position:relative; min-height:0; display:flex;}
+  #edempty{flex:1; display:flex; align-items:center; justify-content:center; color:var(--faint); font-size:13px;}
+  #editorwrap{flex:1; display:none; min-height:0;}
+  #editorwrap.on{display:flex;}
+  #gutter{
+    padding:10px 8px 10px 14px; text-align:right; color:var(--faint); font-size:12.5px; line-height:1.6;
+    font-family:'JetBrains Mono',monospace; background:rgba(240,246,252,.02); user-select:none;
+    overflow:hidden; white-space:pre;
+  }
+  #code{
+    flex:1; background:transparent; border:none; outline:none; resize:none; color:var(--text);
+    padding:10px 14px; font-size:12.5px; line-height:1.6; white-space:pre; overflow:auto;
+  }
+  #edoverlay{
+    position:absolute; inset:0; background:rgba(13,17,23,.75); backdrop-filter:blur(1px);
+    display:none; align-items:center; justify-content:center; flex-direction:column; gap:10px; z-index:5;
+    font-size:13px; color:var(--dim);
+  }
+  #edoverlay.on{display:flex;}
+
+  /* terminal tab content */
+  #termtab{flex:1; display:none; flex-direction:column; padding:12px 14px; overflow:auto;}
+  #termtab.on{display:flex;}
+  #termtab pre{font-size:12.5px; line-height:1.6; color:#c9d1d9; white-space:pre-wrap;}
+  #termtab .cur{display:inline-block; width:8px; height:15px; background:#c9d1d9;
+    vertical-align:text-bottom; animation:blink 1.1s steps(1) infinite;}
+  @keyframes blink{50%{opacity:0;}}
+
+  /* status bar */
+  #sbar{grid-column:1/4; display:flex; align-items:center; gap:14px; padding:0 12px;
+    background:var(--sidebar); border-top:1px solid var(--border); font-size:11px; color:var(--dim);}
+  #sbar .st-ok{color:var(--success);} #sbar .st-busy{color:var(--warning);}
+  #sbar .mono{font-size:11px;}
+  #sbar .right{margin-left:auto;}
+
+  /* context menu */
+  #ctx{
+    position:fixed; z-index:100; display:none; min-width:180px;
+    background:#1a2330; border:1px solid var(--border2); border-radius:8px; padding:4px;
+    box-shadow:0 8px 30px rgba(0,0,0,.6); font-size:12.5px;
+  }
+  #ctx .ci{padding:6px 12px; border-radius:6px; cursor:pointer; display:flex; gap:8px;}
+  #ctx .ci:hover{background:var(--row-sel);}
+  #ctx .ci.danger{color:var(--error);}
+  #ctx .ci .k{margin-left:auto; color:var(--faint); font-size:11px;}
+  #ctx hr{border:none; border-top:1px solid var(--border); margin:4px 6px;}
+
+  /* toasts */
+  #toasts{position:fixed; right:20px; bottom:20px; z-index:200; display:flex; flex-direction:column; gap:8px;}
+  .toast{
+    background:#1a2330; border:1px solid var(--border2); border-left:3px solid var(--accent);
+    border-radius:8px; padding:9px 14px; font-size:12.5px; max-width:360px;
+    box-shadow:0 8px 24px rgba(0,0,0,.5); animation:tin .18s ease-out;
+  }
+  .toast.ok{border-left-color:var(--success);} .toast.warn{border-left-color:var(--warning);}
+  @keyframes tin{from{transform:translateY(8px); opacity:0;}}
+
+  /* diagram */
+  .diagram{background:var(--sidebar); border:1px solid var(--border); border-radius:12px; padding:22px; margin:14px 0;}
+  .dbox{border:1px solid var(--border2); border-radius:10px; padding:12px 16px;}
+  .dbox h4{font-size:13px; margin-bottom:6px; color:var(--text);}
+  .dbox p{font-size:12px; color:var(--dim);}
+  .drow{display:flex; gap:24px; align-items:stretch;}
+  .darrow{display:flex; flex-direction:column; justify-content:center; color:var(--faint); font-size:18px; gap:2px;}
+  .darrow small{font-size:10.5px; color:var(--dim); text-align:center;}
+  @media (max-width:1100px){ .drow{flex-direction:column;} .darrow{transform:rotate(90deg);} }
+</style>
+</head>
+<body>
+
+<div id="topbar">
+  <div>
+    <div class="logo">deck<b>term</b> · File Explorer &amp; Editor</div>
+    <div class="sub">Thiết kế UI/UX + giải pháp kỹ thuật · bản prototype để nghiệm thu</div>
+  </div>
+  <div id="doctabs">
+    <button data-v="proto" class="on">Prototype tương tác</button>
+    <button data-v="v-over">Tổng quan &amp; phương án</button>
+    <button data-v="v-arch">Kiến trúc</button>
+    <button data-v="v-perf">Hiệu năng</button>
+    <button data-v="v-test">Kiểm thử</button>
+  </div>
+</div>
+
+<!-- ══════════════════ PROTOTYPE ══════════════════ -->
+<div id="proto" class="view on">
+
+  <div id="simbar">
+    <span class="lbl">Chế độ kết nối:</span>
+    <div class="seg">
+      <button id="modeCurrent">Hiện tại — 1 connection / thao tác</button>
+      <button id="modePool" class="on">Đề xuất — persistent pool + cache</button>
+    </div>
+    <span class="metric">Handshake đã trả: <b id="mHand">0</b></span>
+    <span class="metric">Thời gian chờ cộng dồn: <b id="mWait">0 ms</b></span>
+    <span class="hint">Thử: bấm mở thư mục, mở file, sửa rồi Ctrl+S — ở hai chế độ để cảm nhận khác biệt.</span>
+  </div>
+
+  <div id="win">
+    <div id="wheader">
+      <span class="chip sel">prod-1 · deckterm-app</span>
+      <span class="chip">staging</span>
+      <span style="margin-left:auto">Ctrl K — Search</span>
+    </div>
+
+    <div id="sessions">
+      <div class="sec">ENVIRONMENTS</div>
+      <div class="item"><span class="env prod">PROD</span></div>
+      <div class="item"><span class="dot"></span>prod-1</div>
+      <div class="item"><span class="dot"></span>prod-2</div>
+      <div class="item"><span class="env uat">UAT</span></div>
+      <div class="item"><span class="dot" style="background:var(--faint)"></span>uat-1</div>
+      <div class="sec">WORKSPACE PRESETS</div>
+      <div class="item">▸ deckterm-dev</div>
+    </div>
+
+    <div id="files">
+      <div class="phead">
+        <span class="title">FILES · prod-1</span>
+        <div class="btns">
+          <button class="iconbtn" id="btnNewFile" title="New file">＋</button>
+          <button class="iconbtn" id="btnNewDir"  title="New folder">⊼</button>
+          <button class="iconbtn" id="btnRefresh" title="Refresh (F5)">⟳</button>
+        </div>
+      </div>
+      <div id="crumb"></div>
+      <div id="fsearch"><input id="filter" placeholder="Lọc tại chỗ (client-side, không tốn network)…"></div>
+      <div id="tree"></div>
+    </div>
+
+    <div id="main">
+      <div id="etabs"></div>
+      <div id="edbody">
+        <div id="termtab" class="on">
+<pre><b>loren@prod-1</b>:~/deckterm-app$ cargo build --release
+   Compiling deckterm v0.9.4
+    Finished release [optimized] in 41.2s
+<b>loren@prod-1</b>:~/deckterm-app$ <span class="cur"></span></pre>
+        </div>
+        <div id="edempty">Chọn một file ở panel FILES để mở (double-click hoặc Enter)</div>
+        <div id="editorwrap">
+          <div id="gutter"></div>
+          <textarea id="code" spellcheck="false"></textarea>
+          <div id="edoverlay"><span class="spin" style="width:18px;height:18px;border-width:3px"></span><span id="edmsg">Đang tải…</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="sbar">
+      <span id="sbConn" class="st-ok">● SFTP · connected</span>
+      <span class="mono" id="sbRtt">RTT 42 ms</span>
+      <span>UTF-8 · prod-1 · 120×30</span>
+      <span class="right" id="sbHint">F5 refresh · Backspace lên cha · F2 rename · Delete xoá</span>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════ TỔNG QUAN ══════════════════ -->
+<div id="v-over" class="view"><div class="doc">
+  <h1>Tổng quan &amp; phương án</h1>
+  <p class="lead">Mục tiêu: duyệt cây thư mục, xem và sửa file trên server SSH với trải nghiệm như file manager local — trong deckterm, không cần công cụ ngoài.</p>
+
+  <div class="callout">
+    <b>Nguyên nhân gốc của sự chậm hiện tại (đã kiểm chứng từ code):</b> <code>transfer.rs</code> mở một
+    SSH connection mới cho <b>mỗi</b> thao tác — <code>list</code>, <code>read</code>, <code>write</code> đều gọi
+    <code>connect(profile)</code>. Mỗi lần bấm phải trả giá handshake + auth: 0,5–2 giây tới EC2.
+  </div>
+
+  <h2>Điểm xuất phát tốt</h2>
+  <ul>
+    <li><code>russh-sftp</code> đã có trong <code>Cargo.toml</code>; <code>transfer.rs</code> đã có đủ thao tác list / read / write / rename / chmod / symlink / upload / download.</li>
+    <li><code>syntect</code> sẵn có → highlight cho editor dùng ngay (đã dùng ở file viewer TUI).</li>
+    <li>Hệ panel, tab, profile, environment trong <code>gui.rs</code> sẵn sàng để gắn vào.</li>
+  </ul>
+
+  <h2>Ba phương án</h2>
+  <h3>A — Persistent SFTP pool + cache + editor in-memory <span class="pill rec">ĐỀ XUẤT</span></h3>
+  <p>Một connection SSH duy nhất cho mỗi profile, mở sẵn SFTP subsystem, tồn tại suốt phiên.
+  SFTP cho phép nhiều request đồng thời trên một channel. UI đọc từ cache trước (stale-while-revalidate),
+  tải nền sau. Editor tải file vào bộ nhớ, sửa local, lưu một lần qua SFTP với rename atomic.</p>
+  <h3>B — Mount network filesystem (SSHFS / WinFsp) <span class="pill rej">LOẠI</span></h3>
+  <p>Map thư mục server thành ổ đĩa. Cảm giác API local nhất nhưng cần cài WinFsp phía Windows,
+  không nhúng vào ứng dụng Rust được, cache của driver khó kiểm soát khi mất kết nối.</p>
+  <h3>C — Mirror sync hai chiều (kiểu VS Code Remote / rsync) <span class="pill rej">LOẠI</span></h3>
+  <p>Đồng bộ thư mục làm việc về local, sync ngược khi lưu. Edit nhanh nhất nhưng thêm hệ sync +
+  conflict resolution, rủi ro phân kỳ dữ liệu cao nhất.</p>
+
+  <h2>So sánh</h2>
+  <table>
+    <tr><th>Tiêu chí</th><th>A — SFTP pool</th><th>B — SSHFS mount</th><th>C — Mirror sync</th></tr>
+    <tr><td>Cài đặt phía người dùng</td><td class="ok">Không cần gì</td><td class="bad">Phải cài WinFsp</td><td class="ok">Không cần gì</td></tr>
+    <tr><td>Độ trễ list / xem file</td><td class="ok">~1 RTT lần đầu, 0 ms khi cache hit</td><td class="ok">Gần 0 ms sau khi cache</td><td class="ok">0 ms (local disk)</td></tr>
+    <tr><td>Độ trễ khi gõ chữ trong editor</td><td class="ok">0 ms (in-memory)</td><td class="mid">Phụ thuộc driver, qua mạng</td><td class="ok">0 ms</td></tr>
+    <tr><td>Rủi ro dữ liệu</td><td class="ok">Thấp — lưu tường minh, atomic</td><td class="mid">Cache không nhất quán khi mất kết nối</td><td class="bad">Cao — xung đột hai chiều</td></tr>
+    <tr><td>Phạm vi ảnh hưởng</td><td class="ok">Chỉ <code>transfer.rs</code> + <code>gui.rs</code></td><td class="bad">Driver ngoài, tách rời GUI</td><td class="bad">Hệ sync mới hoàn chỉnh</td></tr>
+    <tr><td>Tích hợp với GUI hiện tại</td><td class="ok">Tự nhiên (egui panel)</td><td class="mid">Độc lập với GUI</td><td class="mid">Cần UI trạng thái sync</td></tr>
+  </table>
+
+  <h2>Đề xuất và đánh đổi</h2>
+  <p><b>Chọn A</b>. Đánh đổi đã chấp nhận:</p>
+  <ul>
+    <li>File rất lớn (&gt; 50 MB) không phù hợp edit trực tiếp — chỉ xem theo range hoặc tải về.</li>
+    <li>Thao tác đầu tiên trên một thư mục mới bằng đúng 1 RTT mạng (30–80 ms tới EC2 vùng gần).</li>
+  </ul>
+</div></div>
+
+<!-- ══════════════════ KIẾN TRÚC ══════════════════ -->
+<div id="v-arch" class="view"><div class="doc">
+  <h1>Kiến trúc kỹ thuật</h1>
+
+  <div class="diagram">
+    <div class="drow">
+      <div class="dbox" style="flex:1.4">
+        <h4>gui.rs — UI thread (egui)</h4>
+        <p>Explorer panel (cây + breadcrumb + filter)<br>Editor (buffer + syntect + tab dirty)<br>
+        Đọc từ DirCache / FileCache <b>ngay lập tức</b> — stale-while-revalidate</p>
+      </div>
+      <div class="darrow">⇄<small>mpsc<br>request / response</small></div>
+      <div class="dbox" style="flex:1.4">
+        <h4>SftpActor — tokio task, mỗi profile một actor</h4>
+        <p>Sở hữu <b>một</b> SftpSession duy nhất · auto-reconnect + keepalive 15 s<br>
+        Request chạy đồng thời trên một channel (SFTP pipeline)<br>
+        DirCache theo path, invalidation khi write / rename / delete</p>
+      </div>
+      <div class="darrow">⇄<small>1 SSH connection<br>SFTP subsystem</small></div>
+      <div class="dbox"><h4>Server</h4><p>sshd<br>Không cần cài thêm gì</p></div>
+    </div>
+  </div>
+
+  <h2>Các quyết định chính</h2>
+  <table>
+    <tr><th>Hạng mục</th><th>Giải pháp</th><th>Độ trễ đạt được</th></tr>
+    <tr><td>Connection</td><td><code>SftpActor</code> giữ <code>SftpConn</code> sống, keepalive 15 s, tự nối lại khi đứt với backoff</td><td class="ok">Trả 1 lần lúc mở panel, sau đó 0</td></tr>
+    <tr><td>List thư mục</td><td>Cache kết quả theo path; mở cha thì prefetch con cấp 1; mở lại = cache hit</td><td class="ok">Lần đầu 1 RTT (~30–80 ms), sau đó 0 ms</td></tr>
+    <tr><td>Xem file</td><td>File ≤ 256 KB tải cả cụm (8–16 request đọc đồng thời); lớn hơn: viewer đọc theo range</td><td class="ok">Như list</td></tr>
+    <tr><td>Sửa file</td><td>Buffer toàn bộ trong RAM, keystroke vẽ local; Ctrl+S ghi file tạm <code>.tmp</code> rồi rename (atomic), giữ permission + mtime</td><td class="ok">Gõ: 0 ms · Lưu: 1 RTT + dung lượng</td></tr>
+    <tr><td>Bảo vệ</td><td>Editor chỉ mở file ≤ 10 MB; phát hiện nhị phân qua 4 KB đầu → chuyển sang viewer</td><td>—</td></tr>
+    <tr><td>Consistency</td><td>Mọi ghi qua actor đều invalidates cache thư mục chứa; F5 refresh; khi panel nhận focus thì stat mtime thư mục gốc (1 request) để tự làm mới</td><td>—</td></tr>
+    <tr><td>Quan sát</td><td>Actor đo RTT của lệnh stat định kỳ, hiện ở status bar</td><td>—</td></tr>
+  </table>
+
+  <h2>Thiết kế UI/UX</h2>
+  <p>Bố cục gắn vào workspace area hiện tại, không đụng sidebar sessions. Chuyển sang tab
+  <b>Prototype tương tác</b> để trải nghiệm trực tiếp.</p>
+  <ul>
+    <li><b>Mở panel:</b> nút <code>Files</code> trên pane header hoặc <code>Ctrl+Shift+E</code>. Panel gắn với profile của session đang focus; mỗi profile một root riêng (<code>~</code> mặc định).</li>
+    <li><b>Điều hướng:</b> click chọn, double-click / Enter mở; <code>Backspace</code> lên cha; breadcrumb bấm được; ô filter lọc tại chỗ trên cache — không phát sinh network.</li>
+    <li><b>Menu chuột phải:</b> Open, Rename <code>F2</code>, Delete, Download về local, Change mode, New file / folder.</li>
+    <li><b>Editor mở thành tab</b> cạnh terminal. Tab có chấm khi chưa lưu, <code>Ctrl+S</code> lưu, đóng tab khi dirty hiện confirm.</li>
+    <li><b>An toàn:</b> delete / overwrite luôn confirm; lưu xong hiện toast với đường dẫn; lỗi SFTP hiện inline kèm nút Retry — mọi thao tác chạy bất đồng bộ, UI không bao giờ đơ.</li>
+  </ul>
+
+  <h2>Kế hoạch triển khai</h2>
+  <ol>
+    <li><code>transfer.rs</code>: <code>SftpActor</code> + pool theo profile; các hàm hiện tại chuyển sang gọi qua actor, giữ API cũ làm wrapper.</li>
+    <li><code>gui.rs</code>: Explorer panel — cây, breadcrumb, filter, context menu, DirCache.</li>
+    <li>Editor: buffer, tab, save atomic, syntect, guard kích thước / nhị phân.</li>
+    <li>Tinh chỉnh hiệu năng: prefetch, read pipeline, keepalive, RTT hiển thị.</li>
+    <li>Nâng cấp Files panel tool hiện tại để dùng chung actor.</li>
+  </ol>
+</div></div>
+
+<!-- ══════════════════ HIỆU NĂNG ══════════════════ -->
+<div id="v-perf" class="view"><div class="doc">
+  <h1>Ngân sách hiệu năng</h1>
+  <p class="lead">Mục tiêu: mọi thao tác thường dùng phải nhanh hơn ngưỡng cảm nhận của con người
+  (≈ 100 ms cho " tức thì", ≈ 1 s cho "chờ được").</p>
+
+  <table>
+    <tr><th>Thao tác</th><th>Hiện tại</th><th>Sau tối ưu (lần đầu)</th><th>Sau tối ưu (cache hit)</th></tr>
+    <tr><td>Mở thư mục</td><td class="bad">600–2000 ms (handshake + list)</td><td class="ok">30–80 ms (1 RTT)</td><td class="ok">&lt; 1 ms</td></tr>
+    <tr><td>Mở file 50 KB</td><td class="bad">700–2200 ms</td><td class="ok">40–100 ms (đọc pipeline)</td><td class="ok">&lt; 1 ms</td></tr>
+    <tr><td>Gõ chữ trong editor</td><td class="mid">0 ms nhưng phải mở lại file</td><td class="ok">0 ms</td><td class="ok">0 ms</td></tr>
+    <tr><td>Lưu file 50 KB</td><td class="bad">800–2400 ms</td><td class="ok">60–150 ms</td><td class="ok">60–150 ms (bắt buộc qua mạng)</td></tr>
+    <tr><td>Filter / sắp xếp lại danh sách</td><td class="bad">600–2000 ms mỗi lần</td><td class="ok">&lt; 1 ms (trên cache, client-side)</td><td class="ok">&lt; 1 ms</td></tr>
+  </table>
+
+  <h2>Các kỹ thuật áp dụng</h2>
+  <ul>
+    <li><b>Persistent connection:</b> trả handshake + auth một lần. Đây là khoản tiết kiệm lớn nhất.</li>
+    <li><b>SFTP pipeline:</b> SFTP cho phép nhiều request đồng thời trên một channel. Đọc / ghi file chia chunk 32 KB, 8–16 request in-flight → băng thông gấp nhiều lần so với đọc tuần tự.</li>
+    <li><b>Stale-while-revalidate:</b> UI vẽ dữ liệu cache ngay, cập nhật nền khi dữ liệu mới về. Người dùng không bao giờ nhìn màn hình trống.</li>
+    <li><b>Prefetch:</b> khi hover / mở một thư mục, đặt trước request list cho thư mục con cấp 1.</li>
+    <li><b>Keepalive + auto-reconnect:</b> giữ connection qua NAT / firewall idle timeout; đứt kết nối nối lại trong nền, request đang treo trả lỗi rõ ràng kèm Retry.</li>
+    <li><b>Compression:</b> <code>russh</code> đã bật feature <code>flate2</code> — hữu ích với file văn bản lớn qua mạng chậm.</li>
+  </ul>
+
+  <div class="callout">
+    Cách kiểm chứng trên prototype: ở tab <b>Prototype tương tác</b>, chuyển chế độ
+    <b>Hiện tại</b> ↔ <b>Đề xuất</b> rồi thực hiện cùng một chuỗi thao tác. Đồng hồ
+    "Handshake" và "Thời gian chờ cộng dồn" thể hiện chi phí thực tế phải trả.
+  </div>
+</div></div>
+
+<!-- ══════════════════ KIỂM THỬ ══════════════════ -->
+<div id="v-test" class="view"><div class="doc">
+  <h1>Phương án kiểm thử integration và E2E</h1>
+
+  <table>
+    <tr><th>Kịch bản</th><th>Loại</th><th>Thành phần chạy thật</th><th>Tiêu chí đạt</th></tr>
+    <tr><td>List 1000+ file, mở lại ngay</td><td>Integration</td><td>russh server + russh-sftp server trong tiến trình test</td><td>Lần 2 trả kết quả từ cache dưới 1 ms</td></tr>
+    <tr><td>Sửa rồi lưu file, đọc lại</td><td>Integration</td><td>Như trên</td><td>Nội dung sau lưu khớp buffer; permission và mtime giữ nguyên</td></tr>
+    <tr><td>Đứt kết nối giữa chừng</td><td>Integration</td><td>Ngắt socket chủ động</td><td>Actor tự nối lại, request treo trả lỗi rõ ràng, UI không treo</td></tr>
+    <tr><td>Lưu atomic bị ngắt</td><td>Integration</td><td>Ngắt sau khi ghi <code>.tmp</code></td><td>File gốc không hỏng</td></tr>
+    <tr><td>Luồng đầy đủ: browse → open → edit → save → reopen</td><td>E2E</td><td>Container Docker chạy openssh-server</td><td>Nội dung đúng sau toàn luồng; log không có panic</td></tr>
+  </table>
+
+  <h2>Môi trường và cách chạy</h2>
+  <ul>
+    <li><b>Môi trường:</b> Docker Compose với <code>openssh-server</code>, khóa test sinh sẵn.</li>
+    <li><b>Integration:</b> <code>cargo test</code> — server russh + russh-sftp chạy trong tiến trình test, không cần Docker.</li>
+    <li><b>E2E:</b> script kết nối vào container test; dữ liệu tạo trong thư mục tạm của container, dọn sau mỗi lần chạy để test lặp lại được.</li>
+    <li><b>Vượt quá một phần:</b> E2E phía GUI (chụp ảnh cửa sổ, mô phỏng click) cần hạ tầng riêng —
+    đề xuất chạy tay kèm checklist lần đầu, tự động hóa ở giai đoạn sau.</li>
+  </ul>
+
+  <h2>Checklist nghiệm thu trên prototype</h2>
+  <ol>
+    <li>Chế độ <b>Hiện tại</b>: mở lần lượt <code>src/</code> → <code>main.rs</code> → sửa → <code>Ctrl+S</code>. Ghi lại số handshake và thời gian chờ.</li>
+    <li>Chuyển sang chế độ <b>Đề xuất</b>, lặp lại đúng chuỗi đó. Xác nhận: thao tác lặp lại là tức thì, số handshake không tăng.</li>
+    <li>Kiểm tra menu chuột phải: Rename, Delete (có confirm), Download.</li>
+    <li>Kiểm tra filter khung "Lọc tại chỗ" — phản hồi tức thì, không hiển thị trạng thái chờ.</li>
+    <li>Kiểm tra tab editor: chấm khi chưa lưu, đóng tab khi chưa lưu có confirm, lưu xong mở lại thấy nội dung mới.</li>
+  </ol>
+</div></div>
+
+<div id="ctx"></div>
+<div id="toasts"></div>
+
+<script>
+/* ══════════ Dữ liệu FS mô phỏng ══════════ */
+function F(name, size, content){ return {name, type:'file', size, content}; }
+function D(name, children){ return {name, type:'dir', children}; }
+const ROOT = D('~', [
+  D('src', [
+    F('main.rs','3.2 KB',`use deckterm::gui::GuiApp;
+
+fn main() {
+    // entry point — khởi động GUI với hệ panel sẵn có
+    let opts = eframe::NativeOptions::default();
+    eframe::run_native("deckterm", opts, Box::new(|cc| Box::new(GuiApp::new(cc)))).unwrap();
+}`),
+    F('transfer.rs','12 KB',`//! Remote file explorer backend over SSH SFTP (russh-sftp).
+//! Đề xuất: thêm SftpActor — một task sở hữu SftpSession duy nhất.
+
+pub struct SftpActor {
+    // conn: SftpConn (persistent, auto-reconnect + keepalive)
+    // cache: DirCache
+}
+
+impl SftpActor {
+    pub async fn run(mut self, mut rx: mpsc::Receiver<Req>) {
+        while let Some(req) = rx.recv().await {
+            // mọi request đi qua một channel SFTP — pipeline tự nhiên
+            let _ = req.reply.send(self.dispatch(req.op).await);
+        }
+    }
+}`),
+    F('gui.rs','48 KB',`// gui.rs — explorer panel sẽ gắn vào workspace area:
+//   grid-template-columns: sessions | files | main
+// Files panel đọc từ DirCache ngay (stale-while-revalidate),
+// kết quả mới về qua mpsc thì vẽ lại. Không chặn UI thread.`),
+    F('ssh.rs','18 KB',`pub async fn connect_client(profile: &Profile) -> Result<TunnelHandle> {
+    // host-key pinning qua known_hosts (TOFU) — đã có sẵn
+    ssh::connect_client(profile).await
+}`),
+  ]),
+  D('tests', [
+    F('sftp_pool.rs','1.8 KB','#[tokio::test]\nasync fn list_twice_second_is_cache_hit() {\n    // russh server + russh-sftp server chạy trong tiến trình test\n}'),
+    F('e2e_editor.rs','1.1 KB','// browse → open → edit → save → reopen: nội dung phải khớp buffer'),
+  ]),
+  D('assets', [ D('fonts', [ F('Inter.ttf','312 KB','(binary)'), F('JetBrainsMono.ttf','168 KB','(binary)') ]) ]),
+  F('config.toml','310 B','[profile.prod-1]\nhost = "10.0.1.20"\nuser = "loren"\nenvironment = "PROD"\nstart_dir = "~/deckterm-app"'),
+  F('README.md','28 KB','# deckterm\nA multi-session SSH terminal, written in Rust…'),
+  F('.gitignore','14 B','/target'),
+]);
+
+/* ══════════ Trạng thái mô phỏng ══════════ */
+const S = {
+  mode:'pool',            // 'pool' | 'current'
+  expanded:new Set(['~']),
+  cacheListed:new Set(),  // path đã list (chỉ có ý nghĩa ở chế độ pool)
+  cacheOpen:new Set(),    // path file đã mở
+  crumbs:['~'],
+  selected:null,
+  handshakes:0, waited:0,
+  tabs:[], activeTab:'terminal',
+  dirty:new Set(),
+};
+const $ = s => document.querySelector(s);
+const tree=$('#tree'), crumb=$('#crumb'), etabs=$('#etabs'), code=$('#code'),
+      gutter=$('#gutter'), edwrap=$('#editorwrap'), edempty=$('#edempty'),
+      termtab=$('#termtab'), overlay=$('#edoverlay');
+
+/* ══════════ Toast ══════════ */
+function toast(msg, cls='ok', ms=2600){
+  const t=document.createElement('div');
+  t.className='toast '+cls; t.textContent=msg;
+  $('#toasts').appendChild(t);
+  setTimeout(()=>{t.style.opacity='0'; t.style.transition='opacity .25s'; setTimeout(()=>t.remove(),260);}, ms);
+}
+
+/* ══════════ Mô phỏng độ trễ ══════════ */
+function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+async function sftpOp(kind, path){
+  const cached = (kind==='list') ? S.cacheListed.has(path) : S.cacheOpen.has(path);
+  let ms, hit=false;
+  if(S.mode==='current'){ ms = 600 + Math.random()*1200; S.handshakes++; }
+  else if(cached){ ms = 0; hit=true; }
+  else { ms = 35 + Math.random()*55; }
+  setConn(true);
+  const t0=performance.now();
+  if(ms>0) await sleep(ms);
+  S.waited += Math.round(performance.now()-t0) + (ms>0?0:0);
+  updateMetrics();
+  if(S.mode==='pool'){
+    if(kind==='list') S.cacheListed.add(path); else S.cacheOpen.add(path);
+  }
+  return {ms: Math.round(ms), hit, real: Math.round(performance.now()-t0)};
+}
+function updateMetrics(){
+  $('#mHand').textContent=S.handshakes;
+  $('#mWait').textContent=S.waited+' ms';
+}
+function setConn(busy){
+  const el=$('#sbConn');
+  if(busy){ el.className='st-busy'; el.textContent='● SFTP · busy'; }
+  else{ el.className='st-ok'; el.textContent='● SFTP · connected'; setTimeout(()=>{el.className='st-ok';},0); }
+  setTimeout(()=>{ el.className='st-ok'; el.textContent='● SFTP · connected';
+    $('#sbRtt').textContent='RTT '+Math.round(35+Math.random()*15)+' ms'; }, 400);
+}
+
+/* ══════════ Duyệt FS ══════════ */
+function nodeAt(path){
+  if(path==='~') return ROOT;
+  let node=ROOT;
+  for(const seg of path.split('/').slice(1)){
+    node=(node.children||[]).find(c=>c.name===seg && c.type==='dir');
+    if(!node) return null;
+  }
+  return node;
+}
+function pathJoin(dir,name){ return dir==='~' ? '~/'+name : dir+'/'+name; }
+
+async function renderTree(){
+  const cwd=S.crumbs[S.crumbs.length-1];
+  //breadcrumb
+  crumb.innerHTML='';
+  const parts=cwd.split('/');
+  let acc='';
+  parts.forEach((p,i)=>{
+    acc = i===0 ? '~' : acc+'/'+p;
+    const seg=document.createElement('span');
+    seg.className='crumbseg'; seg.textContent=p;
+    if(i<parts.length-1) seg.onclick=()=>navTo(acc);
+    crumb.appendChild(seg);
+    if(i<parts.length-1){ const s=document.createElement('span'); s.className='sep'; s.textContent='▸'; crumb.appendChild(s); }
+  });
+  //tree: render các nhánh đã expand, đệ quy
+  tree.innerHTML='';
+  await drawDir('~', 0, S.crumbs[S.crumbs.length-1]);
+}
+async function drawDir(path, depth, expandTo){
+  const node=nodeAt(path);
+  if(!node || !node.children) return;
+  if(!S.expanded.has(path)) return;
+  let res=null;
+  if(depth===0 || path===expandTo || S.expanded.has(path)){
+    if(!S.cacheListed.has(path) || S.mode==='current'){
+      res = await sftpOp('list', path);
+      if(res.ms>0){
+        const ph=document.createElement('div');
+        ph.className='trow pending'; ph.style.paddingLeft=(10+depth*16)+'px';
+        ph.innerHTML='<span class="spin"></span>&nbsp; '+path+' — đang list… ('+ (S.mode==='current'?'mở connection mới':'1 RTT') +')';
+        tree.appendChild(ph);
+      }
+    } else { res={hit:true, ms:0}; }
+  }
+  if(res && res.hit && depth>0) markCached(path);
+  for(const child of node.children){
+    const p=pathJoin(path,child.name);
+    const row=document.createElement('div');
+    row.className='trow'; row.dataset.path=p; row.dataset.dir=child.type==='dir'?'1':'';
+    row.style.paddingLeft=(10+depth*16)+'px';
+    if(S.selected===p) row.classList.add('sel');
+    const ico=document.createElement('span'); ico.className='ico';
+    ico.textContent = child.type==='dir' ? (S.expanded.has(p)?'▾':'▸') : '·';
+    const nm=document.createElement('span'); nm.textContent=child.name;
+    row.appendChild(ico); row.appendChild(nm);
+    if(child.type==='file'){
+      const sz=document.createElement('span'); sz.className='sz'; sz.textContent=child.size; row.appendChild(sz);
+    }
+    if(S.mode==='pool' && S.cacheListed.has(p) && child.type==='dir'){
+      const c=document.createElement('span'); c.className='cached'; c.textContent='cached'; row.appendChild(c);
+    }
+    row.onclick=()=>{ S.selected=p; renderTree(); };
+    row.ondblclick=()=> child.type==='dir' ? toggleDir(p) : openFile(p);
+    row.oncontextmenu=e=>{ e.preventDefault(); S.selected=p; renderTree(); showCtx(e, p, child); };
+    tree.appendChild(row);
+    if(child.type==='dir' && S.expanded.has(p)) await drawDir(p, depth+1, expandTo);
+  }
+}
+function markCached(path){ /* nhãn cached vẽ ở render */ }
+async function toggleDir(p){
+  if(S.expanded.has(p)){ S.expanded.delete(p); renderTree(); }
+  else{
+    S.expanded.add(p);
+    // prefetch con cấp 1 (chế độ pool): đặt trước cache list
+    if(S.mode==='pool'){
+      const n=nodeAt(p);
+      (n?.children||[]).filter(c=>c.type==='dir').forEach(c=>{ if(!S.cacheListed.has(pathJoin(p,c.name))) S.cacheListed.add(pathJoin(p,c.name)); });
+    }
+    renderTree();
+  }
+}
+async function navTo(p){
+  // expand dần tổ tiên
+  const segs=p.split('/'); let acc='';
+  for(let i=0;i<segs.length;i++){ acc = i===0?'~':acc+'/'+segs[i]; S.expanded.add(acc); }
+  S.crumbs = segs.map((s,i)=> i===0?'~':segs.slice(0,i+1).join('/'));
+  renderTree();
+}
+
+/* ══════════ Filter tại chỗ ══════════ */
+$('#filter').addEventListener('input', e=>{
+  const q=e.target.value.toLowerCase();
+  tree.querySelectorAll('.trow').forEach(r=>{
+    const name=r.dataset.path.split('/').pop().toLowerCase();
+    r.classList.toggle('hidden', q!=='' && !name.includes(q));
+  });
+});
+
+/* ══════════ Refresh ══════════ */
+async function refresh(){
+  const cwd=S.crumbs[S.crumbs.length-1];
+  if(S.mode==='pool'){ S.cacheListed.delete(cwd); toast('F5 — invalidates cache của '+cwd+' rồi list lại (1 RTT)','',2000); }
+  renderTree();
+}
+$('#btnRefresh').onclick=refresh;
+
+/* ══════════ Tabs editor ══════════ */
+function openFile(path){
+  if(S.tabs.includes(path)){ S.activeTab=path; renderTabs(); return; }
+  S.tabs.push(path); S.activeTab=path; renderTabs();
+  loadFile(path);
+}
+async function loadFile(path){
+  const node=nodeAt(path); const content=node?.content??'';
+  const res=await sftpOp('open', path);
+  showEditor(path, content);
+  if(res.hit) toast('Mở '+path+' từ cache — 0 ms','ok',1800);
+  else toast('Mở '+path+' — '+res.ms+' ms (1 RTT'+(S.mode==='current'?' + handshake':'')+')','',2000);
+}
+function showEditor(path, content){
+  edempty.style.display='none'; termtab.classList.remove('on'); edwrap.classList.add('on');
+  code.value=content;
+  const lines=content.split('\n').length;
+  gutter.textContent=Array.from({length:lines},(_,i)=>i+1).join('\n');
+  code.oninput=()=>{ S.dirty.add(path); renderTabs(); };
+  code.dataset.path=path;
+}
+function showTerminal(){
+  termtab.classList.add('on'); edwrap.classList.remove('on'); edempty.style.display='flex';
+  S.activeTab='terminal'; renderTabs();
+}
+function renderTabs(){
+  etabs.innerHTML='';
+  const mk=(id,label)=>{
+    const t=document.createElement('div');
+    t.className='etab'+(S.activeTab===id?' on':'')+(S.dirty.has(id)?' dirty':'');
+    t.innerHTML='<span>'+label+'</span>'+(S.dirty.has(id)?'<span class="dirty"></span>':'');
+    t.onclick=()=>{ S.activeTab=id; if(id==='terminal'){showTerminal();} else {S.activeTab=id; renderTabs();
+        const node=nodeAt(id); showEditor(id, node?.content??'');} };
+    etabs.appendChild(t); return t;
+  };
+  mk('terminal','⌗ Terminal');
+  S.tabs.forEach(p=>{
+    const t=mk(p, p.split('/').pop());
+    const x=document.createElement('span'); x.className='x'; x.textContent='×';
+    x.onclick=e=>{ e.stopPropagation();
+      if(S.dirty.has(p) && !confirm('Tab "'+p.split('/').pop()+'" chưa lưu. Đóng và bỏ thay đổi?')) return;
+      S.dirty.delete(p); S.tabs=S.tabs.filter(t=>t!==p);
+      if(S.activeTab===p){ S.activeTab = S.tabs[0] ?? 'terminal';
+        if(S.activeTab==='terminal') showTerminal(); else { const n=nodeAt(S.activeTab); showEditor(S.activeTab, n?.content??''); } }
+      renderTabs();
+    };
+    t.appendChild(x);
+  });
+  if(S.activeTab!=='terminal' && !edwrap.classList.contains('on')){
+    const n=nodeAt(S.activeTab); if(n) showEditor(S.activeTab, n.content);
+  }
+}
+
+/* ══════════ Lưu (Ctrl+S) ══════════ */
+async function saveFile(){
+  const path=code.dataset.path; if(!path || S.activeTab==='terminal') return;
+  overlay.classList.add('on');
+  $('#edmsg').textContent = S.mode==='current'
+    ? 'Đang lưu — mở connection mới (handshake + auth + write)…'
+    : 'Đang lưu — ghi .tmp rồi rename (atomic)…';
+  const t0=performance.now();
+  const ms = S.mode==='current' ? 700+Math.random()*1500 : 50+Math.random()*90;
+  await sleep(ms);
+  // ghi vào FS mô phỏng → mở lại thấy nội dung mới
+  const node=nodeAt(path); if(node) node.content=code.value;
+  S.dirty.delete(path); S.waited+=Math.round(performance.now()-t0); updateMetrics();
+  overlay.classList.remove('on');
+  setConn(false);
+  toast('Đã lưu '+path+' trong '+Math.round(ms)+' ms — file tạm .tmp đã rename thành công, permission + mtime giữ nguyên','ok',3400);
+}
+code.addEventListener('keydown', e=>{
+  if((e.ctrlKey||e.metaKey) && e.key==='s'){ e.preventDefault(); saveFile(); }
+});
+
+/* ══════════ Context menu ══════════ */
+const ctx=$('#ctx');
+function showCtx(e, path, node){
+  ctx.innerHTML='';
+  const item=(label,key,fn,cls='')=>{
+    const d=document.createElement('div'); d.className='ci '+cls;
+    d.innerHTML='<span>'+label+'</span>'+(key?'<span class="k">'+key+'</span>':'');
+    d.onclick=()=>{ ctx.style.display='none'; fn(); };
+    ctx.appendChild(d);
+  };
+  if(node.type==='file'){
+    item('Open','', ()=>openFile(path));
+  } else {
+    item('Expand / Collapse','', ()=>toggleDir(path));
+  }
+  item('Rename','F2', ()=>{
+    const nn=prompt('Tên mới cho '+node.name+':', node.name);
+    if(!nn || nn===node.name) return;
+    const oldPath=path; const newPath=pathJoin(path.split('/').slice(0,-1).join('/')||'~', nn);
+    node.name=nn;
+    if(S.mode==='pool'){ // invalidation: path cũ hết hợp lệ
+      S.cacheListed.forEach(p=>{});
+      S.tabs=S.tabs.map(t=>t===oldPath?newPath:t);
+    }
+    toast('Đã rename → '+newPath+' (1 RTT — invalidates cache thư mục chứa)','ok',2600);
+    renderTree(); renderTabs();
+  });
+  item('Download về local','', ()=>toast('Đã tải '+node.name+' về Downloads (mô phỏng — chạy qua SFTP pipeline)','ok',2600));
+  ctx.appendChild(document.createElement('hr'));
+  item('Delete','⌫', ()=>{
+    if(!confirm('Xoá '+path+'?')) return;
+    const parent=nodeAt(path.split('/').slice(0,-1).join('/')||'~');
+    parent.children=parent.children.filter(c=>c!==node);
+    toast('Đã xoá '+path+' — invalidates cache thư mục cha','warn',2400);
+    renderTree();
+  }, 'danger');
+  ctx.style.display='block';
+  ctx.style.left=Math.min(e.clientX, innerWidth-200)+'px';
+  ctx.style.top=Math.min(e.clientY, innerHeight-220)+'px';
+}
+document.addEventListener('click', ()=>ctx.style.display='none');
+document.addEventListener('keydown', e=>{
+  if(e.key==='F5' && document.querySelector('#proto.on')){ e.preventDefault(); refresh(); }
+  if(e.key==='F2' && S.selected){ const seg=S.selected.split('/'); const node=nodeAt(seg.slice(0,-1).join('/')||'~')?.children.find(c=>pathJoin(seg.slice(0,-1).join('/')||'~',c.name)===S.selected); if(node) showCtx({clientX:300,clientY:200,preventDefault(){}}, S.selected, node); }
+});
+
+/* ══════════ New file / folder ══════════ */
+async function createNew(type){
+  const cwd=S.crumbs[S.crumbs.length-1];
+  const name=prompt(type==='file'?'Tên file mới:':'Tên thư mục mới:'); if(!name) return;
+  overlayMsg('Đang tạo '+(type==='file'?'file':'thư mục')+'…');
+  const ms=S.mode==='current'?600+Math.random()*900:40+Math.random()*40;
+  await sleep(ms); S.waited+=ms; updateMetrics();
+  const parent=nodeAt(cwd);
+  parent.children.push(type==='file'?F(name,'0 B',''):D(name,[]));
+  hideOverlay();
+  if(S.mode==='pool') S.cacheListed.delete(cwd);
+  toast('Đã tạo '+pathJoin(cwd,name)+' — '+Math.round(ms)+' ms','ok',2200);
+  renderTree();
+}
+$('#btnNewFile').onclick=()=>createNew('file');
+$('#btnNewDir').onclick=()=>createNew('dir');
+
+function overlayMsg(m){ overlay.classList.add('on'); $('#edmsg').textContent=m; }
+function hideOverlay(){ overlay.classList.remove('on'); }
+
+/* ══════════ Chuyển chế độ ══════════ */
+$('#modeCurrent').onclick=()=>{
+  S.mode='current';
+  $('#modeCurrent').classList.add('on'); $('#modePool').classList.remove('on');
+  S.cacheListed.clear(); S.cacheOpen.clear();
+  toast('Chế độ HIỆN TẾ: mỗi thao tác mở một SSH connection mới. Thử mở src/ rồi main.rs để cảm nhận.','warn',4200);
+};
+$('#modePool').onclick=()=>{
+  S.mode='pool';
+  $('#modePool').classList.add('on'); $('#modeCurrent').classList.remove('on');
+  toast('Chế độ ĐỀ XUẤT: persistent pool + cache. Mở lại các thư mục/file vừa rồi — sẽ là 0 ms.','ok',4200);
+};
+
+/* ══════════ Tabs tài liệu ══════════ */
+document.querySelectorAll('#doctabs button').forEach(b=>{
+  b.onclick=()=>{
+    document.querySelectorAll('#doctabs button').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');
+    document.querySelectorAll('.view').forEach(v=>v.classList.remove('on'));
+    document.getElementById(b.dataset.v).classList.add('on');
+  };
+});
+
+/* khởi tạo */
+renderTree(); renderTabs(); updateMetrics();
+</script>
+</body>
+</html>

@@ -23,6 +23,7 @@ use russh_sftp::protocol::{
     Status, StatusCode, Version,
 };
 use russh_sftp::server::Handler as SftpHandler;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -31,11 +32,14 @@ struct FakeRemote {
     sessions: Arc<Mutex<HashSet<String>>>,
     sftp_root: PathBuf,
     echo_addr: SocketAddr,
+    /// Number of TCP/SSH connections accepted (pool reuse assertions).
+    conns: Arc<AtomicUsize>,
 }
 
 impl server::Server for FakeRemote {
     type Handler = FakeConn;
     fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self::Handler {
+        self.conns.fetch_add(1, Ordering::SeqCst);
         FakeConn {
             sessions: self.sessions.clone(),
             sftp_root: self.sftp_root.clone(),
@@ -164,7 +168,9 @@ impl server::Handler for FakeConn {
                 stream,
                 FakeSftp {
                     root,
+                    dirs: HashMap::new(),
                     listed: HashSet::new(),
+                    next_handle: 1,
                 },
             )
             .await;
@@ -255,7 +261,11 @@ impl server::Handler for FakeConn {
 
 struct FakeSftp {
     root: PathBuf,
-    listed: HashSet<String>,
+    /// Open directory handles: handle id → remote path.
+    dirs: HashMap<u64, String>,
+    /// Directory handles that already returned their listing (EOF on re-read).
+    listed: HashSet<u64>,
+    next_handle: u64,
 }
 
 impl FakeSftp {
@@ -269,29 +279,15 @@ impl FakeSftp {
         }
         out
     }
-    #[allow(dead_code)]
-    async fn setstat(
-        &mut self,
-        id: u32,
-        _path: SftpString,
-        _attrs: FileAttributes,
-    ) -> Result<Status, anyhow::Error> {
-        Ok(Self::ok(id))
-    }
-
-    #[allow(dead_code)]
-    async fn symlink(
-        &mut self,
-        id: u32,
-        _linkpath: SftpString,
-        _targetpath: SftpString,
-    ) -> Result<Status, anyhow::Error> {
-        Ok(Self::ok(id))
-    }
 
     fn attr(meta: &std::fs::Metadata) -> FileAttributes {
         let mut a = FileAttributes::empty();
         a.size = Some(meta.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            a.permissions = Some(meta.permissions().mode());
+        }
         a.set_type(if meta.is_dir() {
             FileMode::DIR
         } else {
@@ -323,7 +319,11 @@ impl SftpHandler for FakeSftp {
         Ok(Version::new())
     }
 
-    async fn close(&mut self, id: u32, _handle: SftpHandle) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        if let Ok(n) = String::from_utf8_lossy(handle.as_bytes()).parse::<u64>() {
+            self.dirs.remove(&n);
+            self.listed.remove(&n);
+        }
         Ok(Self::ok(id))
     }
 
@@ -338,17 +338,27 @@ impl SftpHandler for FakeSftp {
         if !self.local(path.to_string()).is_dir() {
             return Err(StatusCode::NoSuchFile);
         }
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.dirs.insert(handle, path.to_string());
         Ok(Handle {
             id,
-            handle: path.into(),
+            handle: handle.to_string().into(),
         })
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
-        let remote = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        if !self.listed.insert(remote.clone()) {
+        let handle_id = String::from_utf8_lossy(handle.as_bytes())
+            .parse::<u64>()
+            .map_err(|_| StatusCode::Failure)?;
+        if !self.listed.insert(handle_id) {
             return Err(StatusCode::Eof);
         }
+        let remote = self
+            .dirs
+            .get(&handle_id)
+            .cloned()
+            .ok_or(StatusCode::Failure)?;
         let dir = self.local(&remote);
         let mut files = Vec::new();
         for entry in std::fs::read_dir(&dir).map_err(|_| StatusCode::NoSuchFile)? {
@@ -473,6 +483,41 @@ impl SftpHandler for FakeSftp {
             attrs: Self::attr(&meta),
         })
     }
+
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        #[cfg(unix)]
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            let local = self.local(path.to_string());
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|_| StatusCode::Failure)?;
+        }
+        #[cfg(not(unix))]
+        let _ = (path, attrs);
+        Ok(Self::ok(id))
+    }
+
+    async fn symlink(
+        &mut self,
+        id: u32,
+        linkpath: SftpString,
+        targetpath: SftpString,
+    ) -> Result<Status, Self::Error> {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            self.local(targetpath.to_string()),
+            self.local(linkpath.to_string()),
+        )
+        .map_err(|_| StatusCode::Failure)?;
+        #[cfg(not(unix))]
+        let _ = (linkpath, targetpath);
+        Ok(Self::ok(id))
+    }
 }
 
 fn free_port() -> u16 {
@@ -550,6 +595,7 @@ async fn remote_tools_over_real_ssh() {
         sessions: sessions.clone(),
         sftp_root: sftp_root.clone(),
         echo_addr,
+        conns: Arc::new(AtomicUsize::new(0)),
     };
     tokio::spawn(async move {
         let _ = state.run_on_socket(cfg, &socket).await;
@@ -782,6 +828,7 @@ async fn remote_tools_over_real_ssh() {
         sessions: Arc::new(Mutex::new(HashSet::new())),
         sftp_root: sftp_root.clone(),
         echo_addr: final_addr,
+        conns: Arc::new(AtomicUsize::new(0)),
     };
     let jump_cfg = Arc::new(server::Config {
         keys: vec![PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap()],
@@ -840,4 +887,145 @@ async fn remote_tools_over_real_ssh() {
     );
     assert_eq!(jumped.exit_code, Some(0));
     jump_task.abort();
+}
+
+/// Persistent SFTP pool: one SSH connection serves every operation, listings
+/// are cached and invalidated by mutations, and `write_atomic` swaps content
+/// via `.deckterm.tmp` + rename while preserving permissions.
+#[tokio::test]
+async fn sftp_pool_reuses_connection_caches_and_saves_atomically() {
+    let known =
+        std::env::temp_dir().join(format!("deckterm_sftp_pool_known_{}", std::process::id()));
+    let _ = std::fs::remove_file(&known);
+    let old_kh = std::env::var("DECKTERM_KNOWN_HOSTS").ok();
+    unsafe {
+        std::env::set_var("DECKTERM_KNOWN_HOSTS", &known);
+    }
+
+    let sftp_root = std::env::temp_dir().join(format!("deckterm-sftp-pool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sftp_root);
+    std::fs::create_dir_all(sftp_root.join("sub")).unwrap();
+    std::fs::write(sftp_root.join("hello.txt"), b"remote hello\n").unwrap();
+
+    let conns = Arc::new(AtomicUsize::new(0));
+    let port = free_port();
+    let cfg = Arc::new(server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut state = FakeRemote {
+        sessions: Arc::new(Mutex::new(HashSet::new())),
+        sftp_root: sftp_root.clone(),
+        echo_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        conns: conns.clone(),
+    };
+    let server_task = tokio::spawn(async move {
+        let _ = state.run_on_socket(cfg, &socket).await;
+    });
+
+    let p = profile(port);
+    transfer::reset_connection(&p);
+
+    // 1. Two fresh listings of the same directory share one connection.
+    let first = transfer::list(&p, ".").await.expect("list home");
+    assert!(first.iter().any(|e| e.name == "hello.txt"));
+    let second = transfer::list(&p, ".")
+        .await
+        .expect("re-list on same session");
+    assert_eq!(first, second);
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        1,
+        "pool must reuse one connection"
+    );
+
+    // 2. Cached listing is served without touching the network.
+    let cached = transfer::list_cached(&p, ".").await.expect("cached list");
+    assert!(cached.cache_hit);
+    assert_eq!(cached.entries, first);
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+    // 3. Invalidation forces a cache miss, still on the same connection.
+    transfer::invalidate_dir(&p, ".");
+    let miss = transfer::list_cached(&p, ".").await.expect("cache miss");
+    assert!(!miss.cache_hit);
+    assert_eq!(miss.entries, first);
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+    // 4. Round-trip measurement uses the pooled connection.
+    let rtt = transfer::rtt_ms(&p).await.expect("rtt");
+    assert!(rtt < 5_000, "rtt should be small on loopback: {rtt} ms");
+    assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+    // 5. Atomic save: content swapped, tmp file gone, permissions preserved,
+    //    parent directory cache invalidated.
+    let target = sftp_root.join("hello.txt");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _ = transfer::list(&p, ".").await.unwrap();
+    assert!(transfer::cached_dir_count(&p) >= 1);
+    transfer::write_atomic(&p, "hello.txt", b"updated body\n")
+        .await
+        .expect("atomic write");
+    assert_eq!(std::fs::read(&target).unwrap(), b"updated body\n");
+    assert!(
+        !sftp_root.join("hello.txt.deckterm.tmp").exists(),
+        "temporary file must be renamed away"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "permissions preserved by atomic write");
+    }
+    assert_eq!(
+        transfer::cached_dir_count(&p),
+        0,
+        "write invalidates the parent directory cache"
+    );
+    let after = transfer::list_cached(&p, ".")
+        .await
+        .expect("list after save");
+    assert!(!after.cache_hit);
+    assert_eq!(
+        transfer::read(&p, "hello.txt").await.expect("read back"),
+        b"updated body\n"
+    );
+
+    // 6. Nested directory operations reuse the same connection as well.
+    transfer::create_dir(&p, "/created").await.unwrap();
+    transfer::rename(&p, "/created", "/renamed").await.unwrap();
+    transfer::remove_dir(&p, "/renamed").await.unwrap();
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        1,
+        "every op above ran on the single pooled connection"
+    );
+
+    // 7. Resetting the pool forces exactly one fresh dial on the next op.
+    transfer::reset_connection(&p);
+    let _ = transfer::list(&p, ".").await.expect("list after reset");
+    assert_eq!(
+        conns.load(Ordering::SeqCst),
+        2,
+        "reset_connection closes the pooled session; next op reconnects once"
+    );
+
+    server_task.abort();
+    match &old_kh {
+        Some(v) => unsafe {
+            std::env::set_var("DECKTERM_KNOWN_HOSTS", v);
+        },
+        None => unsafe {
+            std::env::remove_var("DECKTERM_KNOWN_HOSTS");
+        },
+    }
+    let _ = std::fs::remove_file(&known);
+    let _ = std::fs::remove_dir_all(&sftp_root);
 }

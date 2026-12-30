@@ -1010,6 +1010,7 @@ fn action_icon(action: UiAction) -> Icon {
         UiAction::ToggleShortcuts => Icon::Keyboard,
         UiAction::OpenSettings => Icon::Settings,
         UiAction::OpenFiles => Icon::Folder,
+        UiAction::ToggleExplorer => Icon::Folder,
         UiAction::OpenTunnels | UiAction::OpenTunnel(_) => Icon::Link,
         UiAction::OpenMonitor => Icon::Activity,
         UiAction::OpenKnownHosts => Icon::Shield,
@@ -1099,6 +1100,8 @@ enum UiAction {
     OpenSettings,
     OpenSearch,
     OpenFiles,
+    /// Show/hide the remote file explorer + editor panels.
+    ToggleExplorer,
     OpenTunnels,
     OpenMonitor,
     OpenKnownHosts,
@@ -1391,6 +1394,429 @@ fn validate_settings(s: &AppSettings) -> Option<(SettingsTab, String)> {
         }
     }
     None
+}
+
+/// One open remote file in the explorer editor.
+struct EditorTab {
+    path: String,
+    name: String,
+    text: String,
+    saved_text: String,
+    loading: bool,
+    error: Option<String>,
+}
+
+/// Background result from an explorer task (persistent SFTP pool).
+enum ExplorerMsg {
+    Listed {
+        path: String,
+        entries: Vec<RemoteEntry>,
+        cache_hit: bool,
+        ms: u64,
+    },
+    Opened {
+        path: String,
+        text: String,
+        ms: u64,
+    },
+    Saved {
+        path: String,
+        text: String,
+        ms: u64,
+    },
+    Done {
+        message: String,
+        refresh: Vec<String>,
+    },
+    Failed {
+        path: String,
+        what: String,
+        error: String,
+    },
+    Rtt(u64),
+}
+
+/// Pending confirmation/input modal of the explorer panel.
+enum ExplorerModal {
+    Rename {
+        path: String,
+        name: String,
+    },
+    Create {
+        dir: String,
+        name: String,
+        is_dir: bool,
+    },
+    Delete {
+        path: String,
+        is_dir: bool,
+    },
+    CloseTab {
+        idx: usize,
+    },
+}
+
+/// Remote file explorer + editor state, backed by the persistent SFTP pool in
+/// [`crate::transfer`]. Listings and file contents arrive through one shared
+/// channel polled in [`GuiApp::poll_explorer`].
+struct ExplorerUi {
+    open: bool,
+    profile: Option<usize>,
+    root: String,
+    expanded: HashSet<String>,
+    dirs: HashMap<String, Vec<RemoteEntry>>,
+    loading: HashSet<String>,
+    errors: HashMap<String, String>,
+    selected: Option<String>,
+    filter: String,
+    tabs: Vec<EditorTab>,
+    active: Option<usize>,
+    tx: std::sync::mpsc::Sender<ExplorerMsg>,
+    rx: std::sync::mpsc::Receiver<ExplorerMsg>,
+    notice: Option<(String, Instant)>,
+    rtt_ms: Option<u64>,
+    modal: Option<ExplorerModal>,
+}
+
+impl ExplorerUi {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self {
+            open: false,
+            profile: None,
+            root: String::new(),
+            expanded: HashSet::new(),
+            dirs: HashMap::new(),
+            loading: HashSet::new(),
+            errors: HashMap::new(),
+            selected: None,
+            filter: String::new(),
+            tabs: Vec::new(),
+            active: None,
+            tx,
+            rx,
+            notice: None,
+            rtt_ms: None,
+            modal: None,
+        }
+    }
+}
+
+/// UI intent collected while drawing the explorer/editor panels.
+enum ExplorerAct {
+    ToggleDir(String),
+    ListDir(String),
+    OpenFile(String),
+    ReloadTab(usize),
+    Refresh,
+    ProbeRtt,
+    Save,
+    SelectTab(usize),
+    CloseTab(usize),
+    SetProfile(usize),
+    SetModal(ExplorerModal),
+    ConfirmModal,
+    CancelModal,
+    Download(String, String, bool),
+    ClosePanel,
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Recursively draw one directory level of the explorer tree. Entries are
+/// temporarily taken out of the cache map so the recursion can borrow it.
+fn draw_explorer_dir(
+    ui: &mut egui::Ui,
+    ex: &mut ExplorerUi,
+    path: &str,
+    depth: usize,
+    filter: &str,
+    acts: &mut Vec<ExplorerAct>,
+) {
+    if depth > 0 && !ex.expanded.contains(path) {
+        return;
+    }
+    let entries = ex.dirs.remove(path);
+    let loading = ex.loading.contains(path);
+    let error = ex.errors.get(path).cloned();
+    if let Some(err) = &error {
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 12.0);
+            ui.label(
+                RichText::new(format!("⚠ {err}"))
+                    .size(11.0)
+                    .color(red_color()),
+            );
+            if ui.small_button("Retry").clicked() {
+                acts.push(ExplorerAct::ListDir(path.to_string()));
+            }
+        });
+    }
+    if entries.is_none() && !loading && error.is_none() && ex.expanded.contains(path) {
+        acts.push(ExplorerAct::ListDir(path.to_string()));
+    }
+    if loading {
+        ui.horizontal(|ui| {
+            ui.add_space(depth as f32 * 12.0 + 4.0);
+            ui.spinner();
+            ui.label(RichText::new("Listing…").size(11.0).color(text_faint()));
+        });
+    }
+    if let Some(entries) = entries {
+        for entry in &entries {
+            let is_dir = entry.is_dir;
+            let expanded = is_dir && ex.expanded.contains(&entry.path);
+            if !filter.is_empty() && !is_dir && !entry.name.to_lowercase().contains(filter) {
+                continue;
+            }
+            let icon = if is_dir {
+                if expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                }
+            } else {
+                Icon::File
+            };
+            let mut row_act: Option<ExplorerAct> = None;
+            ui.horizontal(|ui| {
+                ui.add_space(depth as f32 * 12.0);
+                let selected = ex.selected.as_deref() == Some(entry.path.as_str());
+                let label = if is_dir {
+                    entry.name.clone()
+                } else {
+                    format!("{}  {}", entry.name, human_size(entry.size))
+                };
+                let resp = ui
+                    .horizontal(|ui| {
+                        icons::icon(ui, icon, 12.0, text_faint());
+                        ui.selectable_label(
+                            selected,
+                            RichText::new(label).size(12.0).color(text_color()),
+                        )
+                    })
+                    .inner;
+                if resp.clicked() {
+                    ex.selected = Some(entry.path.clone());
+                }
+                if resp.double_clicked() {
+                    if is_dir {
+                        row_act = Some(ExplorerAct::ToggleDir(entry.path.clone()));
+                    } else {
+                        row_act = Some(ExplorerAct::OpenFile(entry.path.clone()));
+                    }
+                }
+                let target_dir = if is_dir {
+                    entry.path.clone()
+                } else {
+                    transfer::parent_path(&entry.path)
+                };
+                resp.context_menu(|ui| {
+                    if is_dir {
+                        if ui
+                            .button(if expanded { "Collapse" } else { "Expand" })
+                            .clicked()
+                        {
+                            row_act = Some(ExplorerAct::ToggleDir(entry.path.clone()));
+                            ui.close_menu();
+                        }
+                    } else if ui.button("Open in editor").clicked() {
+                        row_act = Some(ExplorerAct::OpenFile(entry.path.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button("New file here…").clicked() {
+                        row_act = Some(ExplorerAct::SetModal(ExplorerModal::Create {
+                            dir: target_dir.clone(),
+                            name: String::new(),
+                            is_dir: false,
+                        }));
+                        ui.close_menu();
+                    }
+                    if ui.button("New folder here…").clicked() {
+                        row_act = Some(ExplorerAct::SetModal(ExplorerModal::Create {
+                            dir: target_dir.clone(),
+                            name: String::new(),
+                            is_dir: true,
+                        }));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Rename…").clicked() {
+                        row_act = Some(ExplorerAct::SetModal(ExplorerModal::Rename {
+                            path: entry.path.clone(),
+                            name: entry.name.clone(),
+                        }));
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete…").clicked() {
+                        row_act = Some(ExplorerAct::SetModal(ExplorerModal::Delete {
+                            path: entry.path.clone(),
+                            is_dir,
+                        }));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(if is_dir {
+                            "Download folder to local…"
+                        } else {
+                            "Download to local…"
+                        })
+                        .clicked()
+                    {
+                        row_act = Some(ExplorerAct::Download(
+                            entry.path.clone(),
+                            entry.name.clone(),
+                            is_dir,
+                        ));
+                        ui.close_menu();
+                    }
+                });
+            });
+            if let Some(act) = row_act {
+                acts.push(act);
+            }
+            if is_dir && expanded {
+                draw_explorer_dir(ui, ex, &entry.path, depth + 1, filter, acts);
+            }
+        }
+        ex.dirs.insert(path.to_string(), entries);
+    }
+}
+
+/// Small centred modal windows for rename / create / delete / close-dirty-tab.
+fn draw_explorer_modal(ctx: &egui::Context, ex: &mut ExplorerUi, acts: &mut Vec<ExplorerAct>) {
+    let Some(modal) = ex.modal.as_mut() else {
+        return;
+    };
+    let mut confirm = false;
+    let mut cancel = false;
+    match modal {
+        ExplorerModal::Rename { path, name } => {
+            egui::Window::new("Rename remote item")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(path.as_str()).size(11.0).color(text_dim()));
+                    let resp = ui.add(egui::TextEdit::singleline(name).desired_width(280.0));
+                    if !resp.has_focus() {
+                        resp.request_focus();
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        confirm = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if btn_primary(ui, Icon::Check, "Rename").clicked() {
+                            confirm = true;
+                        }
+                        if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+        ExplorerModal::Create { dir, name, is_dir } => {
+            egui::Window::new(if *is_dir {
+                "New remote folder"
+            } else {
+                "New remote file"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("in {dir}"))
+                        .size(11.0)
+                        .color(text_dim()),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(name)
+                        .hint_text("name")
+                        .desired_width(280.0),
+                );
+                if !resp.has_focus() {
+                    resp.request_focus();
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    confirm = true;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if btn_primary(ui, Icon::Check, "Create").clicked() {
+                        confirm = true;
+                    }
+                    if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        }
+        ExplorerModal::Delete { path, is_dir } => {
+            egui::Window::new("Delete remote item")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(if *is_dir {
+                            format!("Delete folder {path} and everything inside?")
+                        } else {
+                            format!("Delete file {path}?")
+                        })
+                        .size(12.0)
+                        .color(text_color()),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if btn_primary(ui, Icon::Trash, "Delete").clicked() {
+                            confirm = true;
+                        }
+                        if btn_secondary(ui, Icon::Close, "Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+        ExplorerModal::CloseTab { .. } => {
+            egui::Window::new("Unsaved changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("This file has unsaved changes. Close and discard them?")
+                            .size(12.0)
+                            .color(text_color()),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if btn_primary(ui, Icon::Close, "Discard").clicked() {
+                            confirm = true;
+                        }
+                        if btn_secondary(ui, Icon::Save, "Keep editing").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+    }
+    if confirm {
+        acts.push(ExplorerAct::ConfirmModal);
+    }
+    if cancel {
+        acts.push(ExplorerAct::CancelModal);
+    }
 }
 
 struct ToolsUi {
@@ -1784,6 +2210,22 @@ fn shortcut_sections(
             ],
         ),
         (
+            "Remote files & editor",
+            vec![
+                ("Ctrl+Shift+O", "Show / hide remote file explorer"),
+                ("Double-click", "Open file in the editor / expand folder"),
+                (
+                    "Ctrl+S in editor",
+                    "Save file (atomic rename, permissions kept)",
+                ),
+                ("F5 in explorer", "Refresh listings (invalidate cache)"),
+                (
+                    "Right-click row",
+                    "Rename · Delete · Download · New file/folder",
+                ),
+            ],
+        ),
+        (
             "Panes",
             vec![
                 ("Ctrl+Shift+D", "Split focused pane side-by-side"),
@@ -2132,6 +2574,8 @@ pub struct GuiApp {
     font_sizes: HashMap<String, f32>,
     /// Tools dialogs and background state.
     tools: ToolsUi,
+    /// Remote file explorer + editor (persistent SFTP pool).
+    explorer: ExplorerUi,
     /// Transient status-bar notice (import result, log export path).
     notice: Option<(String, Instant)>,
     /// Last active session scrolled into view in the tab strip.
@@ -2216,6 +2660,7 @@ impl GuiApp {
             tunnel_stops: HashMap::new(),
             font_sizes,
             tools: ToolsUi::default(),
+            explorer: ExplorerUi::new(),
             notice: None,
             last_tab_scroll_active: None,
             last_activity: Instant::now(),
@@ -3647,6 +4092,7 @@ impl GuiApp {
             open_history: bool,
             split_side: bool,
             split_down: bool,
+            toggle_explorer: bool,
             restore: bool,
             zoom: bool,
             select: Option<usize>,
@@ -3690,6 +4136,7 @@ impl GuiApp {
                 open_history: ctrl && shift && i.key_pressed(egui::Key::H),
                 split_side: ctrl && shift && i.key_pressed(egui::Key::D),
                 split_down: ctrl && shift && i.key_pressed(egui::Key::E),
+                toggle_explorer: ctrl && shift && i.key_pressed(egui::Key::O),
                 restore: ctrl && shift && i.key_pressed(egui::Key::R),
                 zoom: alt && !ctrl && !shift && i.key_pressed(egui::Key::Enter),
                 select,
@@ -3751,6 +4198,9 @@ impl GuiApp {
         }
         if sc.split_down {
             self.split_focused(SplitDir::Horizontal);
+        }
+        if sc.toggle_explorer {
+            self.toggle_explorer();
         }
         if sc.restore {
             self.restore_workspace();
@@ -4341,8 +4791,9 @@ impl GuiApp {
                     modifiers,
                     ..
                 } => {
-                    let reserved = is_reserved_shortcut(key, modifiers)
-                        && (key != egui::Key::F9 || self.settings.voice_enabled);
+                    let reserved = (is_reserved_shortcut(key, modifiers)
+                        && (key != egui::Key::F9 || self.settings.voice_enabled))
+                        || (key == egui::Key::F5 && self.explorer.open);
                     if reserved {
                         continue;
                     }
@@ -5520,6 +5971,7 @@ impl GuiApp {
     }
 
     fn poll_tools(&mut self) {
+        self.poll_explorer();
         if let Some(rx) = self.tools.tool_approval_rx.take() {
             loop {
                 match rx.try_recv() {
@@ -6016,6 +6468,7 @@ impl GuiApp {
                 UiAction::OpenSettings => self.open_settings_dialog(),
                 UiAction::OpenSearch => self.open_search_dialog(),
                 UiAction::OpenFiles => self.open_files_dialog(),
+                UiAction::ToggleExplorer => self.toggle_explorer(),
                 UiAction::OpenTunnels => self.open_tunnels_dialog(),
                 UiAction::OpenMonitor => self.open_monitor_dialog(),
                 UiAction::OpenKnownHosts => self.open_known_hosts_dialog(),
@@ -6445,6 +6898,11 @@ impl GuiApp {
             "Remote files (SFTP)…".into(),
             String::new(),
             UiAction::OpenFiles,
+        );
+        push(
+            "Remote files & editor".into(),
+            "Ctrl+Shift+O".into(),
+            UiAction::ToggleExplorer,
         );
         push(
             "Port forwarding (tunnels)…".into(),
@@ -7072,8 +7530,9 @@ impl GuiApp {
                             }
                         });
                         icons::menu_button(ui, Icon::Tools, "Tools", text_dim(), |ui| {
-                            let items: [(Icon, &str, UiAction); 11] = [
+                            let items: [(Icon, &str, UiAction); 12] = [
                                 (Icon::Settings, "Settings…", UiAction::OpenSettings),
+                                (Icon::Folder, "Remote files & editor", UiAction::ToggleExplorer),
                                 (Icon::Folder, "Remote files (SFTP)…", UiAction::OpenFiles),
                                 (Icon::Link, "Port forwarding…", UiAction::OpenTunnels),
                                 (Icon::Activity, "Monitoring…", UiAction::OpenMonitor),
@@ -7679,9 +8138,9 @@ impl GuiApp {
             painter_all.galley(title_pos, galley, text_color());
             let (lifecycle_text, lifecycle_color) = status_badge(&stat, closed);
             let toolbar_reserve = (if detail.starts_with("SSH") {
-                142.0
+                168.0
             } else {
-                116.0
+                142.0
             }) + if has_attention { 26.0 } else { 0.0 };
             let badge_left = title_pos.x + title_w + 10.0;
             let max_badge_right = header.right() - toolbar_reserve;
@@ -7814,6 +8273,11 @@ impl GuiApp {
                     Icon::SplitVertical,
                     "Split side-by-side (Ctrl+Shift+D)",
                     UiAction::SplitPane(id, SplitDir::Vertical),
+                ),
+                (
+                    Icon::Folder,
+                    "Remote files & editor (Ctrl+Shift+O)",
+                    UiAction::ToggleExplorer,
                 ),
             ];
             if detail.starts_with("SSH") {
@@ -8369,6 +8833,906 @@ impl GuiApp {
             Some(false) => self.confirm_delete = None,
             None => {}
         }
+    }
+
+    // ─────────────────── Remote file explorer & editor ───────────────────
+
+    fn explorer_profile(&self) -> Option<(usize, Profile)> {
+        self.remote_profile(self.explorer.profile)
+    }
+
+    /// Initial explorer root: the profile's `start_dir` when set (`~/x` → `x`,
+    /// absolute stays absolute), otherwise `"."` (the SFTP home directory).
+    fn explorer_root(profile: &Profile) -> String {
+        match profile.start_dir.as_deref().map(str::trim) {
+            Some(dir) if !dir.is_empty() => {
+                if dir == "~" {
+                    ".".into()
+                } else if let Some(rest) = dir.strip_prefix("~/") {
+                    if rest.is_empty() {
+                        ".".into()
+                    } else {
+                        transfer::normalize_path(rest)
+                    }
+                } else {
+                    transfer::normalize_path(dir)
+                }
+            }
+            _ => ".".into(),
+        }
+    }
+
+    fn toggle_explorer(&mut self) {
+        self.explorer.open = !self.explorer.open;
+        if !self.explorer.open {
+            return;
+        }
+        if self.explorer.profile.is_none() {
+            self.explorer.profile = self.remote_profile(None).map(|(i, _)| i);
+        }
+        if let Some((_, profile)) = self.explorer_profile() {
+            if self.explorer.root.is_empty() {
+                self.explorer.root = Self::explorer_root(&profile);
+            }
+            let root = self.explorer.root.clone();
+            self.explorer.expanded.insert(root.clone());
+            if !self.explorer.dirs.contains_key(&root) && !self.explorer.loading.contains(&root) {
+                self.explorer_list_dir(root);
+            }
+            self.explorer_probe_rtt();
+        }
+    }
+
+    fn explorer_list_dir(&mut self, path: String) {
+        let Some((_, profile)) = self.explorer_profile() else {
+            self.explorer
+                .errors
+                .insert(path, "No SSH profile configured.".into());
+            return;
+        };
+        if self.explorer.loading.contains(&path) {
+            return;
+        }
+        self.explorer.loading.insert(path.clone());
+        let tx = self.explorer.tx.clone();
+        self.rt.spawn(async move {
+            let started = Instant::now();
+            let msg = match transfer::list_cached(&profile, &path).await {
+                Ok(list) => ExplorerMsg::Listed {
+                    path,
+                    entries: list.entries,
+                    cache_hit: list.cache_hit,
+                    ms: started.elapsed().as_millis() as u64,
+                },
+                Err(e) => ExplorerMsg::Failed {
+                    path,
+                    what: "list".into(),
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn explorer_refresh(&mut self) {
+        let Some((_, profile)) = self.explorer_profile() else {
+            return;
+        };
+        transfer::invalidate_all(&profile);
+        self.explorer.errors.clear();
+        let root = self.explorer.root.clone();
+        if root.is_empty() {
+            return;
+        }
+        let mut paths: Vec<String> = vec![root.clone()];
+        for p in self.explorer.expanded.iter() {
+            if p != &root {
+                paths.push(p.clone());
+            }
+        }
+        for p in paths {
+            self.explorer_list_dir(p);
+        }
+        self.explorer_probe_rtt();
+    }
+
+    fn explorer_probe_rtt(&mut self) {
+        let Some((_, profile)) = self.explorer_profile() else {
+            return;
+        };
+        let tx = self.explorer.tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(ms) = transfer::rtt_ms(&profile).await {
+                let _ = tx.send(ExplorerMsg::Rtt(ms));
+            }
+        });
+    }
+
+    const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
+
+    /// Spawn a background read of `path` into its editor tab.
+    fn explorer_spawn_read(&self, profile: Profile, path: String) {
+        let tx = self.explorer.tx.clone();
+        self.rt.spawn(async move {
+            let started = Instant::now();
+            let msg = match transfer::read(&profile, &path).await {
+                Ok(data) if data.len() as u64 > Self::MAX_EDIT_BYTES => ExplorerMsg::Failed {
+                    path,
+                    what: "open".into(),
+                    error: "File is larger than the 10 MB editor limit.".into(),
+                },
+                Ok(data) => {
+                    if data.iter().take(4096).any(|&b| b == 0) {
+                        ExplorerMsg::Failed {
+                            path,
+                            what: "open".into(),
+                            error: "Binary file — use the Files tool to download it.".into(),
+                        }
+                    } else {
+                        match String::from_utf8(data) {
+                            Ok(text) => ExplorerMsg::Opened {
+                                path,
+                                text,
+                                ms: started.elapsed().as_millis() as u64,
+                            },
+                            Err(_) => ExplorerMsg::Failed {
+                                path,
+                                what: "open".into(),
+                                error: "File is not valid UTF-8.".into(),
+                            },
+                        }
+                    }
+                }
+                Err(e) => ExplorerMsg::Failed {
+                    path,
+                    what: "open".into(),
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn explorer_open_file(&mut self, path: String) {
+        if let Some(idx) = self.explorer.tabs.iter().position(|t| t.path == path) {
+            self.explorer.active = Some(idx);
+            return;
+        }
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let size = self
+            .explorer
+            .dirs
+            .values()
+            .flatten()
+            .find(|e| e.path == path)
+            .map(|e| e.size);
+        if size.is_some_and(|s| s > Self::MAX_EDIT_BYTES) {
+            self.explorer.tabs.push(EditorTab {
+                path,
+                name,
+                text: String::new(),
+                saved_text: String::new(),
+                loading: false,
+                error: Some(format!(
+                    "File is {} — the editor limit is 10 MB.",
+                    human_size(size.unwrap_or(0))
+                )),
+            });
+            self.explorer.active = Some(self.explorer.tabs.len() - 1);
+            return;
+        }
+        let Some((_, profile)) = self.explorer_profile() else {
+            return;
+        };
+        self.explorer.tabs.push(EditorTab {
+            path: path.clone(),
+            name,
+            text: String::new(),
+            saved_text: String::new(),
+            loading: true,
+            error: None,
+        });
+        self.explorer.active = Some(self.explorer.tabs.len() - 1);
+        self.explorer_spawn_read(profile, path);
+    }
+
+    fn explorer_reload_tab(&mut self, idx: usize) {
+        let Some(tab) = self.explorer.tabs.get(idx) else {
+            return;
+        };
+        let path = tab.path.clone();
+        let Some((_, profile)) = self.explorer_profile() else {
+            return;
+        };
+        if let Some(tab) = self.explorer.tabs.get_mut(idx) {
+            tab.loading = true;
+            tab.error = None;
+        }
+        self.explorer_spawn_read(profile, path);
+    }
+
+    fn explorer_save_active(&mut self) {
+        let Some(idx) = self.explorer.active else {
+            return;
+        };
+        let Some(tab) = self.explorer.tabs.get(idx) else {
+            return;
+        };
+        if tab.loading || tab.error.is_some() || tab.text == tab.saved_text {
+            return;
+        }
+        let Some((_, profile)) = self.explorer_profile() else {
+            return;
+        };
+        let path = tab.path.clone();
+        let text = tab.text.clone();
+        let tx = self.explorer.tx.clone();
+        self.rt.spawn(async move {
+            let started = Instant::now();
+            let msg = match transfer::write_atomic(&profile, &path, text.as_bytes()).await {
+                Ok(()) => ExplorerMsg::Saved {
+                    path,
+                    text,
+                    ms: started.elapsed().as_millis() as u64,
+                },
+                Err(e) => ExplorerMsg::Failed {
+                    path,
+                    what: "save".into(),
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn close_explorer_tab(&mut self, idx: usize) {
+        if idx >= self.explorer.tabs.len() {
+            return;
+        }
+        let active = self.explorer.active.unwrap_or(0);
+        self.explorer.tabs.remove(idx);
+        let len = self.explorer.tabs.len();
+        self.explorer.active = if len == 0 {
+            None
+        } else if active == idx {
+            Some(active.min(len - 1))
+        } else if active > idx {
+            Some(active - 1)
+        } else {
+            Some(active)
+        };
+    }
+
+    fn explorer_apply_modal(&mut self) {
+        let Some(modal) = self.explorer.modal.take() else {
+            return;
+        };
+        if let ExplorerModal::CloseTab { idx } = modal {
+            self.close_explorer_tab(idx);
+            return;
+        }
+        let Some((_, profile)) = self.explorer_profile() else {
+            return;
+        };
+        match modal {
+            ExplorerModal::Rename { path, name } => {
+                let name = name.trim().to_string();
+                if name.is_empty() || name.contains('/') {
+                    return;
+                }
+                let parent = transfer::parent_path(&path);
+                let new_path = if parent == "." {
+                    name.clone()
+                } else if parent == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{parent}/{name}")
+                };
+                if new_path == path {
+                    return;
+                }
+                let prefix = format!("{path}/");
+                for tab in &mut self.explorer.tabs {
+                    if tab.path == path {
+                        tab.path = new_path.clone();
+                        tab.name = name.clone();
+                    } else if let Some(rest) = tab.path.strip_prefix(&prefix) {
+                        tab.path = format!("{new_path}/{rest}");
+                    }
+                }
+                if self.explorer.selected.as_deref() == Some(path.as_str()) {
+                    self.explorer.selected = Some(new_path.clone());
+                }
+                self.explorer
+                    .expanded
+                    .retain(|p| p != &path && !p.starts_with(&prefix));
+                self.explorer
+                    .dirs
+                    .retain(|k, _| k != &path && !k.starts_with(&prefix));
+                let refresh = vec![parent, transfer::parent_path(&new_path)];
+                let tx = self.explorer.tx.clone();
+                self.rt.spawn(async move {
+                    let msg = match transfer::rename(&profile, &path, &new_path).await {
+                        Ok(()) => ExplorerMsg::Done {
+                            message: format!("Renamed → {new_path}"),
+                            refresh,
+                        },
+                        Err(e) => ExplorerMsg::Failed {
+                            path,
+                            what: "rename".into(),
+                            error: format!("{e:#}"),
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            ExplorerModal::Create { dir, name, is_dir } => {
+                let name = name.trim().to_string();
+                if name.is_empty() || name.contains('/') {
+                    return;
+                }
+                let target = if dir == "." {
+                    name.clone()
+                } else if dir == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{dir}/{name}")
+                };
+                let tx = self.explorer.tx.clone();
+                self.rt.spawn(async move {
+                    let result = if is_dir {
+                        transfer::create_dir(&profile, &target).await
+                    } else {
+                        transfer::write_atomic(&profile, &target, b"").await
+                    };
+                    let msg = match result {
+                        Ok(()) => ExplorerMsg::Done {
+                            message: format!("Created {target}"),
+                            refresh: vec![dir],
+                        },
+                        Err(e) => ExplorerMsg::Failed {
+                            path: target,
+                            what: "create".into(),
+                            error: format!("{e:#}"),
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            ExplorerModal::Delete { path, is_dir } => {
+                let parent = transfer::parent_path(&path);
+                let prefix = format!("{path}/");
+                self.explorer
+                    .tabs
+                    .retain(|t| t.path != path && !(is_dir && t.path.starts_with(&prefix)));
+                let len = self.explorer.tabs.len();
+                self.explorer.active = if len == 0 {
+                    None
+                } else {
+                    Some(self.explorer.active.unwrap_or(0).min(len - 1))
+                };
+                self.explorer
+                    .expanded
+                    .retain(|p| p != &path && !(is_dir && p.starts_with(&prefix)));
+                self.explorer
+                    .dirs
+                    .retain(|k, _| k != &path && !(is_dir && k.starts_with(&prefix)));
+                let tx = self.explorer.tx.clone();
+                self.rt.spawn(async move {
+                    let result = if is_dir {
+                        transfer::remove_dir(&profile, &path).await
+                    } else {
+                        transfer::remove_file(&profile, &path).await
+                    };
+                    let msg = match result {
+                        Ok(()) => ExplorerMsg::Done {
+                            message: format!("Deleted {path}"),
+                            refresh: vec![parent],
+                        },
+                        Err(e) => ExplorerMsg::Failed {
+                            path,
+                            what: "delete".into(),
+                            error: format!("{e:#}"),
+                        },
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            ExplorerModal::CloseTab { .. } => {}
+        }
+    }
+
+    fn explorer_download(&mut self, path: String, name: String, is_dir: bool) {
+        let Some((_, profile)) = self.explorer_profile() else {
+            return;
+        };
+        let base = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        self.explorer.notice = Some((format!("Downloading {name}…"), Instant::now()));
+        let tx = self.explorer.tx.clone();
+        self.rt.spawn(async move {
+            let target = base.join(&name);
+            let started = Instant::now();
+            let result = if is_dir {
+                transfer::download_dir(&profile, &path, &target).await
+            } else {
+                transfer::download(&profile, &path, &target).await
+            };
+            let msg = match result {
+                Ok(bytes) => ExplorerMsg::Done {
+                    message: format!(
+                        "Downloaded {name} ({}) to {} in {} ms",
+                        human_size(bytes),
+                        target.display(),
+                        started.elapsed().as_millis()
+                    ),
+                    refresh: Vec::new(),
+                },
+                Err(e) => ExplorerMsg::Done {
+                    message: format!("Download {name} failed: {e:#}"),
+                    refresh: Vec::new(),
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn poll_explorer(&mut self) {
+        let mut inbox = Vec::new();
+        loop {
+            match self.explorer.rx.try_recv() {
+                Ok(msg) => inbox.push(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        for msg in inbox {
+            match msg {
+                ExplorerMsg::Listed {
+                    path,
+                    entries,
+                    cache_hit,
+                    ms,
+                } => {
+                    self.explorer.loading.remove(&path);
+                    self.explorer.errors.remove(&path);
+                    self.explorer.dirs.insert(path.clone(), entries);
+                    self.explorer.notice = Some((
+                        if cache_hit {
+                            format!("Listed {path} from cache — 0 ms")
+                        } else {
+                            format!("Listed {path} — {ms} ms (1 RTT)")
+                        },
+                        Instant::now(),
+                    ));
+                }
+                ExplorerMsg::Opened { path, text, ms } => {
+                    if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
+                        tab.loading = false;
+                        tab.error = None;
+                        tab.text = text.clone();
+                        tab.saved_text = text;
+                    }
+                    self.explorer.notice =
+                        Some((format!("Opened {path} — {ms} ms"), Instant::now()));
+                }
+                ExplorerMsg::Saved { path, text, ms } => {
+                    if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
+                        tab.saved_text = text;
+                    }
+                    self.explorer.notice = Some((
+                        format!("Saved {path} in {ms} ms — atomic rename, permissions kept"),
+                        Instant::now(),
+                    ));
+                }
+                ExplorerMsg::Done { message, refresh } => {
+                    self.explorer.notice = Some((message, Instant::now()));
+                    for dir in refresh {
+                        self.explorer.dirs.remove(&dir);
+                        self.explorer_list_dir(dir);
+                    }
+                }
+                ExplorerMsg::Failed { path, what, error } => match what.as_str() {
+                    "list" => {
+                        self.explorer.loading.remove(&path);
+                        self.explorer.errors.insert(path, error);
+                    }
+                    "open" => {
+                        if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
+                            tab.loading = false;
+                            tab.error = Some(error);
+                        }
+                    }
+                    _ => {
+                        self.explorer.notice =
+                            Some((format!("{what} failed: {error}"), Instant::now()));
+                    }
+                },
+                ExplorerMsg::Rtt(ms) => {
+                    self.explorer.rtt_ms = Some(ms);
+                }
+            }
+        }
+    }
+
+    fn apply_explorer_acts(&mut self, acts: Vec<ExplorerAct>) {
+        for act in acts {
+            match act {
+                ExplorerAct::ToggleDir(path) => {
+                    if self.explorer.expanded.contains(&path) {
+                        self.explorer.expanded.remove(&path);
+                    } else {
+                        self.explorer.expanded.insert(path.clone());
+                        if !self.explorer.dirs.contains_key(&path)
+                            && !self.explorer.loading.contains(&path)
+                        {
+                            self.explorer_list_dir(path);
+                        }
+                    }
+                }
+                ExplorerAct::ListDir(path) => {
+                    self.explorer.errors.remove(&path);
+                    self.explorer_list_dir(path);
+                }
+                ExplorerAct::OpenFile(path) => self.explorer_open_file(path),
+                ExplorerAct::ReloadTab(idx) => self.explorer_reload_tab(idx),
+                ExplorerAct::Refresh => self.explorer_refresh(),
+                ExplorerAct::ProbeRtt => self.explorer_probe_rtt(),
+                ExplorerAct::Save => self.explorer_save_active(),
+                ExplorerAct::SelectTab(idx) => {
+                    if idx < self.explorer.tabs.len() {
+                        self.explorer.active = Some(idx);
+                    }
+                }
+                ExplorerAct::CloseTab(idx) => {
+                    if let Some(tab) = self.explorer.tabs.get(idx) {
+                        if tab.text != tab.saved_text && tab.error.is_none() && !tab.loading {
+                            self.explorer.modal = Some(ExplorerModal::CloseTab { idx });
+                        } else {
+                            self.close_explorer_tab(idx);
+                        }
+                    }
+                }
+                ExplorerAct::SetProfile(idx) => {
+                    if self.explorer.profile != Some(idx) {
+                        self.explorer.profile = Some(idx);
+                        self.explorer.dirs.clear();
+                        self.explorer.expanded.clear();
+                        self.explorer.loading.clear();
+                        self.explorer.errors.clear();
+                        self.explorer.selected = None;
+                        self.explorer.tabs.clear();
+                        self.explorer.active = None;
+                        self.explorer.rtt_ms = None;
+                        self.explorer.root = self
+                            .explorer_profile()
+                            .map(|(_, p)| Self::explorer_root(&p))
+                            .unwrap_or_default();
+                        let root = self.explorer.root.clone();
+                        if !root.is_empty() {
+                            self.explorer.expanded.insert(root.clone());
+                            self.explorer_list_dir(root);
+                        }
+                        self.explorer_probe_rtt();
+                    }
+                }
+                ExplorerAct::SetModal(m) => self.explorer.modal = Some(m),
+                ExplorerAct::ConfirmModal => self.explorer_apply_modal(),
+                ExplorerAct::CancelModal => self.explorer.modal = None,
+                ExplorerAct::Download(path, name, is_dir) => {
+                    self.explorer_download(path, name, is_dir)
+                }
+                ExplorerAct::ClosePanel => self.explorer.open = false,
+            }
+        }
+    }
+
+    /// Left dock panel: remote directory tree with filter, context menu and
+    /// client-side cached listings.
+    fn show_explorer_panel(&mut self, ctx: &egui::Context) {
+        if !self.explorer.open {
+            return;
+        }
+        let profiles: Vec<(usize, String)> = self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.local)
+            .map(|(i, p)| (i, p.name.clone()))
+            .collect();
+        if profiles.is_empty() {
+            self.explorer.open = false;
+            return;
+        }
+        if self.explorer.profile.is_none() {
+            self.explorer.profile = Some(profiles[0].0);
+        }
+        if self.explorer.root.is_empty() {
+            if let Some((_, profile)) = self.explorer_profile() {
+                self.explorer.root = Self::explorer_root(&profile);
+                let root = self.explorer.root.clone();
+                self.explorer.expanded.insert(root.clone());
+                self.explorer_list_dir(root);
+            }
+        }
+        let mut acts: Vec<ExplorerAct> = Vec::new();
+        {
+            let ex = &mut self.explorer;
+            let root = ex.root.clone();
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ex.modal.is_some() {
+                ex.modal = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F5)) && ctx.memory(|m| m.focused().is_none())
+            {
+                acts.push(ExplorerAct::Refresh);
+            }
+            egui::SidePanel::left("explorer_panel")
+                .resizable(true)
+                .default_width(300.0)
+                .min_width(230.0)
+                .max_width(540.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(panel_bg())
+                        .inner_margin(egui::Margin::symmetric(10.0, 10.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        icons::icon(ui, Icon::Folder, 15.0, accent_color());
+                        ui.label(RichText::new("FILES").size(11.5).strong().color(text_dim()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icons::icon_button(
+                                ui,
+                                Icon::Close,
+                                20.0,
+                                "Hide explorer (Ctrl+Shift+O)",
+                                text_dim(),
+                                row_hover(),
+                            )
+                            .clicked()
+                            {
+                                acts.push(ExplorerAct::ClosePanel);
+                            }
+                            if icons::icon_button(
+                                ui,
+                                Icon::Refresh,
+                                20.0,
+                                "Refresh listings (F5)",
+                                text_dim(),
+                                row_hover(),
+                            )
+                            .clicked()
+                            {
+                                acts.push(ExplorerAct::Refresh);
+                            }
+                            if icons::icon_button(
+                                ui,
+                                Icon::File,
+                                20.0,
+                                "New file",
+                                text_dim(),
+                                row_hover(),
+                            )
+                            .clicked()
+                            {
+                                acts.push(ExplorerAct::SetModal(ExplorerModal::Create {
+                                    dir: root.clone(),
+                                    name: String::new(),
+                                    is_dir: false,
+                                }));
+                            }
+                            if icons::icon_button(
+                                ui,
+                                Icon::FolderPlus,
+                                20.0,
+                                "New folder",
+                                text_dim(),
+                                row_hover(),
+                            )
+                            .clicked()
+                            {
+                                acts.push(ExplorerAct::SetModal(ExplorerModal::Create {
+                                    dir: root.clone(),
+                                    name: String::new(),
+                                    is_dir: true,
+                                }));
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let current = ex
+                            .profile
+                            .and_then(|i| profiles.iter().find(|(idx, _)| *idx == i))
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "select host".into());
+                        egui::ComboBox::from_id_salt("explorer_profile")
+                            .selected_text(current)
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                for (i, name) in &profiles {
+                                    if ui.selectable_label(ex.profile == Some(*i), name).clicked() {
+                                        acts.push(ExplorerAct::SetProfile(*i));
+                                    }
+                                }
+                            });
+                        let rtt = ex
+                            .rtt_ms
+                            .map(|ms| format!("RTT {ms} ms"))
+                            .unwrap_or_else(|| "RTT …".into());
+                        ui.label(
+                            RichText::new(rtt)
+                                .size(10.5)
+                                .monospace()
+                                .color(text_faint()),
+                        );
+                        if icons::icon_button(
+                            ui,
+                            Icon::Activity,
+                            18.0,
+                            "Measure round-trip time",
+                            text_dim(),
+                            row_hover(),
+                        )
+                        .clicked()
+                        {
+                            acts.push(ExplorerAct::ProbeRtt);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ex.filter)
+                            .hint_text("Filter this folder (client-side)…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(4.0);
+                    ui.separator();
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let filter = ex.filter.trim().to_lowercase();
+                            draw_explorer_dir(ui, ex, &root, 0, &filter, &mut acts);
+                        });
+                    ui.separator();
+                    if let Some((msg, at)) = &ex.notice {
+                        if at.elapsed() < Duration::from_secs(8) {
+                            ui.label(RichText::new(msg).size(10.5).color(accent_color()));
+                        }
+                    }
+                });
+            if ex.modal.is_some() {
+                draw_explorer_modal(ctx, ex, &mut acts);
+            }
+        }
+        self.apply_explorer_acts(acts);
+    }
+
+    /// Right dock panel: tabbed editor for remote files. Edits live in memory
+    /// (zero latency); Ctrl+S writes atomically over SFTP.
+    fn show_explorer_editor(&mut self, ctx: &egui::Context) {
+        if self.explorer.tabs.is_empty() {
+            return;
+        }
+        let mut acts: Vec<ExplorerAct> = Vec::new();
+        {
+            let ex = &mut self.explorer;
+            egui::SidePanel::right("explorer_editor")
+                .resizable(true)
+                .default_width(540.0)
+                .min_width(320.0)
+                .max_width(1400.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(card_bg())
+                        .inner_margin(egui::Margin::symmetric(10.0, 10.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, tab) in ex.tabs.iter().enumerate() {
+                            let dirty =
+                                tab.text != tab.saved_text && tab.error.is_none() && !tab.loading;
+                            let label = format!("{}{}", tab.name, if dirty { " ●" } else { "" });
+                            let selected = ex.active == Some(i);
+                            if ui
+                                .selectable_label(selected, RichText::new(label).size(12.0))
+                                .clicked()
+                            {
+                                acts.push(ExplorerAct::SelectTab(i));
+                            }
+                            if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                                acts.push(ExplorerAct::CloseTab(i));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let Some(idx) = ex.active.filter(|i| *i < ex.tabs.len()) else {
+                        ui.label(
+                            RichText::new("No file selected")
+                                .size(12.0)
+                                .color(text_dim()),
+                        );
+                        return;
+                    };
+                    let (path, loading, error, name, dirty) = {
+                        let t = &ex.tabs[idx];
+                        (
+                            t.path.clone(),
+                            t.loading,
+                            t.error.clone(),
+                            t.name.clone(),
+                            t.text != t.saved_text && t.error.is_none() && !t.loading,
+                        )
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(path.as_str())
+                                .size(11.0)
+                                .monospace()
+                                .color(text_dim()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    dirty,
+                                    egui::Button::new(RichText::new("Save (Ctrl+S)").size(11.5)),
+                                )
+                                .clicked()
+                            {
+                                acts.push(ExplorerAct::Save);
+                            }
+                            if ui.button(RichText::new("Reload").size(11.5)).clicked() {
+                                acts.push(ExplorerAct::ReloadTab(idx));
+                            }
+                        });
+                    });
+                    ui.separator();
+                    if loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!("Loading {name}…"))
+                                    .size(12.0)
+                                    .color(text_dim()),
+                            );
+                        });
+                    } else if let Some(err) = error {
+                        ui.label(
+                            RichText::new(format!("⚠ {err}"))
+                                .size(12.0)
+                                .color(red_color()),
+                        );
+                    } else {
+                        let path_key = ex.tabs[idx].path.clone();
+                        // The editor must live in a ScrollArea: a TextEdit grows
+                        // to the full galley height, so without one a long file
+                        // overflows the panel, the caret (which starts at the
+                        // end) sits off-screen, and typing/Delete appears to do
+                        // nothing. The per-tab id salts keep cursor, selection,
+                        // undo and scroll position independent per open file.
+                        egui::ScrollArea::vertical()
+                            .id_salt(("explorer_editor_scroll", path_key.as_str()))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let tab = &mut ex.tabs[idx];
+                                let resp = ui.add(
+                                    egui::TextEdit::multiline(&mut tab.text)
+                                        .id_salt(("explorer_editor", path_key.as_str()))
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(24),
+                                );
+
+                                if resp.has_focus()
+                                    && ctx
+                                        .input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S))
+                                {
+                                    acts.push(ExplorerAct::Save);
+                                }
+                            });
+                    }
+                });
+        }
+        self.apply_explorer_acts(acts);
     }
 
     /// Voice panel (right side): push-to-talk, transcript, TTS settings and
@@ -12415,6 +13779,8 @@ impl eframe::App for GuiApp {
         self.show_status(ctx);
         self.show_sidebar(ctx, &mut actions);
         self.show_voice_panel(ctx, &mut actions);
+        self.show_explorer_panel(ctx);
+        self.show_explorer_editor(ctx);
         self.apply_actions(actions);
         let mut central_actions: Vec<UiAction> = Vec::new();
         // Only currently visible panes may receive pointer selection; stale
@@ -13535,7 +14901,7 @@ fn is_reserved_shortcut(key: egui::Key, mods: egui::Modifiers) -> bool {
     }
     match key {
         K::Tab | K::K | K::B => true,
-        K::T | K::N | K::W | K::D | K::E | K::R | K::H | K::U => mods.shift,
+        K::T | K::N | K::W | K::D | K::E | K::R | K::H | K::U | K::O => mods.shift,
         K::Num1 | K::Num2 | K::Num3 | K::Num4 | K::Num5 | K::Num6 | K::Num7 | K::Num8 | K::Num9 => {
             !mods.shift
         }
@@ -17524,5 +18890,414 @@ mod tests {
 
         let _ = std::fs::remove_file(&cfg);
         let _ = std::fs::remove_file(config::state_path(&cfg, "history.toml"));
+    }
+
+    #[test]
+    fn explorer_editor_edits_text_and_scrolls_long_files() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-explorer-editor-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let profiles = vec![Profile {
+            name: "prod-1".into(),
+            host: "127.0.0.1".into(),
+            user: "ubuntu".into(),
+            port: 1,
+            key: None,
+            password: Some("x".into()),
+            command: None,
+            shell: None,
+            local: false,
+            env: Default::default(),
+            environment: None,
+            start_dir: None,
+        }];
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            profiles,
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "explorer-editor");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.explorer.open = true;
+        app.explorer.profile = Some(0);
+        app.explorer.root = ".".into();
+        app.explorer.expanded.insert(".".into());
+        app.explorer.tabs.push(EditorTab {
+            path: "src/main.rs".into(),
+            name: "main.rs".into(),
+            text: "abcdef".into(),
+            saved_text: "abcdef".into(),
+            loading: false,
+            error: None,
+        });
+        app.explorer.active = Some(0);
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        configure_style(&ctx, AppTheme::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+        let frame_time = std::cell::Cell::new(0.0f64);
+        let base_input = |events: Vec<egui::Event>| {
+            frame_time.set(frame_time.get() + 1.0 / 60.0);
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(frame_time.get()),
+                focused: true,
+                ..Default::default()
+            }
+        };
+        let run = |app: &mut GuiApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+            let _ = ctx.run(base_input(events), |ctx| {
+                // Mirror the real update() ordering of input handling and panels.
+                app.poll_tools();
+                app.handle_shortcuts(ctx);
+                app.handle_terminal_mouse(ctx);
+                app.handle_input(ctx);
+                let mut actions: Vec<UiAction> = Vec::new();
+                app.show_tabs(ctx, &mut actions);
+                app.show_status(ctx);
+                app.show_sidebar(ctx, &mut actions);
+                app.show_voice_panel(ctx, &mut actions);
+                app.show_explorer_panel(ctx);
+                app.show_explorer_editor(ctx);
+                app.apply_actions(actions);
+                let mut central: Vec<UiAction> = Vec::new();
+                app.pane_geoms.clear();
+                app.show_terminal(ctx, &mut central);
+                app.apply_actions(central);
+                app.enable_terminal_ime(ctx);
+            });
+        };
+
+        // Frame 1: draw the editor (right dock ~540 wide → click around x=750).
+        run(&mut app, &ctx, vec![]);
+        let click_pos = egui::pos2(750.0, 300.0);
+        run(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run(&mut app, &ctx, vec![]);
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "clicking the editor must focus the TextEdit"
+        );
+
+        let mk_key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        // Move caret to the end of the text, then Backspace deletes one char.
+        run(&mut app, &ctx, vec![mk_key(egui::Key::End)]);
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Backspace)]);
+        assert_eq!(
+            app.explorer.tabs[0].text.len(),
+            5,
+            "Backspace must delete one char"
+        );
+        // Move caret to the start, then Delete removes the first char.
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Home)]);
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Delete)]);
+        assert_eq!(
+            app.explorer.tabs[0].text.len(),
+            4,
+            "Delete must delete one char"
+        );
+
+        // Regression: a long file must scroll so the caret (which starts at
+        // the end) stays visible. Without a ScrollArea the TextEdit grew to
+        // the full galley height (~3400 px for 200 lines), the caret sat far
+        // outside the visible panel, and Delete appeared to do nothing.
+        let long: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+        app.explorer.tabs.push(EditorTab {
+            path: "big.txt".into(),
+            name: "big.txt".into(),
+            text: long.clone(),
+            saved_text: long,
+            loading: false,
+            error: None,
+        });
+        app.explorer.active = Some(1);
+        // Let egui settle the new tab's widget rects before clicking into it.
+        run(&mut app, &ctx, vec![]);
+        // Focus the editor with a click, then jump the caret to the end of
+        // the 200-line file (Cmd+Down).
+        run(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run(&mut app, &ctx, vec![]);
+        fn scan_shapes(shapes: &[egui::epaint::Shape], caret_y: &mut Option<f32>) {
+            for shape in shapes {
+                match shape {
+                    // egui paints the text caret as a thin vertical line segment.
+                    egui::epaint::Shape::LineSegment { points, .. } => {
+                        let (a, b) = (points[0], points[1]);
+                        if (a.x - b.x).abs() < 0.5
+                            && (a.y - b.y).abs() >= 8.0
+                            && (a.y - b.y).abs() <= 30.0
+                            && a.x > 400.0
+                        {
+                            *caret_y = Some(a.y.min(b.y));
+                        }
+                    }
+                    egui::epaint::Shape::Vec(v) => scan_shapes(v, caret_y),
+                    _ => {}
+                }
+            }
+        }
+        let cmd_down = egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+        };
+        run(&mut app, &ctx, vec![cmd_down]);
+        // Let the scroll animation settle, tracking the painted caret each frame.
+        let mut caret_y = None;
+        for _ in 0..40 {
+            let full = ctx.run(base_input(vec![]), |ctx| {
+                app.show_explorer_editor(ctx);
+            });
+            for clipped in &full.shapes {
+                scan_shapes(std::slice::from_ref(&clipped.shape), &mut caret_y);
+            }
+        }
+        let y = caret_y.expect("caret must be painted for the focused editor");
+        assert!(
+            (0.0..=640.0).contains(&y),
+            "caret at the end of a long file must be scrolled into view, got y={y}"
+        );
+        // The caret is at the end of the file: Backspace deletes the last char.
+        let before = app.explorer.tabs[1].text.len();
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Backspace)]);
+        assert_eq!(
+            app.explorer.tabs[1].text.len(),
+            before - 1,
+            "caret must be editable at the end of the long file"
+        );
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn old_files_dialog_editor_delete_edits_text() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-old-files-editor-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "old-editor");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.tools.files_open = true;
+        app.tools.files_editor = Some(("/tmp/x.txt".into(), "abcdef".into()));
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+        let run = |app: &mut GuiApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_files_dialog(ctx),
+            );
+        };
+        run(&mut app, &ctx, vec![]);
+        let click_pos = egui::pos2(500.0, 250.0);
+        run(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run(&mut app, &ctx, vec![]);
+        println!("old dialog focused: {:?}", ctx.memory(|m| m.focused()));
+        let mk_key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Home)]);
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Delete)]);
+        let t = app.tools.files_editor.as_ref().map(|(_, t)| t.clone());
+        println!("old dialog text after Home+Delete: {t:?}");
+        assert_eq!(
+            t.as_deref(),
+            Some("bcdef"),
+            "old dialog Delete must delete a char"
+        );
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn explorer_modal_and_filter_delete_edit_text() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-explorer-modal-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let profiles = vec![Profile {
+            name: "prod-1".into(),
+            host: "127.0.0.1".into(),
+            user: "ubuntu".into(),
+            port: 1,
+            key: None,
+            password: Some("x".into()),
+            command: None,
+            shell: None,
+            local: false,
+            env: Default::default(),
+            environment: None,
+            start_dir: None,
+        }];
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            profiles,
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "modal");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.explorer.open = true;
+        app.explorer.profile = Some(0);
+        app.explorer.root = ".".into();
+        app.explorer.expanded.insert(".".into());
+        app.explorer.filter = "abc".into();
+        app.explorer.modal = Some(ExplorerModal::Rename {
+            path: "src/main.rs".into(),
+            name: "abcdef".into(),
+        });
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        configure_style(&ctx, AppTheme::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+        let run = |app: &mut GuiApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_explorer_panel(ctx),
+            );
+        };
+        run(&mut app, &ctx, vec![]);
+        run(&mut app, &ctx, vec![]);
+        let mk_key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Home)]);
+        run(&mut app, &ctx, vec![mk_key(egui::Key::Delete)]);
+        let name = match &app.explorer.modal {
+            Some(ExplorerModal::Rename { name, .. }) => name.clone(),
+            _ => panic!("modal closed"),
+        };
+        println!("modal name after Home+Delete: {name:?}");
+        assert_eq!(name, "bcdef", "modal Delete must delete a char");
+        let _ = std::fs::remove_file(&cfg);
     }
 }

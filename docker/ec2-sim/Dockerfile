@@ -7,7 +7,7 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         openssh-server tmux ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -s /bin/bash ubuntu \
+    && (id -u ubuntu >/dev/null 2>&1 || useradd -m -s /bin/bash ubuntu) \
     && echo 'ubuntu:secret' | chpasswd \
     && mkdir -p /run/sshd \
     && ssh-keygen -A

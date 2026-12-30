@@ -1,12 +1,23 @@
 //! Remote file explorer backend over SSH SFTP (russh-sftp).
 //!
-//! Every operation opens one authenticated SSH connection and SFTP subsystem;
-//! callers invoke these from background tasks to keep the UI responsive.
+//! Every profile shares one persistent authenticated SSH connection (and its
+//! SFTP subsystem) through a process-wide [`SftpPool`]. Opening a connection
+//! costs a full handshake + auth, so the pool keeps it alive with the client's
+//! keepalive, reconnects transparently when an operation hits a dead session,
+//! and caches directory listings that are invalidated by any write through
+//! this module.
 
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use russh_sftp::client::SftpSession;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, StatusCode};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::Profile;
 use crate::ssh;
@@ -46,11 +57,215 @@ pub async fn connect(profile: &Profile) -> Result<SftpConn> {
     })
 }
 
+// ─────────────────────────── Connection pool ───────────────────────────
+
+/// Pool key: one persistent connection per user@host:port (plus key path so
+/// profiles with different credentials never share a session).
+fn profile_key(profile: &Profile) -> String {
+    format!(
+        "{}@{}:{}:{}",
+        profile.user,
+        profile.host,
+        profile.port,
+        profile
+            .key
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    )
+}
+
+/// A pooled connection slot: the live session (replaced on reconnect) plus the
+/// directory cache for that connection.
+struct PooledConn {
+    conn: AsyncMutex<Option<Arc<SftpConn>>>,
+    /// Serialises reconnect attempts so concurrent callers share one dial.
+    connect_lock: AsyncMutex<()>,
+    cache: StdMutex<HashMap<String, Vec<RemoteEntry>>>,
+    last_rtt_ms: StdMutex<Option<u64>>,
+    /// Absolute remote home directory resolved once per connection
+    /// (`realpath(".")`), used to canonicalise cache keys so `"."` and
+    /// `"/home/user"` invalidate each other.
+    home: StdMutex<Option<String>>,
+}
+
+impl PooledConn {
+    fn new() -> Self {
+        Self {
+            conn: AsyncMutex::new(None),
+            connect_lock: AsyncMutex::new(()),
+            cache: StdMutex::new(HashMap::new()),
+            last_rtt_ms: StdMutex::new(None),
+            home: StdMutex::new(None),
+        }
+    }
+
+    async fn get(&self, profile: &Profile) -> Result<Arc<SftpConn>> {
+        {
+            let guard = self.conn.lock().await;
+            if let Some(conn) = guard.as_ref() {
+                return Ok(conn.clone());
+            }
+        }
+        let _dial = self.connect_lock.lock().await;
+        {
+            let guard = self.conn.lock().await;
+            if let Some(conn) = guard.as_ref() {
+                return Ok(conn.clone());
+            }
+        }
+        let fresh = Arc::new(connect(profile).await?);
+        if let Ok(abs) = fresh.sftp.canonicalize(".").await {
+            let abs = abs.to_string();
+            if abs.starts_with('/') {
+                if let Ok(mut home) = self.home.lock() {
+                    *home = Some(abs.trim_end_matches('/').to_string());
+                }
+            }
+        }
+        *self.conn.lock().await = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// Drop `stale` if it is still the live connection (another caller may have
+    /// reconnected first).
+    async fn drop_if_current(&self, stale: &Arc<SftpConn>) {
+        let mut guard = self.conn.lock().await;
+        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, stale)) {
+            *guard = None;
+        }
+    }
+
+    /// Canonical cache key: relative paths are resolved against the connection's
+    /// absolute home so `"."`, `"src"` and `"/home/u"`, `"/home/u/src"` share
+    /// one cache entry. Falls back to the normalized path when the server did
+    /// not report an absolute home.
+    fn canonical_key(&self, path: &str) -> String {
+        let norm = normalize_path(path);
+        if norm.starts_with('/') {
+            return norm;
+        }
+        let home = self.home.lock().ok().and_then(|h| h.clone());
+        match home {
+            Some(h) if h.starts_with('/') => {
+                if norm == "." {
+                    h
+                } else {
+                    format!("{h}/{norm}")
+                }
+            }
+            _ => norm,
+        }
+    }
+
+    fn cache_get(&self, path: &str) -> Option<Vec<RemoteEntry>> {
+        let key = self.canonical_key(path);
+        self.cache.lock().ok()?.get(&key).cloned()
+    }
+
+    fn cache_put(&self, path: &str, entries: Vec<RemoteEntry>) {
+        let key = self.canonical_key(path);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(key, entries);
+        }
+    }
+
+    fn cache_invalidate(&self, path: &str) {
+        let key = self.canonical_key(path);
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(&key);
+        }
+    }
+
+    fn cache_clear(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+    }
+
+    fn cache_len(&self) -> usize {
+        self.cache.lock().map(|c| c.len()).unwrap_or(0)
+    }
+}
+
+/// Process-wide pool of persistent SFTP connections, keyed by profile.
+struct SftpPool {
+    conns: StdMutex<HashMap<String, Arc<PooledConn>>>,
+}
+
+fn pool() -> &'static SftpPool {
+    static POOL: OnceLock<SftpPool> = OnceLock::new();
+    POOL.get_or_init(|| SftpPool {
+        conns: StdMutex::new(HashMap::new()),
+    })
+}
+
+impl SftpPool {
+    fn slot(&self, profile: &Profile) -> Arc<PooledConn> {
+        let key = profile_key(profile);
+        if let Ok(mut conns) = self.conns.lock() {
+            if let Some(slot) = conns.get(&key) {
+                return slot.clone();
+            }
+            let slot = Arc::new(PooledConn::new());
+            conns.insert(key, slot.clone());
+            return slot;
+        }
+        Arc::new(PooledConn::new())
+    }
+
+    fn get(&self, profile: &Profile) -> Option<Arc<PooledConn>> {
+        let key = profile_key(profile);
+        self.conns.lock().ok()?.get(&key).cloned()
+    }
+}
+
+/// True when the error means the session/transport died and a reconnect can
+/// fix it (as opposed to a protocol status like "permission denied").
+fn is_disconnect(err: &SftpError) -> bool {
+    match err {
+        SftpError::IO(_) | SftpError::Timeout | SftpError::UnexpectedPacket => true,
+        SftpError::UnexpectedBehavior(msg) => {
+            // russh-sftp reports a closed channel/stream as an unexpected-behaviour
+            // or send error; treat transport-level messages as disconnects.
+            let lower = msg.to_lowercase();
+            lower.contains("send") || lower.contains("closed") || lower.contains("eof")
+        }
+        SftpError::Limited(_) => false,
+        SftpError::Status(status) => matches!(
+            status.status_code,
+            StatusCode::NoConnection | StatusCode::ConnectionLost
+        ),
+    }
+}
+
+/// Run `op` on the pooled connection; if it fails because the connection died,
+/// drop the stale session, reconnect once and retry.
+async fn with_retry<T, F, Fut>(profile: &Profile, op: F) -> Result<T>
+where
+    F: Fn(Arc<SftpConn>) -> Fut,
+    Fut: Future<Output = std::result::Result<T, SftpError>>,
+{
+    let slot = pool().slot(profile);
+    let conn = slot.get(profile).await?;
+    match op(conn.clone()).await {
+        Ok(value) => Ok(value),
+        Err(err) if is_disconnect(&err) => {
+            slot.drop_if_current(&conn).await;
+            let fresh = slot.get(profile).await?;
+            op(fresh).await.map_err(anyhow::Error::new)
+        }
+        Err(err) => Err(anyhow::Error::new(err)),
+    }
+}
+
 fn join_remote(dir: &str, name: &str) -> String {
     if dir.ends_with('/') {
         format!("{dir}{name}")
     } else if dir.is_empty() {
         format!("/{name}")
+    } else if dir == "." {
+        name.to_string()
     } else {
         format!("{dir}/{name}")
     }
@@ -79,15 +294,27 @@ pub fn normalize_path(path: &str) -> String {
     }
 }
 
-/// List one remote directory, sorted directories-first then by name.
-pub async fn list(profile: &Profile, path: &str) -> Result<Vec<RemoteEntry>> {
-    let conn = connect(profile).await?;
+/// Parent directory of a normalized remote path (`"."` stays `"."`, `"/"` stays).
+pub fn parent_path(path: &str) -> String {
+    let norm = normalize_path(path);
+    if norm == "/" || norm == "." {
+        return norm;
+    }
+    match norm.rsplit_once('/') {
+        Some(("", _)) => "/".into(),
+        Some((parent, _)) if parent.is_empty() => "/".into(),
+        Some((parent, _)) => parent.to_string(),
+        None => ".".into(),
+    }
+}
+
+async fn list_dir_raw(
+    sftp: &SftpSession,
+    path: &str,
+) -> std::result::Result<Vec<RemoteEntry>, SftpError> {
+    let dir = sftp.read_dir(path.to_string()).await?;
+    let base = normalize_path(path);
     let mut out = Vec::new();
-    let dir = conn
-        .sftp
-        .read_dir(path.to_string())
-        .await
-        .with_context(|| format!("reading remote directory {path}"))?;
     for entry in dir {
         let name = entry.file_name();
         if name == "." || name == ".." {
@@ -96,7 +323,7 @@ pub async fn list(profile: &Profile, path: &str) -> Result<Vec<RemoteEntry>> {
         let meta = entry.metadata();
         let ft = meta.file_type();
         out.push(RemoteEntry {
-            path: join_remote(&normalize_path(path), &name),
+            path: join_remote(&base, &name),
             name,
             is_dir: ft.is_dir(),
             is_symlink: ft.is_symlink(),
@@ -111,13 +338,152 @@ pub async fn list(profile: &Profile, path: &str) -> Result<Vec<RemoteEntry>> {
     Ok(out)
 }
 
+/// List one remote directory, sorted directories-first then by name. The
+/// result is stored in the connection's directory cache.
+pub async fn list(profile: &Profile, path: &str) -> Result<Vec<RemoteEntry>> {
+    let key = normalize_path(path);
+    let lookup = path.to_string();
+    let entries = with_retry(profile, move |conn| {
+        let lookup = lookup.clone();
+        async move { list_dir_raw(&conn.sftp, &lookup).await }
+    })
+    .await
+    .with_context(|| format!("reading remote directory {path}"))?;
+    pool().slot(profile).cache_put(&key, entries.clone());
+    Ok(entries)
+}
+
+/// Result of [`list_cached`]: the entries plus whether they came from cache.
+#[derive(Debug, Clone)]
+pub struct CachedList {
+    pub entries: Vec<RemoteEntry>,
+    pub cache_hit: bool,
+}
+
+/// List a directory, returning the cached listing when available. Only a
+/// cache miss touches the network.
+pub async fn list_cached(profile: &Profile, path: &str) -> Result<CachedList> {
+    let key = normalize_path(path);
+    if let Some(entries) = pool().slot(profile).cache_get(&key) {
+        return Ok(CachedList {
+            entries,
+            cache_hit: true,
+        });
+    }
+    let entries = list(profile, path).await?;
+    Ok(CachedList {
+        entries,
+        cache_hit: false,
+    })
+}
+
+/// Drop the cached listing for one directory (after a mutation inside it).
+pub fn invalidate_dir(profile: &Profile, dir: &str) {
+    if let Some(slot) = pool().get(profile) {
+        slot.cache_invalidate(&normalize_path(dir));
+    }
+}
+
+/// Drop every cached listing for this profile (manual refresh).
+pub fn invalidate_all(profile: &Profile) {
+    if let Some(slot) = pool().get(profile) {
+        slot.cache_clear();
+    }
+}
+
+/// Number of directories currently cached for this profile.
+pub fn cached_dir_count(profile: &Profile) -> usize {
+    pool().get(profile).map(|s| s.cache_len()).unwrap_or(0)
+}
+
+/// Drop the cached connection (closing it) and listings for one profile.
+/// The next operation dials a fresh connection.
+pub fn reset_connection(profile: &Profile) {
+    let key = profile_key(profile);
+    let slot = pool()
+        .conns
+        .lock()
+        .ok()
+        .and_then(|mut conns| conns.remove(&key));
+    if let Some(slot) = slot {
+        slot.cache_clear();
+        if let Ok(mut conn) = slot.conn.try_lock() {
+            *conn = None;
+        }
+    }
+}
+
+/// Drop every pooled connection and cache (tests, config reload).
+pub fn reset_pool() {
+    if let Ok(mut conns) = pool().conns.lock() {
+        for (_, slot) in conns.drain() {
+            slot.cache_clear();
+        }
+    }
+}
+
+/// Round-trip time of a `stat` on the pooled connection, in milliseconds.
+/// Also updates the last measured value.
+pub async fn rtt_ms(profile: &Profile) -> Result<u64> {
+    let started = Instant::now();
+    with_retry(profile, |conn| async move {
+        conn.sftp.metadata(".".to_string()).await.map(|_| ())
+    })
+    .await
+    .context("measuring SFTP round-trip time")?;
+    let ms = started.elapsed().as_millis() as u64;
+    if let Some(slot) = pool().get(profile) {
+        if let Ok(mut last) = slot.last_rtt_ms.lock() {
+            *last = Some(ms);
+        }
+    }
+    Ok(ms)
+}
+
+/// Permission + mtime + size snapshot of a remote file (used by the editor's
+/// preserve-on-save flow and by tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteStat {
+    pub permissions: Option<u32>,
+    pub mtime: Option<u32>,
+    pub size: u64,
+}
+
+/// Stat a remote path on the pooled connection.
+pub async fn metadata_snapshot(profile: &Profile, path: &str) -> Result<RemoteStat> {
+    let lookup = path.to_string();
+    let meta = with_retry(profile, move |conn| {
+        let lookup = lookup.clone();
+        async move { conn.sftp.metadata(lookup).await }
+    })
+    .await
+    .with_context(|| format!("stat remote {path}"))?;
+    Ok(RemoteStat {
+        permissions: meta.permissions,
+        mtime: meta.mtime,
+        size: meta.len(),
+    })
+}
+
+/// Last measured round-trip time for this profile, if any.
+pub fn last_rtt_ms(profile: &Profile) -> Option<u64> {
+    pool()
+        .get(profile)?
+        .last_rtt_ms
+        .lock()
+        .ok()
+        .and_then(|v| *v)
+}
+
 /// Download a remote file into memory.
 pub async fn read(profile: &Profile, path: &str) -> Result<Vec<u8>> {
-    let conn = connect(profile).await?;
-    conn.sftp
-        .read(path.to_string())
-        .await
-        .map_err(|e| anyhow::anyhow!("reading remote {path}: {e}"))
+    let lookup = path.to_string();
+    with_retry(profile, move |conn| {
+        let lookup = lookup.clone();
+        async move { conn.sftp.read(lookup).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("reading remote {path}: {e}"))
 }
 
 /// Download a remote file to a local path.
@@ -129,11 +495,86 @@ pub async fn download(profile: &Profile, remote: &str, local: &Path) -> Result<u
 
 /// Upload in-memory bytes to a remote file (creates or truncates).
 pub async fn write(profile: &Profile, path: &str, data: &[u8]) -> Result<()> {
-    let conn = connect(profile).await?;
-    conn.sftp
-        .write(path.to_string(), data)
+    let target = path.to_string();
+    let body = data.to_vec();
+    with_retry(profile, move |conn| {
+        let target = target.clone();
+        let body = body.clone();
+        async move { conn.sftp.write(target, &body).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("writing remote {path}: {e}"))?;
+    invalidate_dir(profile, &parent_path(path));
+    Ok(())
+}
+
+/// Write a remote file atomically: write a sibling `.deckterm.tmp` file, then
+/// rename it over the target. Existing permissions and mtime are preserved.
+pub async fn write_atomic(profile: &Profile, path: &str, data: &[u8]) -> Result<()> {
+    let target = normalize_path(path);
+    let tmp = format!("{target}.deckterm.tmp");
+
+    // Capture the previous attributes so permissions + mtime survive the swap.
+    let prior = {
+        let lookup = target.clone();
+        with_retry(profile, move |conn| {
+            let lookup = lookup.clone();
+            async move { conn.sftp.metadata(lookup).await }
+        })
         .await
-        .map_err(|e| anyhow::anyhow!("writing remote {path}: {e}"))
+        .ok()
+    };
+
+    {
+        let tmp_path = tmp.clone();
+        let body = data.to_vec();
+        with_retry(profile, move |conn| {
+            let tmp_path = tmp_path.clone();
+            let body = body.clone();
+            async move { conn.sftp.write(tmp_path, &body).await }
+        })
+        .await
+        .with_context(|| format!("writing temporary file {tmp}"))?;
+    }
+
+    {
+        let from = tmp.clone();
+        let to = target.clone();
+        with_retry(profile, move |conn| {
+            let from = from.clone();
+            let to = to.clone();
+            async move {
+                // posix-rename atomically replaces an existing destination;
+                // plain rename is the fallback for servers without the extension.
+                match conn.sftp.posix_rename(from.clone(), to.clone()).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => conn.sftp.rename(from, to).await,
+                    Err(err) => Err(err),
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("renaming {tmp} → {target}"))?;
+    }
+
+    if let Some(prior) = prior {
+        // Only permissions + mtime: copying `size` would truncate the new body.
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = prior.permissions;
+        attrs.mtime = prior.mtime;
+        if attrs.permissions.is_some() || attrs.mtime.is_some() {
+            let to = target.clone();
+            let _ = with_retry(profile, move |conn| {
+                let to = to.clone();
+                let attrs = attrs.clone();
+                async move { conn.sftp.set_metadata(to, attrs).await }
+            })
+            .await;
+        }
+    }
+
+    invalidate_dir(profile, &parent_path(&target));
+    Ok(())
 }
 
 /// Upload a local file to a remote path.
@@ -145,35 +586,58 @@ pub async fn upload(profile: &Profile, local: &Path, remote: &str) -> Result<u64
 }
 
 pub async fn create_dir(profile: &Profile, path: &str) -> Result<()> {
-    let conn = connect(profile).await?;
-    conn.sftp
-        .create_dir(path.to_string())
-        .await
-        .map_err(|e| anyhow::anyhow!("creating remote dir {path}: {e}"))
+    let target = path.to_string();
+    with_retry(profile, move |conn| {
+        let target = target.clone();
+        async move { conn.sftp.create_dir(target).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("creating remote dir {path}: {e}"))?;
+    invalidate_dir(profile, &parent_path(path));
+    Ok(())
 }
 
 pub async fn remove_file(profile: &Profile, path: &str) -> Result<()> {
-    let conn = connect(profile).await?;
-    conn.sftp
-        .remove_file(path.to_string())
-        .await
-        .map_err(|e| anyhow::anyhow!("removing remote file {path}: {e}"))
+    let target = path.to_string();
+    with_retry(profile, move |conn| {
+        let target = target.clone();
+        async move { conn.sftp.remove_file(target).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("removing remote file {path}: {e}"))?;
+    invalidate_dir(profile, &parent_path(path));
+    Ok(())
 }
 
 pub async fn remove_dir(profile: &Profile, path: &str) -> Result<()> {
-    let conn = connect(profile).await?;
-    conn.sftp
-        .remove_dir(path.to_string())
-        .await
-        .map_err(|e| anyhow::anyhow!("removing remote dir {path}: {e}"))
+    let target = path.to_string();
+    with_retry(profile, move |conn| {
+        let target = target.clone();
+        async move { conn.sftp.remove_dir(target).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("removing remote dir {path}: {e}"))?;
+    invalidate_dir(profile, &parent_path(path));
+    invalidate_dir(profile, path);
+    Ok(())
 }
 
 pub async fn rename(profile: &Profile, old: &str, new: &str) -> Result<()> {
-    let conn = connect(profile).await?;
-    conn.sftp
-        .rename(old.to_string(), new.to_string())
-        .await
-        .map_err(|e| anyhow::anyhow!("renaming remote {old} → {new}: {e}"))
+    let from = old.to_string();
+    let to = new.to_string();
+    with_retry(profile, move |conn| {
+        let from = from.clone();
+        let to = to.clone();
+        async move { conn.sftp.rename(from, to).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("renaming remote {old} → {new}: {e}"))?;
+    invalidate_dir(profile, &parent_path(old));
+    invalidate_dir(profile, &parent_path(new));
+    if normalize_path(old) != normalize_path(new) {
+        invalidate_dir(profile, old);
+    }
+    Ok(())
 }
 
 /// Recursively upload a local directory (or single file) to a remote path.
@@ -188,7 +652,7 @@ pub async fn upload_dir_progress<F: FnMut(u64, u64)>(
     remote: &str,
     mut progress: F,
 ) -> Result<u64> {
-    let conn = connect(profile).await?;
+    let conn = pool().slot(profile).get(profile).await?;
     let remote_root = normalize_path(remote);
     let mut dirs: Vec<(std::path::PathBuf, String)> =
         vec![(local.to_path_buf(), remote_root.clone())];
@@ -228,6 +692,7 @@ pub async fn upload_dir_progress<F: FnMut(u64, u64)>(
         done += len;
         progress(done, total);
     }
+    invalidate_all(profile);
     Ok(total)
 }
 
@@ -242,7 +707,7 @@ pub async fn download_dir_progress<F: FnMut(u64, u64)>(
     local: &Path,
     mut progress: F,
 ) -> Result<u64> {
-    let conn = connect(profile).await?;
+    let conn = pool().slot(profile).get(profile).await?;
     let root = normalize_path(remote);
     std::fs::create_dir_all(local)
         .with_context(|| format!("creating local directory {}", local.display()))?;
@@ -294,26 +759,41 @@ pub async fn chmod(profile: &Profile, path: &str, mode: u32) -> Result<()> {
     if mode > 0o7777 {
         anyhow::bail!("permissions must be octal 0000-7777");
     }
-    let conn = connect(profile).await?;
-    let mut meta = conn
-        .sftp
-        .metadata(path.to_string())
-        .await
-        .map_err(|e| anyhow::anyhow!("stat remote {path}: {e}"))?;
-    meta.permissions = Some(mode);
-    conn.sftp
-        .set_metadata(path.to_string(), meta)
-        .await
-        .map_err(|e| anyhow::anyhow!("chmod remote {path}: {e}"))
+    let lookup = path.to_string();
+    with_retry(profile, move |conn| {
+        let lookup = lookup.clone();
+        async move { conn.sftp.metadata(lookup).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("stat remote {path}: {e}"))?;
+    // Only permissions: never send back the file's current size.
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some(mode);
+    let target = path.to_string();
+    with_retry(profile, move |conn| {
+        let target = target.clone();
+        let attrs = attrs.clone();
+        async move { conn.sftp.set_metadata(target, attrs).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("chmod remote {path}: {e}"))?;
+    invalidate_dir(profile, &parent_path(path));
+    Ok(())
 }
 
 /// Create a remote symlink at `link_path` pointing to `target`.
 pub async fn create_symlink(profile: &Profile, link_path: &str, target: &str) -> Result<()> {
-    let conn = connect(profile).await?;
-    conn.sftp
-        .symlink(link_path.to_string(), target.to_string())
-        .await
-        .map_err(|e| anyhow::anyhow!("symlink {link_path} -> {target}: {e}"))
+    let link = link_path.to_string();
+    let dest = target.to_string();
+    with_retry(profile, move |conn| {
+        let link = link.clone();
+        let dest = dest.clone();
+        async move { conn.sftp.symlink(link, dest).await }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("symlink {link_path} -> {target}: {e}"))?;
+    invalidate_dir(profile, &parent_path(link_path));
+    Ok(())
 }
 
 /// Parse an octal chmod mode like `755` or `0644`.
@@ -342,7 +822,7 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Probe that a profile exposes an SFTP subsystem.
 pub async fn probe(profile: &Profile) -> Result<String> {
-    let conn = connect(profile).await?;
+    let conn = pool().slot(profile).get(profile).await?;
     conn.sftp
         .read_dir(".".to_string())
         .await
@@ -363,10 +843,22 @@ mod tests {
         assert_eq!(join_remote("/", "etc"), "/etc");
         assert_eq!(join_remote("/home/u", "x"), "/home/u/x");
         assert_eq!(join_remote("/home/u/", "x"), "/home/u/x");
+        assert_eq!(join_remote(".", "src"), "src");
         assert_eq!(parse_mode("755").unwrap(), 0o755);
         assert_eq!(parse_mode("0644").unwrap(), 0o644);
         assert!(parse_mode("888").is_err());
         assert!(parse_mode("").is_err());
         assert!(parse_mode("75555").is_err());
+    }
+
+    #[test]
+    fn parent_paths_cover_home_and_absolute_roots() {
+        assert_eq!(parent_path("src/main.rs"), "src");
+        assert_eq!(parent_path("src"), ".");
+        assert_eq!(parent_path("."), ".");
+        assert_eq!(parent_path("/"), "/");
+        assert_eq!(parent_path("/etc/hosts"), "/etc");
+        assert_eq!(parent_path("/etc"), "/");
+        assert_eq!(parent_path("./a/../b/c.txt"), "b");
     }
 }

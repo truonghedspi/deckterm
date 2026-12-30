@@ -284,6 +284,31 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   `<config>.approvals.json` and beeps on new requests; monitor keeps 60 samples
   for a sparkline and beeps on newly crossed thresholds.
 - **SFTP**: recursive directory upload/download and rename UI/commands.
+- **Remote file explorer & editor** (`transfer.rs` + `gui.rs` `ExplorerUi`):
+  persistent SFTP pool — one authenticated SSH/SFTP connection per
+  `user@host:port:key` profile, kept alive by the client keepalive and
+  transparently re-dialled (single retry) when an operation hits a dead
+  session (`is_disconnect`). Directory listings are cached per connection
+  (`list_cached`, cache hit = 0 network round trips) and invalidated by every
+  mutation (`write`, `write_atomic`, `create_dir`, `remove_*`, `rename`,
+  `chmod`, `symlink`). `write_atomic` writes `<path>.deckterm.tmp` then
+  `posix_rename`/`rename` over the target and restores permissions + mtime, so
+  an interrupted save never corrupts the file. `rtt_ms` times a pooled `stat`
+  for the status line. UI: left `explorer_panel` (tree with expand/collapse,
+  client-side filter, profile picker, RTT badge, right-click menu for
+  open/rename/delete/download/new file-folder, F5 refresh) and right
+  `explorer_editor` (tabbed in-memory editor, dirty dot, `Ctrl+S` atomic save,
+  Reload, 10 MB + UTF-8/binary guard). Toggled by `Ctrl+Shift+O`, the pane
+  header folder button, the Tools menu and the command palette; modals for
+  rename/create/delete/discard-changes; background work runs on the tokio
+  runtime and arrives through one `ExplorerMsg` channel polled in
+  `poll_explorer`. The older Files tool dialog shares the same pool. Cache
+  keys are canonicalised against the connection's absolute home
+  (`realpath(".")`) so `"."`/`"src"` and `"/home/u"`/`"/home/u/src"`
+  invalidate each other. E2E against a real OpenSSH `internal-sftp` container:
+  `scripts/e2e-sftp.sh` (podman or docker, `tests/sftp_explorer_e2e.rs`); the
+  script asserts sshd logged exactly one authenticated connection for the whole
+  flow.
 - **Settings/Editor**: per-profile environment variables, MCP `transport`
   (`stdio`/`http`/`sse`), `url`, and server env list.
 - **Mux**: shared-token authentication (`Auth` first message, constant-time
