@@ -2991,6 +2991,10 @@ pub struct GuiApp {
     log_path: PathBuf,
     /// Attention transitions awaiting notification delivery.
     pending_attention_notices: Vec<AttentionNotice>,
+    /// OSC 52 clipboard writes from remote apps (tmux copy-mode, neovim…):
+    /// session callbacks send here, the UI copies to the OS clipboard.
+    clipboard_tx: mpsc::UnboundedSender<String>,
+    clipboard_rx: mpsc::UnboundedReceiver<String>,
 }
 
 impl GuiApp {
@@ -3006,6 +3010,7 @@ impl GuiApp {
         ui_state: UiState,
     ) -> Self {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
         let (computer_use_broker, computer_use_rx) = computer_use::channel();
         let log_path = config::state_path(&cfg_path, "log");
         let history_path = config::state_path(&cfg_path, "history.toml");
@@ -3070,6 +3075,8 @@ impl GuiApp {
             sidebar_width: ui_state.sidebar_width.unwrap_or(252.0).clamp(200.0, 460.0),
             log_path,
             pending_attention_notices: Vec::new(),
+            clipboard_tx,
+            clipboard_rx,
         };
         app.voice.open = app.settings.voice_enabled && ui_state.voice_open.unwrap_or(false);
         app.tools.ai_history = ai::load_history(&config::state_path(&app.cfg_path, "ai.json"));
@@ -3519,7 +3526,7 @@ impl GuiApp {
             NonZeroU16::new(24).unwrap(),
             NonZeroU16::new(80).unwrap(),
             AppSettings::clamped_scrollback(self.settings.scrollback_lines),
-            term::QueryResponder::new(in_tx.clone()),
+            term::QueryResponder::with_clipboard(in_tx.clone(), self.clipboard_tx.clone()),
         );
         let detail = match &kind {
             SessionKind::Direct(p) => shell_label(p),
@@ -3725,7 +3732,7 @@ impl GuiApp {
             NonZeroU16::new(24).unwrap(),
             NonZeroU16::new(80).unwrap(),
             AppSettings::clamped_scrollback(self.settings.scrollback_lines),
-            term::QueryResponder::new(in_tx.clone()),
+            term::QueryResponder::with_clipboard(in_tx.clone(), self.clipboard_tx.clone()),
         );
         self.rt
             .spawn(ssh::run(profile, id, self.out_tx.clone(), in_rx, resize_rx));
@@ -4818,12 +4825,18 @@ impl GuiApp {
                         egui::PointerButton::Extra1 | egui::PointerButton::Extra2 => continue,
                     };
                     if pressed {
+                        // Shift+drag bypasses mouse reporting (tmux, vim, full-screen
+                        // TUIs) and selects text locally for the clipboard, like
+                        // xterm / Terminal.app / Windows Terminal.
+                        let force_local = modifiers.shift;
                         let target = self
                             .pane_geoms
                             .iter()
                             .find(|(_, geom)| geom.rect.contains(pos))
                             .map(|(&id, geom)| (id, *geom));
-                        if let Some((session, geom)) = target {
+                        if let Some((session, geom)) = target
+                            && !force_local
+                        {
                             if let Some(mode) = self.sgr_mouse_mode(session) {
                                 let cell = geom.cell_at(pos);
                                 if self.send_sgr_mouse_event(
@@ -4882,11 +4895,12 @@ impl GuiApp {
                             self.mouse_capture = Some(capture);
                         }
                         forwarded_mouse = true;
-                    } else if let Some((session, geom)) = self
-                        .pane_geoms
-                        .iter()
-                        .find(|(_, geom)| geom.rect.contains(pos))
-                        .map(|(&id, geom)| (id, *geom))
+                    } else if !pointer_modifiers.shift
+                        && let Some((session, geom)) = self
+                            .pane_geoms
+                            .iter()
+                            .find(|(_, geom)| geom.rect.contains(pos))
+                            .map(|(&id, geom)| (id, *geom))
                         && self.sgr_mouse_mode(session) == Some(vt100::MouseProtocolMode::AnyMotion)
                     {
                         self.send_sgr_mouse_event(
@@ -5180,13 +5194,15 @@ impl GuiApp {
                     self.typing.mark_dirty();
                     self.selection = None;
                     let normalized = t.replace("\r\n", "\n").replace('\r', "\n");
-                    let payload = normalized.replace('\n', "\r");
                     if bracketed_paste {
+                        // Bracketed paste is literal text: keep '\n' line endings.
+                        // Rewriting them to '\r' makes tmux and full-screen TUIs
+                        // treat each line as Enter instead of one pasted block.
                         bytes.extend_from_slice(b"\x1b[200~");
-                        bytes.extend_from_slice(payload.as_bytes());
+                        bytes.extend_from_slice(normalized.as_bytes());
                         bytes.extend_from_slice(b"\x1b[201~");
                     } else {
-                        bytes.extend_from_slice(payload.as_bytes());
+                        bytes.extend_from_slice(normalized.replace('\n', "\r").as_bytes());
                     }
                 }
                 egui::Event::Key {
@@ -9762,6 +9778,19 @@ impl GuiApp {
             };
             let _ = tx.send(msg);
         });
+    }
+
+    /// Copy text requested by remote apps via OSC 52 (tmux copy-mode,
+    /// neovim yank, …) to the OS clipboard.
+    fn poll_clipboard(&mut self, ctx: &egui::Context) {
+        while let Ok(text) = self.clipboard_rx.try_recv() {
+            let count = text.chars().count();
+            ctx.copy_text(text);
+            self.notice = Some((
+                format!("Copied {count} character(s) from app (OSC 52)"),
+                Instant::now(),
+            ));
+        }
     }
 
     fn poll_explorer(&mut self) {
@@ -14694,6 +14723,7 @@ impl eframe::App for GuiApp {
             self.applied_theme = theme;
         }
         let had_messages = self.drain_messages();
+        self.poll_clipboard(ctx);
         self.poll_tools();
         self.handle_computer_use_screenshot(ctx);
         self.poll_update(ctx);
@@ -20958,6 +20988,203 @@ mod tests {
             Some("/home/truongnq3/workspace"),
             "restored root must survive the next persist"
         );
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn shift_drag_selects_locally_when_app_reports_mouse() {
+        // tmux with `mouse on` (or vim / full-screen TUIs) enables SGR mouse
+        // reporting; Shift+drag must bypass forwarding and select text locally
+        // so it lands on the clipboard.
+        fn frame(
+            app: &mut GuiApp,
+            ctx: &egui::Context,
+            events: Vec<egui::Event>,
+            shift: bool,
+        ) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                modifiers: egui::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                app.handle_terminal_mouse(ctx);
+                app.handle_input(ctx);
+                let mut actions = Vec::new();
+                app.show_tabs(ctx, &mut actions);
+                app.show_status(ctx);
+                app.show_sidebar(ctx, &mut actions);
+                app.apply_actions(std::mem::take(&mut actions));
+                app.pane_geoms.clear();
+                let mut central_actions = Vec::new();
+                app.show_terminal(ctx, &mut central_actions);
+                app.apply_actions(central_actions);
+            })
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-shift-select.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (mut session, mut rx) = fake_session_with_input(7, "tmux-mouse");
+        session.parser.process(b"hello world");
+        session.parser.process(b"\x1b[?1002;1006h");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        let ctx = egui::Context::default();
+
+        frame(&mut app, &ctx, Vec::new(), false);
+        let pane = app.pane_geoms[&7];
+        let start = Pos2::new(
+            pane.rect.left() + pane.cell_w * 0.5,
+            pane.rect.top() + pane.cell_h * 0.5,
+        );
+        let end = Pos2::new(pane.rect.left() + pane.cell_w * 4.5, start.y);
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: shift,
+                },
+            ],
+            true,
+        );
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(end)], true);
+        let out = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift,
+            }],
+            true,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "shift+drag must not forward mouse reports to the app"
+        );
+        let copied = out.platform_output.copied_text.clone();
+        assert!(
+            copied.contains("hell") || copied.contains("hello"),
+            "shift+drag must copy the selected terminal text, got {copied:?}"
+        );
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn bracketed_paste_keeps_newlines_and_plain_paste_uses_cr() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-gui-test-{}-bracketed-paste.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        // Bracketed paste enabled (tmux enables it for the outer terminal).
+        let (mut session, mut rx) = fake_session_with_input(7, "tmux");
+        session.parser.process(b"\x1b[?2004h");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Paste("line1\nline2".into())],
+                ..Default::default()
+            },
+            |ctx| app.handle_input(ctx),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            b"\x1b[200~line1\nline2\x1b[201~",
+            "bracketed paste must keep '\\n' (tmux/TUI paste one block)"
+        );
+
+        // Without bracketed paste: newlines become CR (shell executes lines).
+        let (mut plain, mut plain_rx) = fake_session_with_input(8, "plain");
+        app.sessions = vec![plain];
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(8));
+        app.active = Some(8);
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Paste("one\r\ntwo".into())],
+                ..Default::default()
+            },
+            |ctx| app.handle_input(ctx),
+        );
+        assert_eq!(plain_rx.try_recv().unwrap(), b"one\rtwo");
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn osc52_clipboard_write_reaches_os_clipboard() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!("deckterm-osc52-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let ctx = egui::Context::default();
+        // Simulate a session callback delivering an OSC 52 clipboard write.
+        app.clipboard_tx.send("copied from tmux".into()).unwrap();
+        let out = ctx.run(egui::RawInput::default(), |ctx| app.poll_clipboard(ctx));
+        assert_eq!(out.platform_output.copied_text, "copied from tmux");
+        assert!(app.notice.is_some());
         let _ = std::fs::remove_file(&cfg);
     }
 }

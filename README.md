@@ -110,6 +110,9 @@ combining marks render correctly.
   paths/arguments supported). `bash` resolves Git Bash even when its `bin`
   folder is not on PATH (well-known install paths are checked).
 - Terminal text selection & clipboard: drag with the mouse to select text
+  (when a remote app such as tmux with `mouse on` or vim grabs the mouse,
+  hold **Shift** while dragging to select locally; OSC 52 clipboard writes
+  from tmux copy-mode / neovim reach the OS clipboard)
   (translucent highlight), double-click to select a word or path, triple-click
   to select the visible line; releasing copies automatically and shows a
   status-bar confirmation. `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+Insert` copies a

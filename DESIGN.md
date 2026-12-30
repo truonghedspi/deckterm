@@ -202,9 +202,17 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   Ctrl+X to `Event::Cut`, and Ctrl+V/Ctrl+Shift+V/Shift+Insert to
   `Event::Paste` (with clipboard contents) instead of key events. Copy/Cut
   copy the selection when present, otherwise send `0x03` / `0x18` to the
-  child (Ctrl+C remains SIGINT with no selection). Paste normalizes newlines
-  to `\r` and wraps the payload in `ESC[200~`/`ESC[201~` when the active
-  screen enabled bracketed paste.
+  child (Ctrl+C remains SIGINT with no selection). Paste normalizes CRLF to
+  `\n`; with bracketed paste enabled the payload keeps `\n` line endings
+  (`ESC[200~`/`ESC[201~` — tmux/TUIs paste it as one block), otherwise
+  newlines become `\r` so a plain shell runs each line. `Shift`+drag bypasses
+  remote mouse reporting (tmux `mouse on`, vim, full-screen TUIs) and selects
+  locally for the clipboard, like xterm/Windows Terminal. OSC 52
+  (`term::QueryResponder`): clipboard writes from remote apps (tmux copy-mode
+  with `set-clipboard on`, neovim yank) go through a per-app channel to
+  `ctx.copy_text`; paste queries (`ESC]52;c;?`) are answered from the OS
+  clipboard via `arboard`. `Ctrl/Cmd+C/X/V` and `Ctrl+Shift+C/X/V` are
+  translated in `raw_input_hook` so Windows-style shortcuts work on macOS too.
 - Keyboard shortcuts overlay (`gui.rs`): `F1` (reserved from the terminal) or
   toolbar **Shortcuts F1** toggles a centered `egui::Window` listing grouped
   shortcuts (sessions, panes, terminal/clipboard, voice); `Esc` or Close

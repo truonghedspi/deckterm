@@ -28,11 +28,30 @@ fn map_color(c: vt100::Color) -> Color {
 /// the responder is wired for every session.
 pub struct QueryResponder {
     tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Sink for OSC 52 clipboard writes from remote apps (tmux copy-mode,
+    /// neovim, …). The GUI drains it and copies to the OS clipboard.
+    clipboard: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl QueryResponder {
     pub fn new(tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            clipboard: None,
+        }
+    }
+
+    /// Like [`Self::new`], plus OSC 52 clipboard support: remote clipboard
+    /// writes go to `clipboard`, and paste requests are answered from the OS
+    /// clipboard.
+    pub fn with_clipboard(
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        clipboard: mpsc::UnboundedSender<String>,
+    ) -> Self {
+        Self {
+            tx,
+            clipboard: Some(clipboard),
+        }
     }
 
     fn reply(&self, bytes: Vec<u8>) {
@@ -40,7 +59,56 @@ impl QueryResponder {
     }
 }
 
+/// Encode an OSC 52 clipboard reply (`ESC ] 52 ; <ty> ; <base64> BEL`).
+fn osc52_reply(ty: &[u8], text: &str) -> Vec<u8> {
+    use base64::Engine;
+    let selector: &[u8] = if ty.is_empty() { b"c" } else { ty };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut out = Vec::with_capacity(8 + selector.len() + b64.len());
+    out.extend_from_slice(b"\x1b]52;");
+    out.extend_from_slice(selector);
+    out.push(b';');
+    out.extend_from_slice(b64.as_bytes());
+    out.push(0x07);
+    out
+}
+
+fn decode_osc52(data: &[u8]) -> Option<String> {
+    use base64::Engine;
+    let cleaned: Vec<u8> = data
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let engine = base64::engine::general_purpose::STANDARD;
+    let bytes = engine
+        .decode(&cleaned)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 impl vt100::Callbacks for QueryResponder {
+    /// OSC 52: remote app asks to put text on the system clipboard (tmux
+    /// copy-mode with `set-clipboard on`, neovim yank, …).
+    fn copy_to_clipboard(&mut self, _screen: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        let Some(tx) = &self.clipboard else {
+            return;
+        };
+        if let Some(text) = decode_osc52(data) {
+            let _ = tx.send(text);
+        }
+    }
+
+    /// OSC 52 paste query: remote app asks for the clipboard contents; reply
+    /// with the OSC 52 sequence carrying the OS clipboard as base64.
+    fn paste_from_clipboard(&mut self, _screen: &mut vt100::Screen, ty: &[u8]) {
+        let Some(text) = read_system_clipboard() else {
+            return;
+        };
+        self.reply(osc52_reply(ty, &text));
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -70,6 +138,15 @@ impl vt100::Callbacks for QueryResponder {
             _ => {}
         }
     }
+}
+
+/// Read the OS clipboard text (used for OSC 52 paste queries).
+fn read_system_clipboard() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    let slot = CLIPBOARD.get_or_init(|| Mutex::new(arboard::Clipboard::new().ok()));
+    let mut guard = slot.lock().ok()?;
+    guard.as_mut()?.get_text().ok()
 }
 
 /// Render the (possibly scrolled) screen into `buf` at `area`, top-left aligned.
@@ -169,5 +246,34 @@ mod tests {
         assert!(lines[8].trim().is_empty());
         // Restored the live view.
         assert_eq!(parser.screen().scrollback(), 0);
+    }
+}
+
+#[cfg(test)]
+mod osc52_tests {
+    use super::*;
+
+    #[test]
+    fn osc52_copy_and_paste_roundtrip() {
+        // Encode/decode helpers (Vietnamese text is multi-byte UTF-8).
+        let reply = osc52_reply(b"c", "xin chào");
+        assert!(reply.starts_with(b"\x1b]52;c;"));
+        assert!(reply.ends_with(&[0x07]));
+        let b64 = &reply[7..reply.len() - 1];
+        assert_eq!(decode_osc52(b64).as_deref(), Some("xin chào"));
+
+        // OSC 52 write through the parser reaches the clipboard sink.
+        let (in_tx, _in_rx) = mpsc::unbounded_channel();
+        let (clip_tx, mut clip_rx) = mpsc::unbounded_channel();
+        let mut parser = vt100::Parser::new_with_callbacks(
+            std::num::NonZeroU16::new(24).unwrap(),
+            std::num::NonZeroU16::new(80).unwrap(),
+            10,
+            QueryResponder::with_clipboard(in_tx, clip_tx),
+        );
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode("tmux copy ✓");
+        parser.process(format!("\x1b]52;c;{b64}\x07").as_bytes());
+        assert_eq!(clip_rx.try_recv().unwrap(), "tmux copy ✓");
     }
 }
