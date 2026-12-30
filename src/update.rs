@@ -783,13 +783,17 @@ mod tests {
     ) -> std::thread::JoinHandle<()> {
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            // Generous deadline: the Windows CI runner starves test threads
+            // when ~180 tests run in parallel. A short deadline (10s) expired
+            // before the client connected, dropping the listener mid-request
+            // and surfacing as WSAECONNABORTED (os error 10053) in the client.
+            let deadline = Instant::now() + Duration::from_secs(60);
             let mut served = 0;
             while served < requests && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .set_read_timeout(Some(Duration::from_secs(10)))
                             .unwrap();
                         let mut buf = Vec::new();
                         let mut tmp = [0u8; 1024];
