@@ -1543,9 +1543,10 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "deckterm"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "base64 0.23.1",
  "clap",
  "cpal",

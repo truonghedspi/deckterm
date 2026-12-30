@@ -9721,7 +9721,6 @@ impl GuiApp {
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(24),
                                 );
-
                                 if resp.has_focus()
                                     && ctx
                                         .input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S))
@@ -13696,6 +13695,25 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Windows-style clipboard shortcuts (Ctrl+C/X/V) must work on every
+        // platform: egui-winit only maps the native ones (Cmd+C/X/V on macOS).
+        // Text fields take Ctrl+C/X/V; the terminal takes Ctrl+Shift+C/X/V so
+        // plain Ctrl+C stays SIGINT there.
+        if !raw_input.events.is_empty() {
+            let text_focused = ctx.memory(|m| m.focused().is_some());
+            let terminal_active = self.active.is_some() && !self.terminal_dialog_open();
+            let mut rewritten = Vec::with_capacity(raw_input.events.len());
+            for event in std::mem::take(&mut raw_input.events) {
+                let translated = translate_clipboard_event(
+                    &event,
+                    text_focused,
+                    terminal_active,
+                    &read_clipboard_text,
+                );
+                rewritten.push(translated.unwrap_or(event));
+            }
+            raw_input.events = rewritten;
+        }
         if self.active.is_none() || self.terminal_input_blocked(ctx) {
             return;
         }
@@ -14887,6 +14905,51 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// Keys reserved for window-level tab shortcuts (never sent to the child).
+/// Read the OS clipboard for shortcuts egui-winit does not translate on this
+/// platform (e.g. Ctrl+V on macOS). Reuses one arboard handle.
+fn read_clipboard_text() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    let slot = CLIPBOARD.get_or_init(|| Mutex::new(arboard::Clipboard::new().ok()));
+    let mut guard = slot.lock().ok()?;
+    guard.as_mut()?.get_text().ok()
+}
+
+/// Rewrite Windows-style clipboard key presses that egui-winit does not map on
+/// this OS (macOS only turns Cmd+C/X/V into `Event::Copy`/`Cut`/`Paste`).
+/// Text fields accept Ctrl+C/X/V; the terminal accepts Ctrl+Shift+C/X/V —
+/// plain Ctrl+C stays SIGINT there.
+fn translate_clipboard_event(
+    event: &egui::Event,
+    text_focused: bool,
+    terminal_active: bool,
+    read_clipboard: &dyn Fn() -> Option<String>,
+) -> Option<egui::Event> {
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if !modifiers.ctrl || modifiers.alt {
+        return None;
+    }
+    let in_text = text_focused;
+    let in_terminal = !text_focused && terminal_active && modifiers.shift;
+    if !in_text && !in_terminal {
+        return None;
+    }
+    match key {
+        egui::Key::C => Some(egui::Event::Copy),
+        egui::Key::X => Some(egui::Event::Cut),
+        egui::Key::V => read_clipboard().map(egui::Event::Paste),
+        _ => None,
+    }
+}
+
 fn is_reserved_shortcut(key: egui::Key, mods: egui::Modifiers) -> bool {
     use egui::Key as K;
     // F9 is push-to-talk (Voice mode), F1 is the shortcuts help overlay.
@@ -19298,6 +19361,288 @@ mod tests {
         };
         println!("modal name after Home+Delete: {name:?}");
         assert_eq!(name, "bcdef", "modal Delete must delete a char");
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_cover_text_fields_and_terminal() {
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let clip = || Some("clip".to_string());
+
+        // Text field focused (editor/filter/modal): Ctrl+C/X/V work like Cmd.
+        assert!(matches!(
+            translate_clipboard_event(&key(egui::Key::C, ctrl), true, true, &clip),
+            Some(egui::Event::Copy)
+        ));
+        assert!(matches!(
+            translate_clipboard_event(&key(egui::Key::X, ctrl), true, true, &clip),
+            Some(egui::Event::Cut)
+        ));
+        assert!(matches!(
+            translate_clipboard_event(&key(egui::Key::V, ctrl), true, true, &clip),
+            Some(egui::Event::Paste(text)) if text == "clip"
+        ));
+        // Empty clipboard: the key is left alone instead of pasting nothing.
+        assert!(
+            translate_clipboard_event(&key(egui::Key::V, ctrl), true, true, &|| None).is_none()
+        );
+
+        // Terminal focused: plain Ctrl+C stays SIGINT, Ctrl+Shift+C/X/V copy/paste.
+        assert!(translate_clipboard_event(&key(egui::Key::C, ctrl), false, true, &clip).is_none());
+        assert!(matches!(
+            translate_clipboard_event(&key(egui::Key::C, ctrl_shift), false, true, &clip),
+            Some(egui::Event::Copy)
+        ));
+        assert!(matches!(
+            translate_clipboard_event(&key(egui::Key::V, ctrl_shift), false, true, &clip),
+            Some(egui::Event::Paste(_))
+        ));
+        // No active terminal: Ctrl+Shift+C is not a clipboard shortcut.
+        assert!(
+            translate_clipboard_event(&key(egui::Key::C, ctrl_shift), false, false, &clip)
+                .is_none()
+        );
+
+        // raw_input_hook rewrites the event stream in place: with the editor
+        // focused, Ctrl+C becomes Event::Copy before egui sees it.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-clip-hook-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "clip");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+        // Focus the editor text field.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui.text_edit_singleline(&mut app.filter);
+                    resp.request_focus();
+                });
+            },
+        );
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![key(egui::Key::C, ctrl), key(egui::Key::A, ctrl)],
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut raw);
+        assert!(
+            matches!(raw.events[0], egui::Event::Copy),
+            "Ctrl+C in a focused text field must become Event::Copy, got {:?}",
+            raw.events[0]
+        );
+        assert!(
+            matches!(
+                raw.events[1],
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    ..
+                }
+            ),
+            "unrelated Ctrl shortcuts must pass through"
+        );
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn explorer_editor_copy_paste_and_drag_selection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-editor-cp-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "editor-cp");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.explorer.open = true;
+        app.explorer.tabs.push(EditorTab {
+            path: "src/main.rs".into(),
+            name: "main.rs".into(),
+            text: "hello world".into(),
+            saved_text: "hello world".into(),
+            loading: false,
+            error: None,
+        });
+        app.explorer.active = Some(0);
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        configure_style(&ctx, AppTheme::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+        let frame_time = std::cell::Cell::new(0.0f64);
+        let base_input = |events: Vec<egui::Event>| {
+            frame_time.set(frame_time.get() + 1.0 / 60.0);
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                time: Some(frame_time.get()),
+                focused: true,
+                ..Default::default()
+            }
+        };
+        let run = |app: &mut GuiApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+            ctx.run(base_input(events), |ctx| {
+                app.handle_input(ctx);
+                let mut actions: Vec<UiAction> = Vec::new();
+                app.show_tabs(ctx, &mut actions);
+                app.show_status(ctx);
+                app.show_sidebar(ctx, &mut actions);
+                app.show_explorer_panel(ctx);
+                app.show_explorer_editor(ctx);
+                app.apply_actions(actions);
+                let mut central: Vec<UiAction> = Vec::new();
+                app.pane_geoms.clear();
+                app.show_terminal(ctx, &mut central);
+                app.apply_actions(central);
+            })
+        };
+
+        // Focus the editor with a click.
+        run(&mut app, &ctx, vec![]);
+        let click_pos = egui::pos2(750.0, 300.0);
+        run(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run(&mut app, &ctx, vec![]);
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "editor must be focused"
+        );
+
+        // Drag-select part of the first line ("hello world" starts at x≈478, y≈186).
+        let y = 186.0;
+        run(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(480.0, y)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(480.0, y),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(egui::pos2(520.0, y))],
+        );
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(egui::pos2(560.0, y))],
+        );
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(560.0, y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        let out = run(&mut app, &ctx, vec![egui::Event::Copy]);
+        let copied = out.platform_output.copied_text.clone();
+        assert!(
+            !copied.is_empty() && "hello world".contains(&copied),
+            "drag selection must be copyable, got {copied:?}"
+        );
+
+        // Select all (Cmd+A) + copy, then paste replaces the selection.
+        let cmd = egui::Modifiers {
+            command: true,
+            mac_cmd: true,
+            ..Default::default()
+        };
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: cmd,
+            }],
+        );
+        let out = run(&mut app, &ctx, vec![egui::Event::Copy]);
+        assert_eq!(out.platform_output.copied_text, "hello world");
+        run(&mut app, &ctx, vec![egui::Event::Paste("PASTED".into())]);
+        assert_eq!(app.explorer.tabs[0].text, "PASTED");
         let _ = std::fs::remove_file(&cfg);
     }
 }
