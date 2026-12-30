@@ -1396,6 +1396,42 @@ fn validate_settings(s: &AppSettings) -> Option<(SettingsTab, String)> {
     None
 }
 
+/// How an editor tab renders its content.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TabView {
+    /// Editable UTF-8 text: syntax highlighting, line numbers, find bar.
+    Edit,
+    /// Read-only paged text for files above the 10 MB edit limit.
+    LargeText,
+    /// Read-only hex dump for binary / non-UTF-8 files.
+    Hex,
+}
+
+/// One match from the in-file find bar (character and byte offsets).
+#[derive(Clone, Copy, Debug)]
+struct FindMatch {
+    start_char: usize,
+    end_char: usize,
+    start_byte: usize,
+    end_byte: usize,
+}
+
+/// In-file find bar state (Ctrl+F).
+#[derive(Default)]
+struct FindState {
+    open: bool,
+    query: String,
+    case_sensitive: bool,
+    matches: Vec<FindMatch>,
+    current: usize,
+    /// Query or case mode changed: recompute matches once.
+    dirty: bool,
+    /// Focus the query box on the next frame (when the bar just opened).
+    focus_query: bool,
+    /// Move the text cursor to `current` and scroll it into view.
+    jump_pending: bool,
+}
+
 /// One open remote file in the explorer editor.
 struct EditorTab {
     path: String,
@@ -1404,6 +1440,64 @@ struct EditorTab {
     saved_text: String,
     loading: bool,
     error: Option<String>,
+    view: TabView,
+    /// Total file size on the remote (bytes) for the read-only viewers.
+    total_size: u64,
+    /// Byte offset of the loaded page (read-only viewers).
+    page_offset: u64,
+    /// Raw bytes of the loaded page (hex viewer / large text).
+    page_bytes: Vec<u8>,
+    find: FindState,
+    /// Cached highlighted layout job: (hash, job).
+    hl_cache: Option<(u64, egui::text::LayoutJob)>,
+}
+
+impl EditorTab {
+    #[cfg(test)]
+    fn editing(path: String, name: String, text: String) -> Self {
+        Self {
+            path,
+            name,
+            saved_text: text.clone(),
+            text,
+            loading: false,
+            error: None,
+            view: TabView::Edit,
+            total_size: 0,
+            page_offset: 0,
+            page_bytes: Vec::new(),
+            find: FindState::default(),
+            hl_cache: None,
+        }
+    }
+
+    fn pending(path: String, name: String, view: TabView, total_size: u64) -> Self {
+        Self {
+            path,
+            name,
+            text: String::new(),
+            saved_text: String::new(),
+            loading: true,
+            error: None,
+            view,
+            total_size,
+            page_offset: 0,
+            page_bytes: Vec::new(),
+            find: FindState::default(),
+            hl_cache: None,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.view == TabView::Edit
+            && !self.loading
+            && self.error.is_none()
+            && self.text != self.saved_text
+    }
+
+    fn line_count(&self) -> usize {
+        self.text.split('\n').count().max(1)
+    }
 }
 
 /// Background result from an explorer task (persistent SFTP pool).
@@ -1423,6 +1517,19 @@ enum ExplorerMsg {
         path: String,
         text: String,
         ms: u64,
+    },
+    /// A small file turned out to be binary / not UTF-8: show it as hex.
+    OpenedBinary {
+        path: String,
+        total: u64,
+        data: Vec<u8>,
+    },
+    /// A page of a read-only viewer (large text or hex dump).
+    PageLoaded {
+        path: String,
+        offset: u64,
+        total: u64,
+        data: Vec<u8>,
     },
     Done {
         message: String,
@@ -1463,6 +1570,10 @@ struct ExplorerUi {
     open: bool,
     profile: Option<usize>,
     root: String,
+    /// Editable root path shown in the FILES panel (synced with `root`).
+    root_input: String,
+    /// Configured default root per profile name (persisted in `[ui]`).
+    roots: HashMap<String, String>,
     expanded: HashSet<String>,
     dirs: HashMap<String, Vec<RemoteEntry>>,
     loading: HashSet<String>,
@@ -1479,12 +1590,14 @@ struct ExplorerUi {
 }
 
 impl ExplorerUi {
-    fn new() -> Self {
+    fn new(roots: HashMap<String, String>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self {
             open: false,
             profile: None,
             root: String::new(),
+            root_input: String::new(),
+            roots,
             expanded: HashSet::new(),
             dirs: HashMap::new(),
             loading: HashSet::new(),
@@ -1508,12 +1621,18 @@ enum ExplorerAct {
     ListDir(String),
     OpenFile(String),
     ReloadTab(usize),
+    /// Page the active read-only viewer backwards / forwards.
+    Page {
+        prev: bool,
+    },
     Refresh,
     ProbeRtt,
     Save,
     SelectTab(usize),
     CloseTab(usize),
     SetProfile(usize),
+    /// Change the explorer root folder (persisted per profile).
+    SetRoot(String),
     SetModal(ExplorerModal),
     ConfirmModal,
     CancelModal,
@@ -1529,6 +1648,280 @@ fn human_size(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
+}
+
+/// Normalize a user-typed explorer root: `~` / empty → remote home (`"."`),
+/// `~/x` → `x`, absolute/relative paths collapsed. `"."` never escapes above
+/// the home directory.
+fn normalize_remote_root(input: &str) -> String {
+    let t = input.trim();
+    if t.is_empty() || t == "~" || t == "~/" {
+        return ".".into();
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        let norm = transfer::normalize_path(rest);
+        return if norm.is_empty() { ".".into() } else { norm };
+    }
+    let norm = transfer::normalize_path(t);
+    if norm.is_empty() { ".".into() } else { norm }
+}
+
+/// True when the first bytes look like binary data (NUL byte).
+fn looks_binary(data: &[u8]) -> bool {
+    data.iter().take(4096).any(|&b| b == 0)
+}
+
+/// Find every occurrence of `query` in `text` (case-insensitive unless
+/// `case_sensitive`). Matches carry both char and byte offsets so the find bar
+/// can drive the text cursor and the highlighter can paint backgrounds.
+fn compute_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<FindMatch> {
+    const MAX_MATCHES: usize = 2000;
+    let needle: Vec<char> = query.chars().collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let hay: Vec<char> = if case_sensitive {
+        chars.clone()
+    } else {
+        chars.iter().map(|&c| lower(c)).collect()
+    };
+    let pat: Vec<char> = if case_sensitive {
+        needle.clone()
+    } else {
+        needle.iter().map(|&c| lower(c)).collect()
+    };
+    if pat.len() > hay.len() {
+        return Vec::new();
+    }
+    let mut byte_of = Vec::with_capacity(chars.len() + 1);
+    byte_of.push(0usize);
+    for c in &chars {
+        let last = *byte_of.last().unwrap_or(&0);
+        byte_of.push(last + c.len_utf8());
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + pat.len() <= hay.len() {
+        if hay[i..i + pat.len()] == pat[..] {
+            out.push(FindMatch {
+                start_char: i,
+                end_char: i + pat.len(),
+                start_byte: byte_of[i],
+                end_byte: byte_of[i + pat.len()],
+            });
+            if out.len() >= MAX_MATCHES {
+                break;
+            }
+            i += pat.len().max(1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Advance the find bar to the next / previous match and request a jump.
+fn advance_match(tab: &mut EditorTab, forward: bool) {
+    let n = tab.find.matches.len();
+    if n == 0 {
+        return;
+    }
+    tab.find.current = if forward {
+        (tab.find.current + 1) % n
+    } else {
+        (tab.find.current + n - 1) % n
+    };
+    tab.find.jump_pending = true;
+}
+
+/// Classic hex dump: `offset  16 bytes hex  ascii`, starting at `base_offset`.
+fn hex_dump(bytes: &[u8], base_offset: u64) -> String {
+    let mut out = String::with_capacity(bytes.len() * 4);
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        let addr = base_offset + (row * 16) as u64;
+        let mut hex = String::with_capacity(48);
+        for i in 0..16 {
+            match chunk.get(i) {
+                Some(b) => {
+                    hex.push_str(&format!("{b:02x} "));
+                }
+                None => hex.push_str("   "),
+            }
+        }
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| {
+                if (0x20..0x7f).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        out.push_str(&format!("{addr:08x}  {hex} {ascii}\n"));
+    }
+    out
+}
+
+/// Lazily loaded syntect syntax + theme sets (shared by every editor tab).
+fn syntax_sets() -> &'static (syntect::parsing::SyntaxSet, syntect::highlighting::ThemeSet) {
+    static SETS: std::sync::OnceLock<(
+        syntect::parsing::SyntaxSet,
+        syntect::highlighting::ThemeSet,
+    )> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| {
+        (
+            syntect::parsing::SyntaxSet::load_defaults_newlines(),
+            syntect::highlighting::ThemeSet::load_defaults(),
+        )
+    })
+}
+
+/// Files above this size skip syntect (plain monospace) to keep typing cheap.
+const HIGHLIGHT_LIMIT: usize = 256 * 1024;
+
+/// Hash of everything that affects the highlighted layout job.
+fn layout_job_hash(
+    text: &str,
+    path: &str,
+    font_size: f32,
+    matches: &[FindMatch],
+    current: Option<usize>,
+    light: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    path.hash(&mut h);
+    font_size.to_bits().hash(&mut h);
+    light.hash(&mut h);
+    current.hash(&mut h);
+    for m in matches {
+        m.start_byte.hash(&mut h);
+        m.end_byte.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Build a syntect-highlighted `LayoutJob` (no wrapping) with find matches
+/// painted as backgrounds. Returns `None` for files above [`HIGHLIGHT_LIMIT`]
+/// or when the syntax is plain text (caller falls back to a plain job).
+fn build_layout_job(
+    text: &str,
+    path: &str,
+    font: &egui::FontId,
+    matches: &[FindMatch],
+    current: Option<usize>,
+) -> Option<egui::text::LayoutJob> {
+    use syntect::easy::HighlightLines;
+    use syntect::highlighting::FontStyle;
+    use syntect::util::LinesWithEndings;
+    if text.is_empty() || text.len() > HIGHLIGHT_LIMIT {
+        return None;
+    }
+    let (ss, ts) = syntax_sets();
+    let first_line = text.lines().next().unwrap_or("");
+    let syntax = crate::view::detect_syntax(ss, path, first_line);
+    if syntax.name.eq_ignore_ascii_case("Plain Text") {
+        return None;
+    }
+    let theme_name = if is_light_theme() {
+        "base16-ocean.light"
+    } else {
+        "base16-ocean.dark"
+    };
+    let theme = ts
+        .themes
+        .get(theme_name)
+        .or_else(|| ts.themes.get("base16-ocean.dark"))?;
+    let mut hl = HighlightLines::new(syntax, theme);
+    // (start_byte, end_byte, color, italics, underline)
+    let mut spans: Vec<(usize, usize, Color32, bool, bool)> = Vec::new();
+    let mut offset = 0usize;
+    for line in LinesWithEndings::from(text) {
+        let regions = hl.highlight_line(line, ss).unwrap_or_default();
+        for (style, piece) in regions {
+            if piece.is_empty() {
+                continue;
+            }
+            let start = offset;
+            let end = offset + piece.len();
+            offset = end;
+            spans.push((
+                start,
+                end,
+                Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b),
+                style.font_style.contains(FontStyle::ITALIC),
+                style.font_style.contains(FontStyle::UNDERLINE),
+            ));
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let match_bg = Color32::from_rgba_unmultiplied(0x39, 0x78, 0xDF, 96);
+    let current_bg = Color32::from_rgba_unmultiplied(0x39, 0x78, 0xDF, 190);
+    let mut sections: Vec<egui::text::LayoutSection> = Vec::new();
+    for (s, e, color, italics, underline) in spans {
+        // Cut points inside this span: span bounds + overlapping match bounds.
+        let mut cuts: Vec<usize> = vec![s, e];
+        for m in matches {
+            if m.end_byte <= s || m.start_byte >= e {
+                continue;
+            }
+            cuts.push(m.start_byte.max(s));
+            cuts.push(m.end_byte.min(e));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if end <= start {
+                continue;
+            }
+            let bg = matches
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.start_byte <= start && start < m.end_byte)
+                .map(|(i, _)| {
+                    if Some(i) == current {
+                        current_bg
+                    } else {
+                        match_bg
+                    }
+                })
+                .unwrap_or(Color32::TRANSPARENT);
+            sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: start..end,
+                format: egui::text::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    background: bg,
+                    italics,
+                    underline: if underline {
+                        Stroke::new(1.0_f32, color)
+                    } else {
+                        Stroke::NONE
+                    },
+                    ..Default::default()
+                },
+            });
+        }
+    }
+    let mut job = egui::text::LayoutJob {
+        text: text.to_string(),
+        sections,
+        wrap: egui::text::TextWrapping {
+            max_width: f32::INFINITY,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    job.wrap.max_width = f32::INFINITY;
+    Some(job)
 }
 
 /// Recursively draw one directory level of the explorer tree. Entries are
@@ -1626,6 +2019,16 @@ fn draw_explorer_dir(
                             .clicked()
                         {
                             row_act = Some(ExplorerAct::ToggleDir(entry.path.clone()));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("Open as root")
+                            .on_hover_text(
+                                "Open this folder as the explorer root (saved for this profile)",
+                            )
+                            .clicked()
+                        {
+                            row_act = Some(ExplorerAct::SetRoot(entry.path.clone()));
                             ui.close_menu();
                         }
                     } else if ui.button("Open in editor").clicked() {
@@ -2660,7 +3063,7 @@ impl GuiApp {
             tunnel_stops: HashMap::new(),
             font_sizes,
             tools: ToolsUi::default(),
-            explorer: ExplorerUi::new(),
+            explorer: ExplorerUi::new(ui_state.explorer_roots.clone()),
             notice: None,
             last_tab_scroll_active: None,
             last_activity: Instant::now(),
@@ -3585,6 +3988,7 @@ impl GuiApp {
             zoomed: self.zoomed,
             font_sizes: self.font_sizes.clone(),
             sidebar_width: Some(self.sidebar_width),
+            explorer_roots: self.explorer.roots.clone(),
         };
         let cfg = Config {
             version: config::CONFIG_VERSION,
@@ -8843,23 +9247,41 @@ impl GuiApp {
 
     /// Initial explorer root: the profile's `start_dir` when set (`~/x` → `x`,
     /// absolute stays absolute), otherwise `"."` (the SFTP home directory).
-    fn explorer_root(profile: &Profile) -> String {
+    /// Default explorer root for a profile: the root configured in the FILES
+    /// panel (persisted per profile), else the profile's `start_dir`, else the
+    /// remote home (`"."`).
+    fn explorer_root_for(&self, profile: &Profile) -> String {
+        if let Some(saved) = self.explorer.roots.get(&profile.name) {
+            return normalize_remote_root(saved);
+        }
         match profile.start_dir.as_deref().map(str::trim) {
-            Some(dir) if !dir.is_empty() => {
-                if dir == "~" {
-                    ".".into()
-                } else if let Some(rest) = dir.strip_prefix("~/") {
-                    if rest.is_empty() {
-                        ".".into()
-                    } else {
-                        transfer::normalize_path(rest)
-                    }
-                } else {
-                    transfer::normalize_path(dir)
-                }
-            }
+            Some(dir) if !dir.is_empty() => normalize_remote_root(dir),
             _ => ".".into(),
         }
+    }
+
+    /// Change the explorer root folder and remember it for this profile.
+    fn explorer_set_root(&mut self, input: String) {
+        let root = normalize_remote_root(&input);
+        if let Some((_, profile)) = self.explorer_profile() {
+            self.explorer
+                .roots
+                .insert(profile.name.clone(), root.clone());
+            self.persist_quiet();
+        }
+        self.explorer.root = root.clone();
+        self.explorer.root_input = if root == "." {
+            "~".into()
+        } else {
+            root.clone()
+        };
+        self.explorer.dirs.clear();
+        self.explorer.expanded.clear();
+        self.explorer.errors.clear();
+        self.explorer.loading.clear();
+        self.explorer.selected = None;
+        self.explorer.expanded.insert(root.clone());
+        self.explorer_list_dir(root);
     }
 
     fn toggle_explorer(&mut self) {
@@ -8872,7 +9294,14 @@ impl GuiApp {
         }
         if let Some((_, profile)) = self.explorer_profile() {
             if self.explorer.root.is_empty() {
-                self.explorer.root = Self::explorer_root(&profile);
+                self.explorer.root = self.explorer_root_for(&profile);
+            }
+            if self.explorer.root_input.is_empty() {
+                self.explorer.root_input = if self.explorer.root == "." {
+                    "~".into()
+                } else {
+                    self.explorer.root.clone()
+                };
             }
             let root = self.explorer.root.clone();
             self.explorer.expanded.insert(root.clone());
@@ -8949,6 +9378,10 @@ impl GuiApp {
     }
 
     const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
+    /// Page size of the read-only viewer for large text files.
+    const LARGE_PAGE: u64 = 64 * 1024;
+    /// Page size of the hex viewer (512 rows of 16 bytes).
+    const HEX_PAGE: u64 = 8 * 1024;
 
     /// Spawn a background read of `path` into its editor tab.
     fn explorer_spawn_read(&self, profile: Profile, path: String) {
@@ -8956,17 +9389,26 @@ impl GuiApp {
         self.rt.spawn(async move {
             let started = Instant::now();
             let msg = match transfer::read(&profile, &path).await {
-                Ok(data) if data.len() as u64 > Self::MAX_EDIT_BYTES => ExplorerMsg::Failed {
-                    path,
-                    what: "open".into(),
-                    error: "File is larger than the 10 MB editor limit.".into(),
-                },
+                // Above the edit limit: hand the first page to the read-only
+                // viewer instead of loading the whole file into the editor.
+                Ok(data) if data.len() as u64 > Self::MAX_EDIT_BYTES => {
+                    let total = data.len() as u64;
+                    let page = data[..Self::LARGE_PAGE as usize].to_vec();
+                    ExplorerMsg::PageLoaded {
+                        path,
+                        offset: 0,
+                        total,
+                        data: page,
+                    }
+                }
                 Ok(data) => {
-                    if data.iter().take(4096).any(|&b| b == 0) {
-                        ExplorerMsg::Failed {
+                    if looks_binary(&data) {
+                        let total = data.len() as u64;
+                        let page = data[..Self::HEX_PAGE.min(data.len() as u64) as usize].to_vec();
+                        ExplorerMsg::OpenedBinary {
                             path,
-                            what: "open".into(),
-                            error: "Binary file — use the Files tool to download it.".into(),
+                            total,
+                            data: page,
                         }
                     } else {
                         match String::from_utf8(data) {
@@ -8975,17 +9417,51 @@ impl GuiApp {
                                 text,
                                 ms: started.elapsed().as_millis() as u64,
                             },
-                            Err(_) => ExplorerMsg::Failed {
-                                path,
-                                what: "open".into(),
-                                error: "File is not valid UTF-8.".into(),
-                            },
+                            Err(err) => {
+                                let data = err.into_bytes();
+                                let total = data.len() as u64;
+                                let page =
+                                    data[..Self::HEX_PAGE.min(data.len() as u64) as usize].to_vec();
+                                ExplorerMsg::OpenedBinary {
+                                    path,
+                                    total,
+                                    data: page,
+                                }
+                            }
                         }
                     }
                 }
                 Err(e) => ExplorerMsg::Failed {
                     path,
                     what: "open".into(),
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Spawn a range read for the read-only viewers (large text / hex).
+    fn explorer_spawn_page(
+        &self,
+        profile: Profile,
+        path: String,
+        offset: u64,
+        total: u64,
+        len: u64,
+    ) {
+        let tx = self.explorer.tx.clone();
+        self.rt.spawn(async move {
+            let msg = match transfer::read_range(&profile, &path, offset, len).await {
+                Ok(data) => ExplorerMsg::PageLoaded {
+                    path,
+                    offset,
+                    total,
+                    data,
+                },
+                Err(e) => ExplorerMsg::Failed {
+                    path,
+                    what: "page".into(),
                     error: format!("{e:#}"),
                 },
             };
@@ -9006,32 +9482,27 @@ impl GuiApp {
             .flatten()
             .find(|e| e.path == path)
             .map(|e| e.size);
-        if size.is_some_and(|s| s > Self::MAX_EDIT_BYTES) {
-            self.explorer.tabs.push(EditorTab {
-                path,
-                name,
-                text: String::new(),
-                saved_text: String::new(),
-                loading: false,
-                error: Some(format!(
-                    "File is {} — the editor limit is 10 MB.",
-                    human_size(size.unwrap_or(0))
-                )),
-            });
-            self.explorer.active = Some(self.explorer.tabs.len() - 1);
-            return;
-        }
         let Some((_, profile)) = self.explorer_profile() else {
             return;
         };
-        self.explorer.tabs.push(EditorTab {
-            path: path.clone(),
-            name,
-            text: String::new(),
-            saved_text: String::new(),
-            loading: true,
-            error: None,
-        });
+        if let Some(size) = size
+            && size > Self::MAX_EDIT_BYTES
+        {
+            // Large file: open the read-only paged viewer (text or hex once
+            // the first page reveals whether it is binary).
+            self.explorer.tabs.push(EditorTab::pending(
+                path.clone(),
+                name,
+                TabView::LargeText,
+                size,
+            ));
+            self.explorer.active = Some(self.explorer.tabs.len() - 1);
+            self.explorer_spawn_page(profile, path, 0, size, Self::LARGE_PAGE);
+            return;
+        }
+        self.explorer
+            .tabs
+            .push(EditorTab::pending(path.clone(), name, TabView::Edit, 0));
         self.explorer.active = Some(self.explorer.tabs.len() - 1);
         self.explorer_spawn_read(profile, path);
     }
@@ -9041,14 +9512,29 @@ impl GuiApp {
             return;
         };
         let path = tab.path.clone();
+        let view = tab.view;
+        let offset = tab.page_offset;
+        let total = tab.total_size;
         let Some((_, profile)) = self.explorer_profile() else {
             return;
         };
         if let Some(tab) = self.explorer.tabs.get_mut(idx) {
             tab.loading = true;
             tab.error = None;
+            tab.find.dirty = true;
+            tab.hl_cache = None;
         }
-        self.explorer_spawn_read(profile, path);
+        match view {
+            TabView::Edit => self.explorer_spawn_read(profile, path),
+            TabView::LargeText | TabView::Hex => {
+                let len = if view == TabView::Hex {
+                    Self::HEX_PAGE
+                } else {
+                    Self::LARGE_PAGE
+                };
+                self.explorer_spawn_page(profile, path, offset, total, len);
+            }
+        }
     }
 
     fn explorer_save_active(&mut self) {
@@ -9058,7 +9544,7 @@ impl GuiApp {
         let Some(tab) = self.explorer.tabs.get(idx) else {
             return;
         };
-        if tab.loading || tab.error.is_some() || tab.text == tab.saved_text {
+        if tab.view != TabView::Edit || !tab.is_dirty() {
             return;
         }
         let Some((_, profile)) = self.explorer_profile() else {
@@ -9311,11 +9797,55 @@ impl GuiApp {
                     if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
                         tab.loading = false;
                         tab.error = None;
+                        tab.view = TabView::Edit;
+                        tab.total_size = text.len() as u64;
                         tab.text = text.clone();
                         tab.saved_text = text;
+                        tab.find.dirty = true;
+                        tab.hl_cache = None;
                     }
                     self.explorer.notice =
                         Some((format!("Opened {path} — {ms} ms"), Instant::now()));
+                }
+                ExplorerMsg::OpenedBinary { path, total, data } => {
+                    if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
+                        tab.loading = false;
+                        tab.error = None;
+                        tab.view = TabView::Hex;
+                        tab.total_size = total;
+                        tab.page_offset = 0;
+                        tab.page_bytes = data;
+                    }
+                    self.explorer.notice = Some((
+                        format!("Opened {path} as hex — binary or non-UTF-8 content"),
+                        Instant::now(),
+                    ));
+                }
+                ExplorerMsg::PageLoaded {
+                    path,
+                    offset,
+                    total,
+                    data,
+                } => {
+                    if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
+                        tab.loading = false;
+                        tab.error = None;
+                        if tab.view == TabView::Edit {
+                            // Full read exceeded the edit limit: switch to the
+                            // read-only viewer.
+                            tab.view = if looks_binary(&data) {
+                                TabView::Hex
+                            } else {
+                                TabView::LargeText
+                            };
+                        }
+                        if tab.view == TabView::LargeText && looks_binary(&data) {
+                            tab.view = TabView::Hex;
+                        }
+                        tab.page_offset = offset;
+                        tab.total_size = total.max(offset + data.len() as u64);
+                        tab.page_bytes = data;
+                    }
                 }
                 ExplorerMsg::Saved { path, text, ms } => {
                     if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
@@ -9338,7 +9868,7 @@ impl GuiApp {
                         self.explorer.loading.remove(&path);
                         self.explorer.errors.insert(path, error);
                     }
-                    "open" => {
+                    "open" | "page" => {
                         if let Some(tab) = self.explorer.tabs.iter_mut().find(|t| t.path == path) {
                             tab.loading = false;
                             tab.error = Some(error);
@@ -9377,6 +9907,40 @@ impl GuiApp {
                 }
                 ExplorerAct::OpenFile(path) => self.explorer_open_file(path),
                 ExplorerAct::ReloadTab(idx) => self.explorer_reload_tab(idx),
+                ExplorerAct::Page { prev } => {
+                    let Some(idx) = self.explorer.active else {
+                        continue;
+                    };
+                    let Some(tab) = self.explorer.tabs.get(idx) else {
+                        continue;
+                    };
+                    if tab.loading || tab.view == TabView::Edit {
+                        continue;
+                    }
+                    let page = if tab.view == TabView::Hex {
+                        Self::HEX_PAGE
+                    } else {
+                        Self::LARGE_PAGE
+                    };
+                    let total = tab.total_size;
+                    let new_offset = if prev {
+                        tab.page_offset.saturating_sub(page)
+                    } else {
+                        (tab.page_offset + page).min(total.saturating_sub(1))
+                    };
+                    if new_offset == tab.page_offset {
+                        continue;
+                    }
+                    let path = tab.path.clone();
+                    let Some((_, profile)) = self.explorer_profile() else {
+                        continue;
+                    };
+                    if let Some(tab) = self.explorer.tabs.get_mut(idx) {
+                        tab.loading = true;
+                        tab.error = None;
+                    }
+                    self.explorer_spawn_page(profile, path, new_offset, total, page);
+                }
                 ExplorerAct::Refresh => self.explorer_refresh(),
                 ExplorerAct::ProbeRtt => self.explorer_probe_rtt(),
                 ExplorerAct::Save => self.explorer_save_active(),
@@ -9387,13 +9951,14 @@ impl GuiApp {
                 }
                 ExplorerAct::CloseTab(idx) => {
                     if let Some(tab) = self.explorer.tabs.get(idx) {
-                        if tab.text != tab.saved_text && tab.error.is_none() && !tab.loading {
+                        if tab.is_dirty() {
                             self.explorer.modal = Some(ExplorerModal::CloseTab { idx });
                         } else {
                             self.close_explorer_tab(idx);
                         }
                     }
                 }
+                ExplorerAct::SetRoot(root) => self.explorer_set_root(root),
                 ExplorerAct::SetProfile(idx) => {
                     if self.explorer.profile != Some(idx) {
                         self.explorer.profile = Some(idx);
@@ -9407,8 +9972,13 @@ impl GuiApp {
                         self.explorer.rtt_ms = None;
                         self.explorer.root = self
                             .explorer_profile()
-                            .map(|(_, p)| Self::explorer_root(&p))
+                            .map(|(_, p)| self.explorer_root_for(&p))
                             .unwrap_or_default();
+                        self.explorer.root_input = if self.explorer.root == "." {
+                            "~".into()
+                        } else {
+                            self.explorer.root.clone()
+                        };
                         let root = self.explorer.root.clone();
                         if !root.is_empty() {
                             self.explorer.expanded.insert(root.clone());
@@ -9448,13 +10018,18 @@ impl GuiApp {
         if self.explorer.profile.is_none() {
             self.explorer.profile = Some(profiles[0].0);
         }
-        if self.explorer.root.is_empty() {
-            if let Some((_, profile)) = self.explorer_profile() {
-                self.explorer.root = Self::explorer_root(&profile);
-                let root = self.explorer.root.clone();
-                self.explorer.expanded.insert(root.clone());
-                self.explorer_list_dir(root);
-            }
+        if self.explorer.root.is_empty()
+            && let Some((_, profile)) = self.explorer_profile()
+        {
+            self.explorer.root = self.explorer_root_for(&profile);
+            self.explorer.root_input = if self.explorer.root == "." {
+                "~".into()
+            } else {
+                self.explorer.root.clone()
+            };
+            let root = self.explorer.root.clone();
+            self.explorer.expanded.insert(root.clone());
+            self.explorer_list_dir(root);
         }
         let mut acts: Vec<ExplorerAct> = Vec::new();
         {
@@ -9579,6 +10154,32 @@ impl GuiApp {
                             acts.push(ExplorerAct::ProbeRtt);
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Root").size(11.0).color(text_dim()));
+                        // Leave slack for the Go / ~ buttons so the row never
+                        // pushes the resizable panel wider than its default.
+                        let field_w = (ui.available_width() - 84.0).max(80.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut ex.root_input)
+                                .hint_text("/home/user/workspace or ~/app")
+                                .desired_width(field_w),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            acts.push(ExplorerAct::SetRoot(ex.root_input.clone()));
+                        }
+                        if ui
+                            .small_button("Go")
+                            .on_hover_text(
+                                "Open this folder as the explorer root (saved for this profile)",
+                            )
+                            .clicked()
+                        {
+                            acts.push(ExplorerAct::SetRoot(ex.root_input.clone()));
+                        }
+                        if ui.small_button("~").on_hover_text("Home folder").clicked() {
+                            acts.push(ExplorerAct::SetRoot("~".into()));
+                        }
+                    });
                     ui.add_space(4.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut ex.filter)
@@ -9618,7 +10219,7 @@ impl GuiApp {
             let ex = &mut self.explorer;
             egui::SidePanel::right("explorer_editor")
                 .resizable(true)
-                .default_width(540.0)
+                .default_width(560.0)
                 .min_width(320.0)
                 .max_width(1400.0)
                 .frame(
@@ -9629,9 +10230,8 @@ impl GuiApp {
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for (i, tab) in ex.tabs.iter().enumerate() {
-                            let dirty =
-                                tab.text != tab.saved_text && tab.error.is_none() && !tab.loading;
-                            let label = format!("{}{}", tab.name, if dirty { " ●" } else { "" });
+                            let label =
+                                format!("{}{}", tab.name, if tab.is_dirty() { " ●" } else { "" });
                             let selected = ex.active == Some(i);
                             if ui
                                 .selectable_label(selected, RichText::new(label).size(12.0))
@@ -9653,16 +10253,18 @@ impl GuiApp {
                         );
                         return;
                     };
-                    let (path, loading, error, name, dirty) = {
+                    let (path, loading, error, name, view) = {
                         let t = &ex.tabs[idx];
                         (
                             t.path.clone(),
                             t.loading,
                             t.error.clone(),
                             t.name.clone(),
-                            t.text != t.saved_text && t.error.is_none() && !t.loading,
+                            t.view,
                         )
                     };
+                    let path_key = path.clone();
+                    let dirty = ex.tabs[idx].is_dirty();
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(path.as_str())
@@ -9671,21 +10273,175 @@ impl GuiApp {
                                 .color(text_dim()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    dirty,
-                                    egui::Button::new(RichText::new("Save (Ctrl+S)").size(11.5)),
-                                )
-                                .clicked()
-                            {
-                                acts.push(ExplorerAct::Save);
-                            }
-                            if ui.button(RichText::new("Reload").size(11.5)).clicked() {
-                                acts.push(ExplorerAct::ReloadTab(idx));
+                            match view {
+                                TabView::Edit => {
+                                    if ui
+                                        .add_enabled(
+                                            dirty,
+                                            egui::Button::new(
+                                                RichText::new("Save (Ctrl+S)").size(11.5),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        acts.push(ExplorerAct::Save);
+                                    }
+                                    if ui.button(RichText::new("Reload").size(11.5)).clicked() {
+                                        acts.push(ExplorerAct::ReloadTab(idx));
+                                    }
+                                    let find_on = ex.tabs[idx].find.open;
+                                    if ui
+                                        .selectable_label(find_on, RichText::new("Find").size(11.5))
+                                        .on_hover_text("Find in file (Ctrl+F)")
+                                        .clicked()
+                                    {
+                                        let f = &mut ex.tabs[idx].find;
+                                        f.open = !f.open;
+                                        f.dirty = true;
+                                        f.focus_query = f.open;
+                                    }
+                                }
+                                TabView::LargeText | TabView::Hex => {
+                                    let t = &ex.tabs[idx];
+                                    let total = t.total_size;
+                                    let off = t.page_offset;
+                                    let loaded = t.page_bytes.len() as u64;
+                                    if ui
+                                        .add_enabled(
+                                            !loading && off + loaded < total,
+                                            egui::Button::new(RichText::new("Next ▶").size(11.5)),
+                                        )
+                                        .clicked()
+                                    {
+                                        acts.push(ExplorerAct::Page { prev: false });
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !loading && off > 0,
+                                            egui::Button::new(RichText::new("◀ Prev").size(11.5)),
+                                        )
+                                        .clicked()
+                                    {
+                                        acts.push(ExplorerAct::Page { prev: true });
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · bytes {}–{} of {}",
+                                            if view == TabView::Hex {
+                                                "HEX"
+                                            } else {
+                                                "READ-ONLY"
+                                            },
+                                            off,
+                                            off + loaded,
+                                            human_size(total)
+                                        ))
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(text_faint()),
+                                    );
+                                }
                             }
                         });
                     });
                     ui.separator();
+                    // Ctrl+F opens the find bar while the editor (or find bar)
+                    // has focus.
+                    if view == TabView::Edit {
+                        let te_id = ui.make_persistent_id(("explorer_editor", path_key.as_str()));
+                        let editor_focused =
+                            ctx.memory(|m| m.focused()) == Some(te_id) || ex.tabs[idx].find.open;
+                        if editor_focused
+                            && ctx.input(|i| {
+                                (i.modifiers.ctrl || i.modifiers.command)
+                                    && !i.modifiers.shift
+                                    && i.key_pressed(egui::Key::F)
+                            })
+                        {
+                            let f = &mut ex.tabs[idx].find;
+                            f.open = true;
+                            f.focus_query = true;
+                        }
+                        if ex.tabs[idx].find.open {
+                            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                ex.tabs[idx].find.open = false;
+                            }
+                            let tab = &mut ex.tabs[idx];
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Find").size(11.5).color(text_dim()));
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut tab.find.query)
+                                        .hint_text("find in file…")
+                                        .desired_width(170.0),
+                                );
+                                if tab.find.focus_query {
+                                    resp.request_focus();
+                                    tab.find.focus_query = false;
+                                }
+                                if resp.changed() {
+                                    tab.find.dirty = true;
+                                    tab.find.current = 0;
+                                    tab.find.jump_pending = true;
+                                }
+                                // A singleline TextEdit surrenders focus on Enter,
+                                // so detect the submit via lost_focus and keep
+                                // the query focused for the next Enter.
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    let forward = !ui.input(|i| i.modifiers.shift);
+                                    advance_match(tab, forward);
+                                    resp.request_focus();
+                                }
+                                if ui
+                                    .selectable_label(tab.find.case_sensitive, "Aa")
+                                    .on_hover_text("Case sensitive")
+                                    .clicked()
+                                {
+                                    tab.find.case_sensitive = !tab.find.case_sensitive;
+                                    tab.find.dirty = true;
+                                    tab.find.current = 0;
+                                    tab.find.jump_pending = true;
+                                }
+                                let count = if tab.find.matches.is_empty() {
+                                    "0/0".to_string()
+                                } else {
+                                    format!(
+                                        "{}/{}",
+                                        tab.find.current.min(tab.find.matches.len() - 1) + 1,
+                                        tab.find.matches.len()
+                                    )
+                                };
+                                ui.label(RichText::new(count).size(11.0).color(text_dim()));
+                                if ui
+                                    .small_button("◀")
+                                    .on_hover_text("Previous (Shift+Enter)")
+                                    .clicked()
+                                {
+                                    advance_match(tab, false);
+                                }
+                                if ui.small_button("▶").on_hover_text("Next (Enter)").clicked() {
+                                    advance_match(tab, true);
+                                }
+                                if ui.small_button("×").on_hover_text("Close find").clicked() {
+                                    tab.find.open = false;
+                                }
+                            });
+                        }
+                        // Recompute matches once after the query changes.
+                        if ex.tabs[idx].find.dirty {
+                            let tab = &mut ex.tabs[idx];
+                            tab.find.matches = compute_matches(
+                                &tab.text,
+                                &tab.find.query,
+                                tab.find.case_sensitive,
+                            );
+                            tab.find.dirty = false;
+                            if tab.find.current >= tab.find.matches.len() {
+                                tab.find.current = 0;
+                            }
+                        }
+                    }
                     if loading {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -9702,32 +10458,205 @@ impl GuiApp {
                                 .color(red_color()),
                         );
                     } else {
-                        let path_key = ex.tabs[idx].path.clone();
-                        // The editor must live in a ScrollArea: a TextEdit grows
-                        // to the full galley height, so without one a long file
-                        // overflows the panel, the caret (which starts at the
-                        // end) sits off-screen, and typing/Delete appears to do
-                        // nothing. The per-tab id salts keep cursor, selection,
-                        // undo and scroll position independent per open file.
-                        egui::ScrollArea::vertical()
-                            .id_salt(("explorer_editor_scroll", path_key.as_str()))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                        match view {
+                            TabView::Edit => {
+                                let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                                let font_size = font_id.size;
+                                let row_h = ui.fonts(|f| f.row_height(&font_id));
+                                let char_w = ui.fonts(|f| f.glyph_width(&font_id, '0'));
+                                let line_count = ex.tabs[idx].line_count();
+                                let gutter_w =
+                                    (line_count.to_string().len() as f32 * char_w + 14.0).max(30.0);
+                                let avail_h = ui.available_height();
                                 let tab = &mut ex.tabs[idx];
-                                let resp = ui.add(
-                                    egui::TextEdit::multiline(&mut tab.text)
-                                        .id_salt(("explorer_editor", path_key.as_str()))
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(24),
-                                );
-                                if resp.has_focus()
-                                    && ctx
-                                        .input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S))
+                                // Jump to the current find match (cursor + scroll).
+                                let jump = if tab.find.jump_pending && !tab.find.matches.is_empty()
                                 {
-                                    acts.push(ExplorerAct::Save);
+                                    let m = tab.find.matches
+                                        [tab.find.current.min(tab.find.matches.len() - 1)];
+                                    Some(m)
+                                } else {
+                                    None
+                                };
+                                tab.find.jump_pending = false;
+                                let light = is_light_theme();
+                                let current = if tab.find.matches.is_empty() {
+                                    None
+                                } else {
+                                    Some(tab.find.current.min(tab.find.matches.len() - 1))
+                                };
+                                let hash = layout_job_hash(
+                                    &tab.text,
+                                    &path_key,
+                                    font_size,
+                                    &tab.find.matches,
+                                    current,
+                                    light,
+                                );
+                                if tab.hl_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
+                                    let job = build_layout_job(
+                                        &tab.text,
+                                        &path_key,
+                                        &font_id,
+                                        &tab.find.matches,
+                                        current,
+                                    );
+                                    tab.hl_cache = job.map(|j| (hash, j));
                                 }
-                            });
+                                let cached_job = tab.hl_cache.as_ref().map(|(_, j)| j.clone());
+                                let text_ref = &mut tab.text;
+                                // The editor lives in a ScrollArea (a TextEdit
+                                // grows to the full galley height) with per-tab
+                                // id salts so cursor, selection, undo and scroll
+                                // stay independent per open file.
+                                ui.horizontal_top(|ui| {
+                                    let strip = ui
+                                        .allocate_exact_size(
+                                            egui::vec2(gutter_w, avail_h),
+                                            egui::Sense::hover(),
+                                        )
+                                        .0;
+                                    let mut job_slot = cached_job;
+                                    let font_for_layouter = font_id.clone();
+                                    let mut layouter = move |ui: &egui::Ui,
+                                                              text: &str,
+                                                              _wrap: f32|
+                                          -> std::sync::Arc<egui::Galley> {
+                                        let mut job = job_slot.take().unwrap_or_else(|| {
+                                            egui::text::LayoutJob::simple(
+                                                text.to_string(),
+                                                font_for_layouter.clone(),
+                                                text_color(),
+                                                f32::INFINITY,
+                                            )
+                                        });
+                                        // Code never wraps: one logical line is
+                                        // one visual row, which keeps the line
+                                        // numbers aligned and lets long lines
+                                        // scroll horizontally.
+                                        job.wrap.max_width = f32::INFINITY;
+                                        let galley = ui.fonts(|f| f.layout_job(job.clone()));
+                                        job_slot = Some(job);
+                                        galley
+                                    };
+                                    let out = egui::ScrollArea::both()
+                                        .id_salt(("explorer_editor_scroll", path_key.as_str()))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            if let Some(m) = jump {
+                                                let te_id = ui.make_persistent_id((
+                                                    "explorer_editor",
+                                                    path_key.as_str(),
+                                                ));
+                                                let mut st =
+                                                    egui::widgets::text_edit::TextEditState::load(
+                                                        ui.ctx(),
+                                                        te_id,
+                                                    )
+                                                    .unwrap_or_default();
+                                                st.cursor.set_char_range(Some(
+                                                    egui::text_selection::CCursorRange::two(
+                                                        egui::text::CCursor::new(m.start_char),
+                                                        egui::text::CCursor::new(m.end_char),
+                                                    ),
+                                                ));
+                                                st.store(ui.ctx(), te_id);
+                                                let line = text_ref
+                                                    [..m.start_byte.min(text_ref.len())]
+                                                    .matches('\n')
+                                                    .count();
+                                                let y = line as f32 * row_h;
+                                                ui.scroll_to_rect(
+                                                    egui::Rect::from_min_size(
+                                                        egui::pos2(0.0, y),
+                                                        egui::vec2(1.0, row_h),
+                                                    ),
+                                                    Some(egui::Align::Center),
+                                                );
+                                            }
+                                            let resp = ui.add(
+                                                egui::TextEdit::multiline(text_ref)
+                                                    .id_salt(("explorer_editor", path_key.as_str()))
+                                                    .code_editor()
+                                                    .desired_width(f32::INFINITY)
+                                                    .desired_rows(24)
+                                                    .layouter(&mut layouter),
+                                            );
+                                            if resp.has_focus()
+                                                && ctx.input(|i| {
+                                                    (i.modifiers.ctrl || i.modifiers.command)
+                                                        && i.key_pressed(egui::Key::S)
+                                                })
+                                            {
+                                                acts.push(ExplorerAct::Save);
+                                            }
+                                        });
+                                    // Line-number gutter painted after the
+                                    // scroll area so it stays pinned while
+                                    // scrolling horizontally and follows the
+                                    // vertical scroll offset.
+                                    let painter = ui.painter_at(strip);
+                                    painter.rect_filled(strip, 0.0, panel_bg());
+                                    let y0 = out.inner_rect.top() - out.state.offset.y + 2.0;
+                                    for i in 0..line_count {
+                                        let y = y0 + i as f32 * row_h;
+                                        if y + row_h < strip.top() || y > strip.bottom() {
+                                            continue;
+                                        }
+                                        painter.text(
+                                            egui::pos2(strip.right() - 6.0, y + row_h * 0.5),
+                                            egui::Align2::RIGHT_CENTER,
+                                            format!("{}", i + 1),
+                                            font_id.clone(),
+                                            text_faint(),
+                                        );
+                                    }
+                                    painter.line_segment(
+                                        [
+                                            egui::pos2(strip.right(), strip.top()),
+                                            egui::pos2(strip.right(), strip.bottom()),
+                                        ],
+                                        egui::Stroke::new(1.0_f32, border_color()),
+                                    );
+                                });
+                            }
+                            TabView::LargeText => {
+                                let text =
+                                    String::from_utf8_lossy(&ex.tabs[idx].page_bytes).into_owned();
+                                egui::ScrollArea::both()
+                                    .id_salt(("explorer_viewer", path_key.as_str()))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(text)
+                                                    .monospace()
+                                                    .size(12.5)
+                                                    .color(text_color()),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    });
+                            }
+                            TabView::Hex => {
+                                let tab = &ex.tabs[idx];
+                                let dump = hex_dump(&tab.page_bytes, tab.page_offset);
+                                egui::ScrollArea::both()
+                                    .id_salt(("explorer_viewer", path_key.as_str()))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(dump)
+                                                    .monospace()
+                                                    .size(12.5)
+                                                    .color(text_color()),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    });
+                            }
+                        }
                     }
                 });
         }
@@ -19000,14 +19929,11 @@ mod tests {
         app.explorer.profile = Some(0);
         app.explorer.root = ".".into();
         app.explorer.expanded.insert(".".into());
-        app.explorer.tabs.push(EditorTab {
-            path: "src/main.rs".into(),
-            name: "main.rs".into(),
-            text: "abcdef".into(),
-            saved_text: "abcdef".into(),
-            loading: false,
-            error: None,
-        });
+        app.explorer.tabs.push(EditorTab::editing(
+            "src/main.rs".into(),
+            "main.rs".into(),
+            "abcdef".into(),
+        ));
         app.explorer.active = Some(0);
 
         let ctx = egui::Context::default();
@@ -19105,14 +20031,11 @@ mod tests {
         // the full galley height (~3400 px for 200 lines), the caret sat far
         // outside the visible panel, and Delete appeared to do nothing.
         let long: String = (1..=200).map(|i| format!("line {i}\n")).collect();
-        app.explorer.tabs.push(EditorTab {
-            path: "big.txt".into(),
-            name: "big.txt".into(),
-            text: long.clone(),
-            saved_text: long,
-            loading: false,
-            error: None,
-        });
+        app.explorer.tabs.push(EditorTab::editing(
+            "big.txt".into(),
+            "big.txt".into(),
+            long.clone(),
+        ));
         app.explorer.active = Some(1);
         // Let egui settle the new tab's widget rects before clicking into it.
         run(&mut app, &ctx, vec![]);
@@ -19510,14 +20433,11 @@ mod tests {
         app.layout = Some(PaneLayout::leaf(7));
         app.active = Some(7);
         app.explorer.open = true;
-        app.explorer.tabs.push(EditorTab {
-            path: "src/main.rs".into(),
-            name: "main.rs".into(),
-            text: "hello world".into(),
-            saved_text: "hello world".into(),
-            loading: false,
-            error: None,
-        });
+        app.explorer.tabs.push(EditorTab::editing(
+            "src/main.rs".into(),
+            "main.rs".into(),
+            "hello world".into(),
+        ));
         app.explorer.active = Some(0);
 
         let ctx = egui::Context::default();
@@ -19580,15 +20500,16 @@ mod tests {
             "editor must be focused"
         );
 
-        // Drag-select part of the first line ("hello world" starts at x≈478, y≈186).
+        // Drag-select part of the first line ("hello world" starts after the
+        // line-number gutter, x≈508, y≈186).
         let y = 186.0;
         run(
             &mut app,
             &ctx,
             vec![
-                egui::Event::PointerMoved(egui::pos2(480.0, y)),
+                egui::Event::PointerMoved(egui::pos2(512.0, y)),
                 egui::Event::PointerButton {
-                    pos: egui::pos2(480.0, y),
+                    pos: egui::pos2(512.0, y),
                     button: egui::PointerButton::Primary,
                     pressed: true,
                     modifiers: egui::Modifiers::default(),
@@ -19598,18 +20519,18 @@ mod tests {
         run(
             &mut app,
             &ctx,
-            vec![egui::Event::PointerMoved(egui::pos2(520.0, y))],
+            vec![egui::Event::PointerMoved(egui::pos2(550.0, y))],
         );
         run(
             &mut app,
             &ctx,
-            vec![egui::Event::PointerMoved(egui::pos2(560.0, y))],
+            vec![egui::Event::PointerMoved(egui::pos2(585.0, y))],
         );
         run(
             &mut app,
             &ctx,
             vec![egui::Event::PointerButton {
-                pos: egui::pos2(560.0, y),
+                pos: egui::pos2(585.0, y),
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: egui::Modifiers::default(),
@@ -19643,6 +20564,392 @@ mod tests {
         assert_eq!(out.platform_output.copied_text, "hello world");
         run(&mut app, &ctx, vec![egui::Event::Paste("PASTED".into())]);
         assert_eq!(app.explorer.tabs[0].text, "PASTED");
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn find_matches_cover_case_unicode_and_byte_offsets() {
+        let text = "alpha Beta alpha\nALPHA beta";
+        let m = compute_matches(text, "alpha", false);
+        assert_eq!(m.len(), 3, "case-insensitive: {m:?}");
+        assert_eq!(&text[m[0].start_byte..m[0].end_byte], "alpha");
+        assert_eq!(&text[m[2].start_byte..m[2].end_byte], "ALPHA");
+        let cs = compute_matches(text, "alpha", true);
+        assert_eq!(cs.len(), 2, "case-sensitive: {cs:?}");
+        // Vietnamese query: char offsets differ from byte offsets.
+        let vi = "xin chào thế giới, chào bạn";
+        let m = compute_matches(vi, "chào", false);
+        assert_eq!(m.len(), 2);
+        assert_eq!(&vi[m[1].start_byte..m[1].end_byte], "chào");
+        assert!(m[1].start_char < m[1].start_byte, "multi-byte chars");
+        assert!(compute_matches(text, "", false).is_empty());
+    }
+
+    #[test]
+    fn hex_dump_formats_offsets_hex_and_ascii() {
+        let bytes = b"Hello, world!\x00\x01\xff";
+        let dump = hex_dump(bytes, 0x100);
+        let lines: Vec<&str> = dump.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "18 bytes fit one 16-byte row? no: 2 rows -> {lines:?}"
+        );
+        let _ = lines;
+        let dump = hex_dump(b"Hi\x00", 0);
+        assert!(dump.starts_with("00000000  48 69 00 "), "{dump:?}");
+        assert!(dump.trim_end().ends_with("Hi."), "{dump:?}");
+        let dump = hex_dump(b"AB", 0x10);
+        assert!(dump.starts_with("00000010  41 42 "), "{dump:?}");
+    }
+
+    #[test]
+    fn syntax_highlight_job_splits_sections_and_marks_find_matches() {
+        let text = "fn main() {\n    let x = 1;\n}\n";
+        let font = egui::FontId::monospace(12.0);
+        let job = build_layout_job(text, "src/main.rs", &font, &[], None)
+            .expect("rust file must highlight");
+        assert_eq!(job.text, text);
+        assert!(job.sections.len() > 1, "multiple syntax spans");
+        // Sections must be sorted and cover the whole text.
+        let mut pos = 0;
+        for sec in &job.sections {
+            assert_eq!(sec.byte_range.start, pos, "sections must be contiguous");
+            pos = sec.byte_range.end;
+        }
+        assert_eq!(pos, text.len());
+        let colors: std::collections::HashSet<[u8; 4]> = job
+            .sections
+            .iter()
+            .map(|s| s.format.color.to_array())
+            .collect();
+        assert!(
+            colors.len() > 1,
+            "keywords/identifiers must get distinct colors"
+        );
+
+        // A find match paints a background over its byte range.
+        let matches = compute_matches(text, "main", false);
+        let job = build_layout_job(text, "src/main.rs", &font, &matches, Some(0)).unwrap();
+        let highlighted: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background != Color32::TRANSPARENT)
+            .collect();
+        assert!(!highlighted.is_empty(), "match background missing");
+        let covered: usize = highlighted.iter().map(|s| s.byte_range.len()).sum();
+        assert_eq!(covered, "main".len());
+
+        // Plain text / unknown extension falls back to None (no highlighting).
+        assert!(build_layout_job(text, "notes.unknownext", &font, &[], None).is_none());
+    }
+
+    #[test]
+    fn explorer_editor_find_bar_recomputes_matches_and_advances() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg =
+            std::env::temp_dir().join(format!("deckterm-editor-find-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "editor-find");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.explorer.open = true;
+        app.explorer.tabs.push(EditorTab::editing(
+            "src/main.rs".into(),
+            "main.rs".into(),
+            "alpha beta alpha\ngamma ALPHA".into(),
+        ));
+        app.explorer.active = Some(0);
+        {
+            let f = &mut app.explorer.tabs[0].find;
+            f.open = true;
+            f.query = "alpha".into();
+            f.dirty = true;
+            f.focus_query = true;
+        }
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        configure_style(&ctx, AppTheme::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+        let frame_time = std::cell::Cell::new(0.0f64);
+        let run = |app: &mut GuiApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+            frame_time.set(frame_time.get() + 1.0 / 60.0);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    time: Some(frame_time.get()),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.handle_input(ctx);
+                    let mut actions: Vec<UiAction> = Vec::new();
+                    app.show_tabs(ctx, &mut actions);
+                    app.show_status(ctx);
+                    app.show_sidebar(ctx, &mut actions);
+                    app.show_explorer_panel(ctx);
+                    app.show_explorer_editor(ctx);
+                    app.apply_actions(actions);
+                },
+            )
+        };
+        run(&mut app, &ctx, vec![]);
+        run(&mut app, &ctx, vec![]);
+        let tab = &app.explorer.tabs[0];
+        assert_eq!(tab.find.matches.len(), 3, "case-insensitive matches");
+        assert_eq!(tab.find.current, 0);
+        // The query box got focus; Enter advances to the next match.
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "find query must be focused"
+        );
+        run(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(app.explorer.tabs[0].find.current, 1, "Enter -> next match");
+        // Toggle case-sensitive: matches shrink to the exact-case ones.
+        app.explorer.tabs[0].find.case_sensitive = true;
+        app.explorer.tabs[0].find.dirty = true;
+        run(&mut app, &ctx, vec![]);
+        assert_eq!(app.explorer.tabs[0].find.matches.len(), 2);
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn explorer_viewer_messages_switch_to_hex_and_render_read_only() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!("deckterm-viewer-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            Vec::new(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        let (session, _rx) = fake_session_with_input(7, "viewer");
+        app.sessions.push(session);
+        app.rebuild_session_index();
+        app.layout = Some(PaneLayout::leaf(7));
+        app.active = Some(7);
+        app.explorer.open = true;
+
+        // 1. A small file that turns out binary opens as a hex tab.
+        app.explorer.tabs.push(EditorTab::pending(
+            "bin.dat".into(),
+            "bin.dat".into(),
+            TabView::Edit,
+            0,
+        ));
+        app.explorer.active = Some(0);
+        app.explorer
+            .tx
+            .send(ExplorerMsg::OpenedBinary {
+                path: "bin.dat".into(),
+                total: 4,
+                data: b"Hi\x00".to_vec(),
+            })
+            .unwrap();
+        app.poll_explorer();
+        assert_eq!(app.explorer.tabs[0].view, TabView::Hex);
+        assert!(!app.explorer.tabs[0].loading);
+        assert_eq!(app.explorer.tabs[0].page_bytes, b"Hi\x00");
+        assert_eq!(app.explorer.tabs[0].total_size, 4);
+
+        // 2. A large file whose first page is binary switches from the text
+        //    viewer to hex; a text page stays in the read-only text viewer.
+        app.explorer.tabs.push(EditorTab::pending(
+            "big.bin".into(),
+            "big.bin".into(),
+            TabView::LargeText,
+            50 * 1024 * 1024,
+        ));
+        app.explorer.tabs.push(EditorTab::pending(
+            "big.log".into(),
+            "big.log".into(),
+            TabView::LargeText,
+            50 * 1024 * 1024,
+        ));
+        app.explorer
+            .tx
+            .send(ExplorerMsg::PageLoaded {
+                path: "big.bin".into(),
+                offset: 0,
+                total: 50 * 1024 * 1024,
+                data: vec![0u8, 1, 2, 3],
+            })
+            .unwrap();
+        app.explorer
+            .tx
+            .send(ExplorerMsg::PageLoaded {
+                path: "big.log".into(),
+                offset: 0,
+                total: 50 * 1024 * 1024,
+                data: b"line one\nline two\n".to_vec(),
+            })
+            .unwrap();
+        app.poll_explorer();
+        assert_eq!(app.explorer.tabs[1].view, TabView::Hex);
+        assert_eq!(app.explorer.tabs[2].view, TabView::LargeText);
+        assert_eq!(app.explorer.tabs[2].page_bytes, b"line one\nline two\n");
+
+        // 3. Every view renders without panicking (hex, large text, edit with
+        //    highlight + gutter + find bar).
+        app.explorer.tabs.push(EditorTab::editing(
+            "src/main.rs".into(),
+            "main.rs".into(),
+            "fn main() {}\n".into(),
+        ));
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        configure_style(&ctx, AppTheme::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+        for idx in 0..4 {
+            app.explorer.active = Some(idx);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.show_explorer_editor(ctx),
+            );
+        }
+        let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn explorer_root_normalizes_and_persists_per_profile() {
+        assert_eq!(normalize_remote_root(""), ".");
+        assert_eq!(normalize_remote_root("~"), ".");
+        assert_eq!(normalize_remote_root("~/"), ".");
+        assert_eq!(normalize_remote_root("~/workspace"), "workspace");
+        assert_eq!(
+            normalize_remote_root(" /home/truongnq3/workspace/ "),
+            "/home/truongnq3/workspace"
+        );
+        assert_eq!(
+            normalize_remote_root("/home/truongnq3//workspace/../workspace/"),
+            "/home/truongnq3/workspace"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = std::env::temp_dir().join(format!(
+            "deckterm-explorer-root-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        let profiles = vec![Profile {
+            name: "prod-1".into(),
+            host: "127.0.0.1".into(),
+            user: "ubuntu".into(),
+            port: 1,
+            key: None,
+            password: Some("x".into()),
+            command: None,
+            shell: None,
+            local: false,
+            env: Default::default(),
+            environment: None,
+            start_dir: Some("/srv/app".into()),
+        }];
+        let mut app = GuiApp::new(
+            rt,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            profiles.clone(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            UiState::default(),
+        );
+        app.explorer.profile = Some(0);
+        // Precedence: no saved root -> profile start_dir -> ".".
+        assert_eq!(app.explorer_root_for(&profiles[0]), "/srv/app");
+
+        // Setting the root updates state and persists it for the profile.
+        app.explorer_set_root(" /home/truongnq3/workspace ".into());
+        assert_eq!(app.explorer.root, "/home/truongnq3/workspace");
+        assert_eq!(app.explorer.root_input, "/home/truongnq3/workspace");
+        assert!(app.explorer.expanded.contains("/home/truongnq3/workspace"));
+        assert_eq!(
+            app.explorer_root_for(&profiles[0]),
+            "/home/truongnq3/workspace",
+            "saved root wins over start_dir"
+        );
+        let saved = Config::load(&cfg).expect("config reload");
+        assert_eq!(
+            saved.ui.explorer_roots.get("prod-1").map(String::as_str),
+            Some("/home/truongnq3/workspace")
+        );
+
+        // "~" resets to the remote home (".").
+        app.explorer_set_root("~".into());
+        assert_eq!(app.explorer.root, ".");
+        assert_eq!(app.explorer.root_input, "~");
+        assert_eq!(app.explorer_root_for(&profiles[0]), ".");
+
+        // A fresh app with the persisted UiState restores the saved root.
+        app.explorer_set_root("/home/truongnq3/workspace".into());
+        let ui = UiState {
+            explorer_roots: app.explorer.roots.clone(),
+            ..Default::default()
+        };
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut app2 = GuiApp::new(
+            rt2,
+            Vec::new(),
+            None,
+            Some("bash".into()),
+            profiles.clone(),
+            cfg.clone(),
+            None,
+            Vec::new(),
+            ui,
+        );
+        app2.explorer.profile = Some(0);
+        assert_eq!(
+            app2.explorer_root_for(&profiles[0]),
+            "/home/truongnq3/workspace"
+        );
         let _ = std::fs::remove_file(&cfg);
     }
 }

@@ -486,6 +486,37 @@ pub async fn read(profile: &Profile, path: &str) -> Result<Vec<u8>> {
     .map_err(|e| anyhow::anyhow!("reading remote {path}: {e}"))
 }
 
+/// Read up to `len` bytes starting at `offset` without loading the whole file
+/// (used by the read-only viewers for large and binary files).
+pub async fn read_range(profile: &Profile, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let lookup = path.to_string();
+    let data = with_retry(profile, move |conn| {
+        let lookup = lookup.clone();
+        async move {
+            let mut file = conn.sftp.open(lookup).await?;
+            if offset > 0 {
+                file.seek(std::io::SeekFrom::Start(offset)).await?;
+            }
+            let mut buf = vec![0u8; len as usize];
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = file.read(&mut buf[filled..]).await?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            let _ = file.close().await;
+            buf.truncate(filled);
+            Ok(buf)
+        }
+    })
+    .await
+    .with_context(|| format!("reading {len} bytes at {offset} of {path}"))?;
+    Ok(data)
+}
+
 /// Download a remote file to a local path.
 pub async fn download(profile: &Profile, remote: &str, local: &Path) -> Result<u64> {
     let data = read(profile, remote).await?;

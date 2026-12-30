@@ -998,6 +998,21 @@ async fn sftp_pool_reuses_connection_caches_and_saves_atomically() {
         b"updated body\n"
     );
 
+    // 5b. Range reads (large / hex viewer pages) seek to the offset and
+    //     return only the requested window.
+    assert_eq!(
+        transfer::read_range(&p, "hello.txt", 8, 4)
+            .await
+            .expect("range"),
+        b"body"
+    );
+    assert_eq!(
+        transfer::read_range(&p, "hello.txt", 100, 16)
+            .await
+            .expect("past eof"),
+        b""
+    );
+
     // 6. Nested directory operations reuse the same connection as well.
     transfer::create_dir(&p, "/created").await.unwrap();
     transfer::rename(&p, "/created", "/renamed").await.unwrap();

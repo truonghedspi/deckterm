@@ -113,6 +113,11 @@ pub struct UiState {
     /// Sidebar width in points (drag the sidebar edge to resize).
     #[serde(default)]
     pub sidebar_width: Option<f32>,
+    /// Per-profile default folder of the FILES explorer (profile name → remote
+    /// path). Takes precedence over the profile's `start_dir`; `"."` is the
+    /// remote home directory.
+    #[serde(default)]
+    pub explorer_roots: HashMap<String, String>,
 }
 
 pub const CONFIG_VERSION: u32 = 2;

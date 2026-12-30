@@ -166,6 +166,16 @@ async fn sftp_explorer_full_flow_over_real_sshd() {
     let back = transfer::read(&p, &big_path).await.expect("read 512 KB");
     assert_eq!(back.len(), big.len());
     assert_eq!(back, big, "large file bytes must round-trip exactly");
+    // Range read (what the read-only large-text / hex viewers use).
+    let window = transfer::read_range(&p, &big_path, 100_000, 4096)
+        .await
+        .expect("range read over real sshd");
+    assert_eq!(window.len(), 4096);
+    assert_eq!(window, big[100_000..104_096], "range window must match");
+    let tail = transfer::read_range(&p, &big_path, big.len() as u64 - 10, 4096)
+        .await
+        .expect("range read at eof");
+    assert_eq!(tail, big[big.len() - 10..], "short read at end of file");
 
     // ── 5. Download / upload round-trip through local disk.
     let local_dir = std::env::temp_dir().join(format!("deckterm-e2e-{tag}"));

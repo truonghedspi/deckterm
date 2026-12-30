@@ -308,7 +308,22 @@ Paste is bracketed (`ESC[200~…ESC[201~`) when the remote app requested it.
   invalidate each other. E2E against a real OpenSSH `internal-sftp` container:
   `scripts/e2e-sftp.sh` (podman or docker, `tests/sftp_explorer_e2e.rs`); the
   script asserts sshd logged exactly one authenticated connection for the whole
-  flow.
+  flow. Editor extras: syntect syntax highlighting via a custom egui layouter
+  (cached `LayoutJob` keyed by text+matches+theme, files ≤ 256 KB, no
+  wrapping; plain monospace fallback), a line-number gutter painted after the
+  scroll area so it stays pinned horizontally and follows the vertical scroll
+  offset, and a find bar (`Ctrl/Cmd+F`) with case-sensitive toggle,
+  prev/next (`Enter`/`Shift+Enter`), match count, background highlights for
+  all matches (stronger for the current one) and cursor+scroll jump via
+  `TextEditState::set_char_range`. Files above 10 MB open in a read-only paged
+  viewer (`transfer::read_range` over the pooled SFTP session, 64 KB pages,
+  Prev/Next, byte-range label); binary / non-UTF-8 files open in a read-only
+  hex dump viewer (8 KB pages, `offset  16-byte hex  ascii`). Both read-only
+  viewers render selectable monospace labels. Explorer root: the FILES panel has
+  an editable **Root** path (plus a `~` home button and right-click → "Open as
+  root"); the chosen root is stored per profile in `[ui] explorer_roots` and
+  wins over the profile's `start_dir`, which wins over the remote home (`"."`).
+  `~` / empty / `~/x` are normalized (`~` → home, `~/x` → relative `x`).
 - **Settings/Editor**: per-profile environment variables, MCP `transport`
   (`stdio`/`http`/`sse`), `url`, and server env list.
 - **Mux**: shared-token authentication (`Auth` first message, constant-time

@@ -58,7 +58,8 @@ pub fn highlight(path: &str, contents: &str) -> Highlighted {
     Highlighted { lang, bg, lines }
 }
 
-fn detect_syntax<'a>(ss: &'a SyntaxSet, path: &str, first_line: &str) -> &'a SyntaxReference {
+/// Pick a syntect syntax by file name, extension or first line (shebang).
+pub fn detect_syntax<'a>(ss: &'a SyntaxSet, path: &str, first_line: &str) -> &'a SyntaxReference {
     let p = std::path::Path::new(path);
     let file_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let extension = p.extension().and_then(|x| x.to_str()).unwrap_or("");
